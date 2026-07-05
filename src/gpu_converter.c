@@ -31,7 +31,6 @@ BOOL GPUConverter_Init(GPUConverter* conv, ID3D11Device* device, int width, int 
     if (!conv || !device) return FALSE;
     
     ZeroMemory(conv, sizeof(GPUConverter));
-    conv->device = device;
     conv->width = width;
     conv->height = height;
     

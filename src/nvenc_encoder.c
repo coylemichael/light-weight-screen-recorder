@@ -27,6 +27,17 @@
 
 #define NvLog Logger_Log
 
+#define NVENC_VALIDATE_OWNER_THREAD(enc) \
+    do { \
+        DWORD _currentThreadId = GetCurrentThreadId(); \
+        if (_currentThreadId != (enc)->ownerThreadId) { \
+            NvLog("NVENC: thread ownership violation (owner=%lu current=%lu)\n", \
+                  (unsigned long)(enc)->ownerThreadId, (unsigned long)_currentThreadId); \
+        } \
+        LWSR_ASSERT_MSG(_currentThreadId == (enc)->ownerThreadId, \
+                        "NVENCEncoder called from non-owning thread"); \
+    } while (0)
+
 // ============================================================================
 // CUDA Types and Function Pointers (from OBS cuda-helpers.c)
 // ============================================================================
@@ -156,6 +167,9 @@ struct NVENCEncoder {
     int fps;
     int qp;
     uint64_t frameDuration;
+
+    // Owning thread (NVENC/CUDA context is thread-affine)
+    DWORD ownerThreadId;
     
     // Frame counter
     uint64_t frameNumber;
@@ -406,6 +420,7 @@ NVENCEncoder* NVENCEncoder_Create(ID3D11Device* d3dDevice, int width, int height
     enc->height = height;
     enc->fps = fps;
     enc->frameDuration = MF_UNITS_PER_SECOND / fps;
+    enc->ownerThreadId = GetCurrentThreadId();
     enc->buf_count = NUM_BUFFERS;
     
     // Create CUDA context
@@ -544,6 +559,7 @@ fail:
 
 void NVENCEncoder_SetCallback(NVENCEncoder* enc, EncodedFrameCallback callback, void* userData) {
     if (!enc) return;
+    NVENC_VALIDATE_OWNER_THREAD(enc);
     enc->frameCallback = callback;
     enc->callbackUserData = userData;
 }
@@ -596,6 +612,7 @@ static BOOL copy_frame(NVENCEncoder* enc, BYTE* data[2], int linesize[2], CudaSu
 
 int NVENCEncoder_SubmitFrame(NVENCEncoder* enc, BYTE* data[2], int linesize[2], LONGLONG timestamp) {
     if (!enc || !enc->initialized || !data[0] || !data[1]) return 0;
+    NVENC_VALIDATE_OWNER_THREAD(enc);
     
     int idx = enc->next_bitstream;
     CudaSurface* surf = &enc->surfaces[idx];
@@ -705,6 +722,7 @@ int NVENCEncoder_SubmitFrame(NVENCEncoder* enc, BYTE* data[2], int linesize[2], 
 
 BOOL NVENCEncoder_GetSequenceHeader(NVENCEncoder* enc, BYTE* buffer, DWORD bufferSize, DWORD* outSize) {
     if (!enc || !enc->initialized || !buffer || !outSize) return FALSE;
+    NVENC_VALIDATE_OWNER_THREAD(enc);
     
     *outSize = 0;
     
@@ -726,11 +744,13 @@ BOOL NVENCEncoder_GetSequenceHeader(NVENCEncoder* enc, BYTE* buffer, DWORD buffe
 }
 
 int NVENCEncoder_GetQP(NVENCEncoder* enc) {
+    if (enc) NVENC_VALIDATE_OWNER_THREAD(enc);
     return enc ? enc->qp : -1;
 }
 
 void NVENCEncoder_GetFrameSizeStats(NVENCEncoder* enc, UINT32* lastSize, UINT32* minSize, UINT32* maxSize, UINT32* avgSize) {
     if (!enc) return;
+    NVENC_VALIDATE_OWNER_THREAD(enc);
     if (lastSize) *lastSize = enc->lastFrameSize;
     if (minSize) *minSize = enc->minFrameSize;
     if (maxSize) *maxSize = enc->maxFrameSize;
@@ -743,6 +763,7 @@ void NVENCEncoder_GetFrameSizeStats(NVENCEncoder* enc, UINT32* lastSize, UINT32*
 
 void NVENCEncoder_Destroy(NVENCEncoder* enc) {
     if (!enc) return;
+    NVENC_VALIDATE_OWNER_THREAD(enc);
     
     NvLog("NVENC: Destroying encoder (%llu frames)\n", enc->frameNumber);
     
@@ -787,6 +808,7 @@ void NVENCEncoder_Destroy(NVENCEncoder* enc) {
 
 int NVENCEncoder_SubmitTexture(NVENCEncoder* enc, ID3D11Texture2D* nv12Texture, LONGLONG timestamp) {
     if (!enc || !nv12Texture) return 0;
+    NVENC_VALIDATE_OWNER_THREAD(enc);
     
     // Create staging texture on first use (cached to avoid per-frame GPU alloc)
     if (!enc->stagingTexture) {

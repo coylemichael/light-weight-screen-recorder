@@ -1694,21 +1694,35 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     return 0;
                 }
                 
-                if (g_config.replayEnabled) {
+                int oldKey = g_config.replaySaveKey;
+                BOOL replayHotkeyActive = g_config.replayEnabled;
+
+                if (replayHotkeyActive) {
                     Logger_Log("Unregistering old hotkey (key change)\n");
                     UnregisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE);
                 }
-                
-                g_config.replaySaveKey = vk;
-                Logger_Log("Hotkey changed to VK=0x%02X\n", vk);
-                
-                if (g_config.replayEnabled) {
-                    BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
-                    Logger_Log("RegisterHotKey (key change): %s (key=0x%02X)\n", ok ? "OK" : "FAILED", g_config.replaySaveKey);
+
+                BOOL accepted = TRUE;
+                if (replayHotkeyActive) {
+                    BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, vk);
+                    Logger_Log("RegisterHotKey (key change): %s (key=0x%02X)\n", ok ? "OK" : "FAILED", vk);
+                    if (!ok) {
+                        DWORD err = GetLastError();
+                        Logger_Log("RegisterHotKey replay key failed (GetLastError=%lu); keeping old key=0x%02X\n", err, oldKey);
+                        BOOL restored = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, oldKey);
+                        Logger_Log("RegisterHotKey replay restore: %s (key=0x%02X)\n", restored ? "OK" : "FAILED", oldKey);
+                        MessageBeep(MB_ICONWARNING);
+                        accepted = FALSE;
+                    }
+                }
+
+                if (accepted) {
+                    g_config.replaySaveKey = vk;
+                    Logger_Log("Hotkey changed to VK=0x%02X\n", vk);
                 }
                 
                 char keyName[64];
-                GetKeyNameFromVK(vk, keyName, sizeof(keyName));
+                GetKeyNameFromVK(g_config.replaySaveKey, keyName, sizeof(keyName));
                 SetWindowTextA(GetDlgItem(hwnd, ID_BTN_REPLAY_HOTKEY), keyName);
                 
                 s_waitingForHotkey = FALSE;
@@ -1725,16 +1739,25 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     return 0;
                 }
                 
-                /* Unregister old, update config, re-register */
+                /* Unregister old, then only update config if the new registration succeeds. */
+                int oldKey = g_config.markerKey;
                 UnregisterHotKey(g_controlWnd, HOTKEY_MARKER);
-                g_config.markerKey = vk;
-                Logger_Log("Marker hotkey changed to VK=0x%02X\n", vk);
                 
-                BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_MARKER, 0, g_config.markerKey);
-                Logger_Log("RegisterHotKey(HOTKEY_MARKER): %s (key=0x%02X)\n", ok ? "OK" : "FAILED", g_config.markerKey);
+                BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_MARKER, 0, vk);
+                Logger_Log("RegisterHotKey(HOTKEY_MARKER): %s (key=0x%02X)\n", ok ? "OK" : "FAILED", vk);
+                if (ok) {
+                    g_config.markerKey = vk;
+                    Logger_Log("Marker hotkey changed to VK=0x%02X\n", vk);
+                } else {
+                    DWORD err = GetLastError();
+                    Logger_Log("RegisterHotKey marker key failed (GetLastError=%lu); keeping old key=0x%02X\n", err, oldKey);
+                    BOOL restored = RegisterHotKey(g_controlWnd, HOTKEY_MARKER, 0, oldKey);
+                    Logger_Log("RegisterHotKey marker restore: %s (key=0x%02X)\n", restored ? "OK" : "FAILED", oldKey);
+                    MessageBeep(MB_ICONWARNING);
+                }
                 
                 char keyName[64];
-                GetKeyNameFromVK(vk, keyName, sizeof(keyName));
+                GetKeyNameFromVK(g_config.markerKey, keyName, sizeof(keyName));
                 SetWindowTextA(GetDlgItem(hwnd, ID_BTN_MARKER_HOTKEY), keyName);
                 
                 s_waitingForMarkerHotkey = FALSE;

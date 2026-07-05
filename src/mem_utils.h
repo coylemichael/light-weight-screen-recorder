@@ -15,8 +15,8 @@
  *   MF_UNLOCK_BUFFER      - paired Unlock guarded by the lock flag
  *
  * USAGE: include in files that allocate memory or hold COM/MF/GDI/handle
- * resources. CHECK_HR_LOG expands to Logger_Log(...), so logger.h is included
- * here to keep the header self-contained.
+ * resources. CHECK_HR_LOG expands to Logger_Log(...); files using that macro
+ * must include logger.h before mem_utils.h.
  *
  * WHY THIS MATTERS:
  *   - Double-free bugs crash the program
@@ -30,7 +30,6 @@
 #include <stdlib.h>
 #include <windows.h>
 #include "constants.h"  /* For LWSR_ASSERT in MF_LOCK_BUFFER */
-#include "logger.h"     /* For Logger_Log in CHECK_HR_LOG */
 
 /* ============================================================================
  * SAFE FREE MACROS
@@ -100,6 +99,9 @@
  * Media Foundation call sites.
  *
  * USAGE:
+ *   #include "logger.h"
+ *   #include "mem_utils.h"
+ *
  *   hr = MFCreateSample(&sample);
  *   CHECK_HR_LOG(hr, cleanup, "MFCreateSample");
  */

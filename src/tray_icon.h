@@ -8,9 +8,7 @@
 #define TRAY_ICON_H
 
 #include <windows.h>
-
-/* System tray message ID */
-#define WM_TRAYICON  (WM_USER + 100)
+#include "constants.h"  /* WM_TRAYICON */
 
 /* Initialize tray icon (call after control window is created) */
 void TrayIcon_Add(HWND controlWnd);
@@ -21,10 +19,8 @@ void TrayIcon_Remove(void);
 /* Minimize all windows to tray (hides control, overlay, action toolbar, settings) */
 void TrayIcon_Minimize(HWND controlWnd, HWND overlayWnd, HWND settingsWnd);
 
-/* Restore from tray. NOTE: Asymmetric with TrayIcon_Minimize — only re-shows
- * the control window. Overlay, action toolbar, and settings remain hidden;
- * overlay.c re-shows them via its own logic when needed. */
-void TrayIcon_Restore(HWND controlWnd);
+/* Restore windows that were visible before TrayIcon_Minimize. */
+void TrayIcon_Restore(HWND controlWnd, HWND overlayWnd, HWND settingsWnd);
 
 /* Check if currently minimized to tray */
 BOOL TrayIcon_IsMinimized(void);

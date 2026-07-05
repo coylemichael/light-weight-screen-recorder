@@ -1350,9 +1350,13 @@ static LONGLONG AudioCapture_GetTimestamp(AudioCaptureContext* ctx) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     
-    // Return time since start in 100ns units
-    LONGLONG elapsed = now.QuadPart - ctx->startTime.QuadPart;
-    return (elapsed * 10000000) / ctx->perfFreq.QuadPart;
+    // Return time since start in 100ns units. Must use the split-divide helper:
+    // the inline `elapsed * 1e7 / freq` pattern overflows LONGLONG at ~25.6h on
+    // a 10MHz QPC, after which audio PTS goes negative/garbage and every save
+    // silently drops the audio track (AlignAudioToVideoWindow sees timestamps
+    // before the video window). Same bug class as the video PTS overflow fix
+    // in replay_buffer.c's BufferThreadProc.
+    return Util_QpcDeltaToHns(now, ctx->startTime, ctx->perfFreq);
 }
 
 int AudioCapture_ReadSource(AudioCaptureContext* ctx, int sourceIndex, BYTE* buffer, int maxBytes, LONGLONG* timestamp) {

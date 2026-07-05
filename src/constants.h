@@ -439,6 +439,15 @@ void Logger_Log(const char* fmt, ...);
 /* Posted by BufferThreadProc after audio init fails. wParam = AACEncoderError. */
 #define WM_AUDIO_INIT_COMPLETE      (WM_USER + 9)
 
+/* System tray callback message. Posted to the control window by Shell_NotifyIconA. */
+#define WM_TRAYICON                 (WM_USER + 100)
+
+/* Async replay save completion notification. wParam = success (BOOL), lParam = 0. */
+#define WM_REPLAY_SAVE_COMPLETE     (WM_USER + 200)
+
+/* Legacy single-instance stop signal handled by overlay.c. */
+#define WM_STOP_RECORDING_SIGNAL    (WM_USER + 1)
+
 /* ============================================================================
  * AUTO-CLIP (Kill Feed Detection) Constants
  * ============================================================================

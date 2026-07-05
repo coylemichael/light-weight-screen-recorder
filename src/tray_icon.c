@@ -15,6 +15,8 @@
 static NOTIFYICONDATAA g_iconData = {0};
 static BOOL g_minimizedToTray = FALSE;
 static HICON g_trayHIcon = NULL;
+static BOOL g_overlayWasVisible = FALSE;
+static BOOL g_settingsWasVisible = FALSE;
 
 /* Load icon from ICO file */
 static HICON LoadIconFromICO(const char* filename) {
@@ -74,6 +76,9 @@ void TrayIcon_Remove(void) {
 
 void TrayIcon_Minimize(HWND controlWnd, HWND overlayWnd, HWND settingsWnd) {
     if (g_minimizedToTray) return;
+
+    g_overlayWasVisible = overlayWnd && IsWindowVisible(overlayWnd);
+    g_settingsWasVisible = settingsWnd && IsWindowVisible(settingsWnd);
     
     /* Hide all windows */
     ShowWindow(controlWnd, SW_HIDE);
@@ -84,15 +89,20 @@ void TrayIcon_Minimize(HWND controlWnd, HWND overlayWnd, HWND settingsWnd) {
     g_minimizedToTray = TRUE;
 }
 
-/* NOTE: Asymmetric with TrayIcon_Minimize: only re-shows the control window.
- * Overlay/action toolbar/settings remain hidden until overlay.c re-shows
- * them via its own logic (e.g. when the user starts recording/replay). */
-void TrayIcon_Restore(HWND controlWnd) {
+void TrayIcon_Restore(HWND controlWnd, HWND overlayWnd, HWND settingsWnd) {
     if (!g_minimizedToTray) return;
     
     ShowWindow(controlWnd, SW_SHOW);
+    if (g_overlayWasVisible && overlayWnd) {
+        ShowWindow(overlayWnd, SW_SHOW);
+    }
+    if (g_settingsWasVisible && settingsWnd) {
+        ShowWindow(settingsWnd, SW_SHOW);
+    }
     SetForegroundWindow(controlWnd);
     
+    g_overlayWasVisible = FALSE;
+    g_settingsWasVisible = FALSE;
     g_minimizedToTray = FALSE;
 }
 

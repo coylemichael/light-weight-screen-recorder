@@ -13,7 +13,6 @@
 #include <d3d11.h>
 
 typedef struct {
-    ID3D11Device* device;
     ID3D11DeviceContext* context;
     ID3D11VideoDevice* videoDevice;
     ID3D11VideoContext* videoContext;

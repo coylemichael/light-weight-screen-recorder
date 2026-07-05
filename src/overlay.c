@@ -52,8 +52,7 @@
 // Hotkey ID for marker (must match main.c)
 
 
-// Custom window message for async replay save completion
-#define WM_REPLAY_SAVE_COMPLETE (WM_USER + 200)
+/* Custom window messages are centralized in constants.h. */
 
 // External globals from main.c
 extern AppConfig g_config;
@@ -1093,7 +1092,7 @@ static void Overlay_SetRecordingState(BOOL isRecording) {
 // Overlay window procedure - handles selection
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-        case WM_USER + 1: // Stop recording signal from second instance
+        case WM_STOP_RECORDING_SIGNAL:
             if (Recording_IsActive(&g_recording)) {
                 Overlay_StopRecording();
             } else {
@@ -2256,7 +2255,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_TRAYICON:
             if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
                 // Left click or double-click on tray icon - restore window
-                TrayIcon_Restore(g_controlWnd);
+                TrayIcon_Restore(g_controlWnd, g_overlayWnd, g_windows.settingsWnd);
             } else if (lParam == WM_RBUTTONUP) {
                 // Right click - show context menu
                 POINT pt;
@@ -2273,7 +2272,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 DestroyMenu(hMenu);
                 
                 if (cmd == ID_TRAY_SHOW) {
-                    TrayIcon_Restore(g_controlWnd);
+                    TrayIcon_Restore(g_controlWnd, g_overlayWnd, g_windows.settingsWnd);
                 } else if (cmd == ID_TRAY_EXIT) {
                     TrayIcon_Remove();
                     PostQuitMessage(0);
