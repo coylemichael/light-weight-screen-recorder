@@ -167,7 +167,6 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     BOOL loggerInited = FALSE;
     BOOL configLoaded = FALSE;
     BOOL mutexOwned = FALSE;
-    BOOL hotkeyReplayRegistered = FALSE;
     BOOL hotkeyMarkerRegistered = FALSE;
     BOOL watchdogStarted = FALSE;
     int exitCode = 0;
@@ -265,6 +264,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 
     // Initialize replay buffer
     ReplayBuffer_Init(&g_replayBuffer);
+    g_replayBuffer.audioInitNotifyWnd = g_controlWnd;
     replayInited = TRUE;
 
     // Initialize logger only if debug logging is enabled in config
@@ -296,32 +296,14 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 
     // Start replay buffer if enabled in config
     if (g_config.replayEnabled) {
-        Logger_Log("Starting replay buffer (enabled in config)\n");
-        g_replayBuffer.autoClipWnd = g_controlWnd;
-        ReplayBuffer_Start(&g_replayBuffer, &g_config);
-
-        // Check for audio encoder errors
-        if (g_config.audioEnabled) {
-            AACEncoderError audioErr = (AACEncoderError)InterlockedCompareExchange(&g_replayBuffer.audioError, 0, 0);
-            if (audioErr != AAC_OK) {
-                const char* errMsg = (audioErr == AAC_ERR_ENCODER_NOT_FOUND)
-                    ? "AAC audio encoder not available.\n\n"
-                      "Windows Media Foundation AAC encoder is required for audio recording.\n"
-                      "Audio will be disabled for this session."
-                    : "Audio encoder initialization failed.\n\n"
-                      "Audio will be disabled for this session.";
-                Logger_Log("Audio encoder error at startup: %d\n", (int)audioErr);
-                MessageBoxA(NULL, errMsg, "Audio Error", MB_OK | MB_ICONWARNING);
-            }
-        }
-
-        // Register global hotkey for saving replay
-        hotkeyReplayRegistered = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
-        Logger_Log("RegisterHotKey(HOTKEY_REPLAY_SAVE, key=0x%02X): %s\n",
-                   g_config.replaySaveKey, hotkeyReplayRegistered ? "SUCCESS" : "FAILED");
-        if (!hotkeyReplayRegistered) {
-            Logger_Log("  GetLastError: %lu\n", GetLastError());
-        }
+        /* Deferred to WM_DEFERRED_INIT (posted below, handled in the control
+         * window proc). NVENC + WASAPI warmup costs ~1-3s on cold boot and
+         * blocks the main thread while the control panel is already visible,
+         * which Windows DWM detects as "not responding" and starts ghosting.
+         * Posting the work after the message loop is running keeps the UI
+         * interactive from the moment it appears. The autoClipWnd handoff
+         * happens in the deferred handler too, so it sees the same window. */
+        Logger_Log("Replay buffer enabled in config; deferring start to post-window-create\n");
     } else {
         Logger_Log("Replay buffer disabled in config\n");
     }
@@ -337,6 +319,12 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     // Start watchdog for hang detection (optional - monitors for frozen app)
     CrashHandler_StartWatchdog();
     watchdogStarted = TRUE;
+
+    // Kick off deferred startup BEFORE the message loop so the handler runs
+    // as the first message we process. Until then, the control window pumps
+    // mouse/paint/etc. normally — fully interactive while NVENC/WASAPI warm
+    // up in the background.
+    PostMessage(g_controlWnd, WM_DEFERRED_INIT, 0, 0);
 
     // Message loop with heartbeat tracking
     Logger_Log("Entering message loop\n");
@@ -370,11 +358,15 @@ cleanup:
         Logger_Log("Shutting down (msgs=%lu, hotkeys=%lu)\n", msgCount, hotkeyCount);
     }
 
-    if (hotkeyReplayRegistered) {
+    /* Unregister hotkeys unconditionally. The F5/replay hotkey is registered
+     * by the WM_DEFERRED_INIT handler in overlay.c, not by WinMain, so we
+     * can't gate the unregister on a local flag here. UnregisterHotKey is a
+     * no-op on an unregistered ID. */
+    if (g_controlWnd) {
         UnregisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE);
-    }
-    if (hotkeyMarkerRegistered) {
-        UnregisterHotKey(g_controlWnd, HOTKEY_MARKER);
+        if (hotkeyMarkerRegistered) {
+            UnregisterHotKey(g_controlWnd, HOTKEY_MARKER);
+        }
     }
 
     if (overlayCreated) {

@@ -427,6 +427,18 @@ void Logger_Log(const char* fmt, ...);
 #define WM_AUTOCLIP_SAVE_COMPLETE   (WM_USER + 3)
 #define WM_AUTOCLIP_SAVE_DELAYED    (WM_USER + 7)  /* Internal: timer-triggered deferred save */
 
+/* Deferred startup: posted by WinMain to the control window right before the
+ * message loop. Handler runs ReplayBuffer_Start + F5 hotkey registration.
+ * Audio init completion is posted back separately once the buffer thread
+ * reaches WASAPI/AAC setup. Moving this work off the boot critical path lets
+ * the control panel appear and remain interactive immediately instead of
+ * blocking ~3-4s while NVENC / WASAPI warm up (which prompts the Windows
+ * "not responding" spinner). */
+#define WM_DEFERRED_INIT            (WM_USER + 8)
+
+/* Posted by BufferThreadProc after audio init fails. wParam = AACEncoderError. */
+#define WM_AUDIO_INIT_COMPLETE      (WM_USER + 9)
+
 /* ============================================================================
  * AUTO-CLIP (Kill Feed Detection) Constants
  * ============================================================================

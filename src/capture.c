@@ -102,6 +102,91 @@ BOOL Capture_GetAllMonitorsBounds(RECT* bounds) {
     return !IsRectEmpty(bounds);
 }
 
+/* GDI monitor enumeration callback for Capture_LogMonitorTopology. */
+typedef struct {
+    int next;
+} GdiTopologyContext;
+
+static BOOL CALLBACK LogGdiMonitorProc(HMONITOR hMon, HDC hdc, LPRECT lprc, LPARAM lParam) {
+    (void)hdc; (void)lprc;
+    GdiTopologyContext* ctx = (GdiTopologyContext*)lParam;
+    MONITORINFOEXA mi;
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoA(hMon, (MONITORINFO*)&mi)) {
+        ctx->next++;
+        return TRUE;
+    }
+    Logger_Log("  GDI[%d]: device='%s' bounds=(%ld,%ld)-(%ld,%ld) %s\n",
+               ctx->next, mi.szDevice,
+               mi.rcMonitor.left, mi.rcMonitor.top,
+               mi.rcMonitor.right, mi.rcMonitor.bottom,
+               (mi.dwFlags & MONITORINFOF_PRIMARY) ? "[PRIMARY]" : "");
+    ctx->next++;
+    return TRUE;
+}
+
+void Capture_LogMonitorTopology(const CaptureState* state) {
+    Logger_Log("Monitor topology:\n");
+
+    /* DXGI outputs (the actual capture-time index space) */
+    if (state && state->adapter) {
+        for (int i = 0; i < LWSR_MAX_MONITORS; i++) {
+            IDXGIOutput* out = NULL;
+            if (FAILED(state->adapter->lpVtbl->EnumOutputs(state->adapter, i, &out))) break;
+
+            DXGI_OUTPUT_DESC desc = {0};
+            HRESULT hr = out->lpVtbl->GetDesc(out, &desc);
+            out->lpVtbl->Release(out);
+            if (FAILED(hr)) continue;
+
+            char nameA[32] = {0};
+            WideCharToMultiByte(CP_ACP, 0, desc.DeviceName, -1, nameA, sizeof(nameA), NULL, NULL);
+
+            char pnp[256] = {0};
+            DISPLAY_DEVICEA dd = { .cb = sizeof(dd) };
+            if (EnumDisplayDevicesA(nameA, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME)) {
+                strncpy_s(pnp, sizeof(pnp), dd.DeviceID, _TRUNCATE);
+            }
+
+            Logger_Log("  DXGI[%d]: device='%s' bounds=(%ld,%ld)-(%ld,%ld) attached=%d pnp=%s%s\n",
+                       i, nameA,
+                       desc.DesktopCoordinates.left, desc.DesktopCoordinates.top,
+                       desc.DesktopCoordinates.right, desc.DesktopCoordinates.bottom,
+                       desc.AttachedToDesktop ? 1 : 0,
+                       pnp[0] ? pnp : "<unresolved>",
+                       (i == state->monitorIndex) ? " [BOUND]" : "");
+        }
+        Logger_Log("  Locked target PnP: %s\n",
+                   state->targetMonitorId[0] ? state->targetMonitorId : "<none>");
+    } else {
+        Logger_Log("  DXGI: <state not initialized>\n");
+    }
+
+    /* GDI monitors (the index space the user picks from in settings) */
+    GdiTopologyContext ctx = { 0 };
+    EnumDisplayMonitors(NULL, NULL, LogGdiMonitorProc, (LPARAM)&ctx);
+
+    /* Foreground window's monitor — useful for "buffer is on wrong screen" diagnosis */
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if (fgMon) {
+            MONITORINFOEXA mi;
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoA(fgMon, (MONITORINFO*)&mi)) {
+                char title[128] = {0};
+                GetWindowTextA(fg, title, sizeof(title) - 1);
+                Logger_Log("  Foreground: hwnd=%p title='%s' on device='%s' bounds=(%ld,%ld)-(%ld,%ld)\n",
+                           (void*)fg, title, mi.szDevice,
+                           mi.rcMonitor.left, mi.rcMonitor.top,
+                           mi.rcMonitor.right, mi.rcMonitor.bottom);
+            }
+        }
+    } else {
+        Logger_Log("  Foreground: <none>\n");
+    }
+}
+
 // DWM library loading - file-scope statics for thread-safe initialization
 typedef HRESULT (WINAPI *DwmGetWindowAttributeFunc)(HWND, DWORD, PVOID, DWORD);
 static DwmGetWindowAttributeFunc s_pDwmGetWindowAttribute = NULL;
@@ -607,8 +692,10 @@ ID3D11Texture2D* Capture_GetFrameTexture(CaptureState* state, UINT64* timestamp)
     HRESULT hr = AcquireDesktopTexture(state, 0, &frameInfo, &desktopTexture);
     
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        state->statsAcquireTimeout++;
         // No new frame available - return last texture to maintain frame rate
         if (state->gpuTexture) {
+            state->statsCachedReturned++;
             if (timestamp) *timestamp = state->lastFrameTime;
             return state->gpuTexture;
         }
@@ -618,17 +705,22 @@ ID3D11Texture2D* Capture_GetFrameTexture(CaptureState* state, UINT64* timestamp)
     if (hr == DXGI_ERROR_ACCESS_LOST ||
         hr == DXGI_ERROR_DEVICE_REMOVED ||
         hr == DXGI_ERROR_DEVICE_RESET) {
+        state->statsAcquireLost++;
         state->accessLost = TRUE;
         return NULL;
     }
     
     if (FAILED(hr)) {
+        state->statsAcquireOther++;
         if (state->gpuTexture) {
+            state->statsCachedReturned++;
             if (timestamp) *timestamp = state->lastFrameTime;
             return state->gpuTexture;
         }
         return NULL;
     }
+
+    state->statsAcquireOk++;
     
     // Create or reuse GPU texture (stays on GPU, no CPU access)
     if (!state->gpuTexture) {
@@ -658,6 +750,11 @@ ID3D11Texture2D* Capture_GetFrameTexture(CaptureState* state, UINT64* timestamp)
     CopyCaptureRegionAndRelease(state, desktopTexture, state->gpuTexture);
     
     state->lastFrameTime = frameInfo.LastPresentTime.QuadPart;
+    /* Fresh DXGI frame arrived — stamp the wall-clock tick so save paths can
+     * distinguish "buffer has real recent content" from "buffer has only
+     * been re-emitting the cached texture because DXGI hasn't produced
+     * anything (FSE, sleeping display, lock screen)". */
+    state->lastFreshFrameTick = GetTickCount64();
     if (timestamp) *timestamp = state->lastFrameTime;
     
     return state->gpuTexture;
@@ -670,6 +767,113 @@ int Capture_GetRefreshRate(CaptureState* state) {
     if (!state) return DEFAULT_REFRESH_RATE;  // Safe default
     
     return state->monitorRefreshRate;
+}
+
+ULONGLONG Capture_GetMsSinceLastFreshFrame(const CaptureState* state) {
+    if (!state || state->lastFreshFrameTick == 0) return 0;
+    ULONGLONG now = GetTickCount64();
+    return (now >= state->lastFreshFrameTick) ? (now - state->lastFreshFrameTick) : 0;
+}
+
+/* Find the topmost visible window whose center is on the buffer's capture
+ * monitor. Mirrors the helper in overlay.c (kept private there for the manual
+ * clip tag); duplicated rather than exported because the two are wired to
+ * different lifetimes and we don't want a cross-module dependency just for
+ * a diagnostic. */
+typedef struct {
+    RECT mon;
+    HWND found;
+} CaptureTopFinder_;
+
+static BOOL CALLBACK CaptureTopFinderProc(HWND hwnd, LPARAM lParam) {
+    CaptureTopFinder_* f = (CaptureTopFinder_*)lParam;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (IsIconic(hwnd)) return TRUE;
+    if (GetWindowTextLengthW(hwnd) == 0) return TRUE;
+    RECT wr;
+    if (!GetWindowRect(hwnd, &wr)) return TRUE;
+    if (IsRectEmpty(&wr)) return TRUE;
+    POINT center = { (wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2 };
+    if (!PtInRect(&f->mon, center)) return TRUE;
+    f->found = hwnd;
+    return FALSE;
+}
+
+static void DescribeHwndProc(HWND hwnd, char* outProc, int outProcSize, char* outTitle, int outTitleSize) {
+    if (outProc && outProcSize > 0) outProc[0] = '\0';
+    if (outTitle && outTitleSize > 0) outTitle[0] = '\0';
+    if (!hwnd) return;
+
+    if (outTitle && outTitleSize > 0) {
+        GetWindowTextA(hwnd, outTitle, outTitleSize - 1);
+        outTitle[outTitleSize - 1] = '\0';
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return;
+    char exePath[MAX_PATH];
+    DWORD pathSize = MAX_PATH;
+    BOOL ok = QueryFullProcessImageNameA(hp, 0, exePath, &pathSize);
+    CloseHandle(hp);
+    if (!ok) return;
+    const char* slash = strrchr(exePath, '\\');
+    const char* base = slash ? slash + 1 : exePath;
+    if (outProc && outProcSize > 0) {
+        strncpy(outProc, base, outProcSize - 1);
+        outProc[outProcSize - 1] = '\0';
+    }
+}
+
+void Capture_LogStatsHeartbeat(CaptureState* state) {
+    if (!state) return;
+
+    unsigned int ok      = state->statsAcquireOk;
+    unsigned int timeout = state->statsAcquireTimeout;
+    unsigned int lost    = state->statsAcquireLost;
+    unsigned int other   = state->statsAcquireOther;
+    unsigned int cached  = state->statsCachedReturned;
+    state->statsAcquireOk = 0;
+    state->statsAcquireTimeout = 0;
+    state->statsAcquireLost = 0;
+    state->statsAcquireOther = 0;
+    state->statsCachedReturned = 0;
+
+    ULONGLONG msSinceFresh = Capture_GetMsSinceLastFreshFrame(state);
+
+    /* Foreground window context */
+    HWND fg = GetForegroundWindow();
+    char fgProc[64] = {0};
+    char fgTitle[96] = {0};
+    DescribeHwndProc(fg, fgProc, sizeof(fgProc), fgTitle, sizeof(fgTitle));
+    HMONITOR fgMon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) : NULL;
+    char fgMonDevice[32] = "<none>";
+    if (fgMon) {
+        MONITORINFOEXA mi = { .cbSize = sizeof(mi) };
+        if (GetMonitorInfoA(fgMon, (MONITORINFO*)&mi)) {
+            strncpy_s(fgMonDevice, sizeof(fgMonDevice), mi.szDevice, _TRUNCATE);
+        }
+    }
+
+    /* Topmost on the buffer's bound monitor */
+    char topProc[64] = "<none>";
+    char topTitle[96] = {0};
+    if (state->initialized) {
+        CaptureTopFinder_ finder = { state->outputDesc.DesktopCoordinates, NULL };
+        EnumWindows(CaptureTopFinderProc, (LPARAM)&finder);
+        if (finder.found) {
+            DescribeHwndProc(finder.found, topProc, sizeof(topProc), topTitle, sizeof(topTitle));
+        }
+    }
+
+    Logger_Log("CaptureStats: window=ok:%u timeout:%u lost:%u other:%u cached_returned:%u | "
+               "ms_since_fresh=%llu | fg='%s' [%s] on=%s | buffer_mon_top='%s' [%s]\n",
+               ok, timeout, lost, other, cached,
+               msSinceFresh,
+               fgProc[0] ? fgProc : "<none>", fgTitle, fgMonDevice,
+               topProc, topTitle);
 }
 
 void Capture_Shutdown(CaptureState* state) {

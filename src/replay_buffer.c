@@ -36,6 +36,7 @@
 #include "kill_feed_sampler.h"
 #include "leak_tracker.h"
 #include "mem_utils.h"
+#include "debug_console.h"  /* For CaptureStats heartbeat gating */
 #include <mmsystem.h>  /* For timeBeginPeriod/timeEndPeriod */
 #include <stdio.h>     /* For snprintf */
 
@@ -374,7 +375,10 @@ cleanup:
 
 void ReplayBuffer_Shutdown(ReplayBufferState* state) {
     if (!state) return;
-    ReplayBuffer_Stop(state);
+    if (!ReplayBuffer_Stop(state)) {
+        ReplayLog("ReplayBuffer_Shutdown: buffer thread did not stop; skipping local teardown to avoid racing hung thread\n");
+        return;
+    }
     
     /* Close event handles - use SAFE_CLOSE_HANDLE for NULL-check and NULL-set */
     SAFE_CLOSE_HANDLE(state->hReadyEvent);
@@ -410,7 +414,14 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config) {
     LWSR_ASSERT(config != NULL);
     
     if (!state || !config) return FALSE;
-    if (state->isBuffering) return TRUE;
+    if (state->isBuffering) {
+        LONG currentState = InterlockedCompareExchange(&state->state, 0, 0);
+        if (currentState == REPLAY_STATE_STOPPING || currentState == REPLAY_STATE_ERROR) {
+            ReplayLog("ReplayBuffer_Start: refusing start while buffer thread state=%ld is still active\n", currentState);
+            return FALSE;
+        }
+        return TRUE;
+    }
     
     state->enabled = config->replayEnabled;
     state->durationSeconds = config->replayDuration;
@@ -473,24 +484,29 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config) {
         InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
         return FALSE;
     }
-    
-    /* Wait up to 5 seconds for the buffer thread to become ready */
-    DWORD waitResult = WaitForSingleObject(state->hReadyEvent, 5000);
-    if (waitResult != WAIT_OBJECT_0) {
-        ReplayLog("Timeout waiting for buffer thread to become ready\n");
-        /* Don't fail - thread is running, just not ready yet */
-    }
-    
+
+    /* Fire-and-forget: buffer thread initializes NVENC/WASAPI/etc. in the
+     * background and sets state->bufferReady when it has captured enough
+     * frames to honor a save. All callers (F5 hotkey, auto-clip, settings)
+     * gate on bufferReady independently, so returning before readiness is
+     * safe. Previously we WaitForSingleObject(hReadyEvent, 5000) here so
+     * the function "felt" synchronous, but that blocked whichever thread
+     * called Start — currently the UI thread via WM_DEFERRED_INIT, which
+     * caused the ~5s "not responding" spinner on the control panel. The
+     * wait result was logged and discarded anyway; nothing depended on it. */
+
     return state->isBuffering;
 }
 
-void ReplayBuffer_Stop(ReplayBufferState* state) {
-    if (!state || !state->isBuffering) return;
+BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
+    if (!state) return FALSE;
+    if (!state->isBuffering) return TRUE;
     
     /* Log final leak tracker status before shutdown */
     LeakTracker_LogStatusForced();
     
     /* Signal stop via event (proper cross-thread communication) */
+    InterlockedExchange(&state->bufferReady, FALSE);
     (void)InterlockedExchange(&state->state, REPLAY_STATE_STOPPING);
     SetEvent(state->hStopEvent);
     
@@ -502,9 +518,9 @@ void ReplayBuffer_Stop(ReplayBufferState* state) {
         
         if (waitResult == WAIT_TIMEOUT) {
             /* Thread is hung - leak resources safely (TerminateThread doesn't work
-             * for NVENC threads). The thread handle is closed below but the thread
-             * itself and its resources (encoder, textures, etc.) are leaked. */
-            ReplayLog("WARNING: Buffer thread hung (10s timeout), leaking resources\n");
+             * for NVENC threads). Keep isBuffering TRUE and keep the thread handle
+             * open so callers cannot start a second buffer thread on top of it. */
+            ReplayLog("WARNING: Buffer thread hung (10s timeout), refusing to mark stopped\n");
 
             /* Drop our handle on the encoder; the hung thread still owns it.
              * NVENC session cannot be safely destroyed from this thread. */
@@ -512,11 +528,18 @@ void ReplayBuffer_Stop(ReplayBufferState* state) {
             if (video->encoder) {
                 video->encoder = NULL;
             }
+            return FALSE;
+        } else if (waitResult == WAIT_FAILED) {
+            ReplayLog("WARNING: WaitForSingleObject(bufferThread) failed (GetLastError=%lu); refusing to mark stopped\n", GetLastError());
+            return FALSE;
         }
         
         SAFE_CLOSE_HANDLE(state->bufferThread);
     }
     state->isBuffering = FALSE;
+    InterlockedExchange(&state->bufferReady, FALSE);
+    InterlockedExchange(&state->state, REPLAY_STATE_UNINITIALIZED);
+    return TRUE;
 }
 
 BOOL ReplayBuffer_IsActive(const ReplayBufferState* state) {
@@ -551,6 +574,24 @@ BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
     LONG frames = InterlockedCompareExchange(&state->framesCaptured, 0, 0);
     if (frames < MIN_FRAMES_FOR_SAVE) {
         ReplayLog("SaveAsync rejected: only %d frames captured (need %d)\n", frames, MIN_FRAMES_FOR_SAVE);
+        return FALSE;
+    }
+
+    /* Reject if DXGI hasn't delivered a fresh frame recently. Without this,
+     * an FSE game (Marathon, ARK, any DX11/12 exclusive-fullscreen title)
+     * causes Desktop Duplication to return WAIT_TIMEOUT continuously, and
+     * Capture_GetFrameTexture re-emits the cached pre-FSE texture at full
+     * fps until the ring buffer is entirely stale content. F5/auto-clip
+     * then dumps 30s of frozen pre-FSE pixels. Refusing here surfaces the
+     * problem (audible beep on F5, debug log line) instead of silently
+     * producing wrong clips. See CAPTURE_STALENESS_THRESHOLD_MS. */
+    ULONGLONG msSinceFresh = Capture_GetMsSinceLastFreshFrame(&g_capture);
+    if (msSinceFresh > CAPTURE_STALENESS_THRESHOLD_MS) {
+        ReplayLog("SaveAsync rejected: no fresh capture frame for %llu ms "
+                  "(>%d ms threshold). Likely causes: foreground game is in fullscreen-exclusive "
+                  "mode (switch to borderless windowed), display is sleeping, or session is locked. "
+                  "Buffer contents would be stale.\n",
+                  msSinceFresh, CAPTURE_STALENESS_THRESHOLD_MS);
         return FALSE;
     }
     
@@ -1243,6 +1284,13 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
         if (coInitialized) CoUninitialize();
         return 1;
     }
+
+    /* One-shot topology dump: makes wrong-monitor configs obvious in logs
+     * (e.g. user picked monitor 1 in settings but DXGI bound output 0 because
+     * the PnP lock was set at app-init time before SetMonitor ran). Without
+     * this, a "buffer is on wrong screen" symptom only surfaces when a profile
+     * game becomes foreground and the sampler attach-time mismatch warning fires. */
+    Capture_LogMonitorTopology(capture);
     
     int width = rect.right - rect.left;
     int height = rect.bottom - rect.top;
@@ -1321,6 +1369,12 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
     /* Store audio error for caller to check */
     if (state->audioEnabled && !audioActive && audioErr != AAC_OK) {
         InterlockedExchange(&state->audioError, (LONG)audioErr);
+        HWND notifyWnd = state->audioInitNotifyWnd;
+        if (notifyWnd) {
+            if (!PostMessage(notifyWnd, WM_AUDIO_INIT_COMPLETE, (WPARAM)audioErr, 0)) {
+                ReplayLog("PostMessage(WM_AUDIO_INIT_COMPLETE) failed (GetLastError=%lu)\n", GetLastError());
+            }
+        }
     }
     
     // Timing - use floating point for precise frame intervals
@@ -1364,13 +1418,19 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
     int lastStaleCheckFrames = 0;
     int lastStaleCheckAttempts = 0;
     const ULONGLONG STALE_CHECK_INTERVAL_MS = 10000;
-    
-    // Transition to CAPTURING state and signal ready
-    // (but don't signal hReadyEvent until we have frames)
+
+    /* Capture-stats heartbeat: only useful when actively investigating a
+     * "clip contents wrong" report, so gated on the debug console being open.
+     * Emits AcquireNextFrame result counts plus foreground/topmost-on-buffer
+     * context so a repro can prove (rather than assume) whether DXGI is
+     * stalled, fresh, or somewhere in between. */
+    ULONGLONG lastCaptureStatsTick = 0;
+    const ULONGLONG CAPTURE_STATS_INTERVAL_MS = 5000;
+
+    // Transition to CAPTURING state. Readiness is signaled once we have frames.
     InterlockedExchange(&state->state, REPLAY_STATE_CAPTURING);
-    InterlockedExchange(&state->bufferReady, TRUE);  // Legacy flag (atomic write)
     ReplayLog("Buffer thread ready, entering capture loop\n");
-    
+
     // Build wait handle array for event-driven loop
     HANDLE waitHandles[2] = { state->hStopEvent, state->hSaveRequestEvent };
     
@@ -1399,6 +1459,18 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                 lastStaleCheckTick = nowTick;
                 lastStaleCheckFrames = frameCount;
                 lastStaleCheckAttempts = attemptCount;
+            }
+        }
+
+        /* Capture-stats heartbeat (debug-console-gated). Cheap when console
+         * closed: one GetTickCount64 + one compare per iteration. */
+        if (DebugConsole_IsOpen()) {
+            ULONGLONG nowTick = GetTickCount64();
+            if (lastCaptureStatsTick == 0) {
+                lastCaptureStatsTick = nowTick;
+            } else if (nowTick - lastCaptureStatsTick >= CAPTURE_STATS_INTERVAL_MS) {
+                Capture_LogStatsHeartbeat(capture);
+                lastCaptureStatsTick = nowTick;
             }
         }
 
@@ -1541,6 +1613,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                     lastSubmittedSlot = s;
                     LONG newCount = InterlockedIncrement(&state->framesCaptured);
                     if (newCount == MIN_FRAMES_FOR_SAVE) {
+                        InterlockedExchange(&state->bufferReady, TRUE);
                         SetEvent(state->hReadyEvent);
                         ReplayLog("Minimum frames captured (%d), ready for saves\n", MIN_FRAMES_FOR_SAVE);
                     }
@@ -1581,7 +1654,8 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                                         KillFeedSampler_Shutdown(kfSampler);
                                         kfSampler = NULL;
                                         state->killFeedSampler = NULL;
-                                        ReplayLog("Auto-clip sampler shut down (game lost focus)\n");
+                                        ReplayLog("Auto-clip sampler shut down (was bound to '%s')\n",
+                                                  currentProfile ? currentProfile->id : "<none>");
                                     }
                                     currentProfile = matched;
                                     if (matched && matched->userEnabled) {
@@ -1589,9 +1663,38 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                                                                          state->autoClipWnd);
                                         if (kfSampler) {
                                             state->killFeedSampler = kfSampler;
-                                            ReplayLog("Auto-clip sampler initialized for '%s'\n",
+                                            ReplayLog("Auto-clip sampler initialized for '%s' (foreground match, re-attach OK)\n",
                                                       matched->id);
+
+                                            /* Cross-monitor sanity check: if the
+                                             * profile game's window is NOT on the
+                                             * monitor the buffer is capturing, the
+                                             * sampler will read the wrong region
+                                             * for kill-feed detection AND any clip
+                                             * saved will not show the game. Log
+                                             * loudly so users can correct the
+                                             * replay monitor setting. */
+                                            HWND fgWnd = GetForegroundWindow();
+                                            if (fgWnd) {
+                                                RECT wr;
+                                                if (GetWindowRect(fgWnd, &wr) && !IsRectEmpty(&wr)) {
+                                                    POINT center = { (wr.left + wr.right) / 2,
+                                                                      (wr.top + wr.bottom) / 2 };
+                                                    int gameMon = -1;
+                                                    RECT gameMonRect;
+                                                    if (Capture_GetMonitorFromPoint(center, &gameMonRect, &gameMon)) {
+                                                        if (gameMon != state->monitorIndex) {
+                                                            ReplayLog("WARNING: '%s' is on monitor %d but replay buffer "
+                                                                      "is capturing monitor %d -- detection AND saved clips "
+                                                                      "will be WRONG. Update Settings > Video > Replay monitor.\n",
+                                                                      matched->id, gameMon, state->monitorIndex);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
+                                    } else if (!matched) {
+                                        ReplayLog("Auto-clip: foreground changed, no catalog profile matches current foreground\n");
                                     }
                                 }
                             }
@@ -1606,8 +1709,14 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                         }
                     }
 
-                    /* Feed kill feed sampler (handles scan interval internally) */
-                    if (kfSampler) {
+                    /* Feed kill feed sampler (handles scan interval internally).
+                     * Skip on stale frames: otherwise NCC would run against the
+                     * cached pre-FSE texture and potentially trigger an
+                     * auto-clip save on stale content. The save path also
+                     * rejects on staleness, but skipping here saves the
+                     * NCC CPU cost. */
+                    if (kfSampler &&
+                        Capture_GetMsSinceLastFreshFrame(capture) <= CAPTURE_STALENESS_THRESHOLD_MS) {
                         KillFeedSampler_FeedFrame(kfSampler, capture, bgraTexture);
                     }
                     
@@ -1634,6 +1743,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                             
                             // Signal ready event once we have enough frames
                             if (newCount == MIN_FRAMES_FOR_SAVE) {
+                                InterlockedExchange(&state->bufferReady, TRUE);
                                 SetEvent(state->hReadyEvent);
                                 ReplayLog("Minimum frames captured (%d), ready for saves\n", MIN_FRAMES_FOR_SAVE);
                             }

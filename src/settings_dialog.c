@@ -1207,8 +1207,14 @@ static DWORD WINAPI ReplayReloadWorker(LPVOID param) {
     Logger_Log("Replay reload worker: starting Stop/Start for duration=%ds\n",
                g_config.replayDuration);
     Logger_ResetHeartbeat(THREAD_BUFFER);
-    ReplayBuffer_Stop(&g_replayBuffer);
-    ReplayBuffer_Start(&g_replayBuffer, &g_config);
+    if (!ReplayBuffer_Stop(&g_replayBuffer)) {
+        Logger_Log("Replay reload worker: Stop timed out; refusing restart to avoid overlapping buffer threads\n");
+        InterlockedExchange(&s_replayReloadInFlight, 0);
+        return 1;
+    }
+    if (!ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
+        Logger_Log("Replay reload worker: Start failed after successful Stop\n");
+    }
     Logger_Log("Replay reload worker: done\n");
     InterlockedExchange(&s_replayReloadInFlight, 0);
     return 0;
@@ -1377,14 +1383,18 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     
                     if (g_config.replayEnabled && !wasEnabled) {
                         Logger_Log("Starting replay buffer from settings\n");
-                        ReplayBuffer_Start(&g_replayBuffer, &g_config);
-                        /* CheckAudioError called from overlay.c if needed */
-                        BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
-                        Logger_Log("RegisterHotKey from settings: %s (key=0x%02X)\n", ok ? "OK" : "FAILED", g_config.replaySaveKey);
+                        if (ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
+                            BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
+                            Logger_Log("RegisterHotKey from settings: %s (key=0x%02X)\n", ok ? "OK" : "FAILED", g_config.replaySaveKey);
+                        } else {
+                            Logger_Log("ReplayBuffer_Start from settings failed\n");
+                        }
                     } else if (!g_config.replayEnabled && wasEnabled) {
                         Logger_Log("Stopping replay buffer from settings\n");
                         UnregisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE);
-                        ReplayBuffer_Stop(&g_replayBuffer);
+                        if (!ReplayBuffer_Stop(&g_replayBuffer)) {
+                            Logger_Log("ReplayBuffer_Stop from settings timed out; buffer remains active\n");
+                        }
                     }
                     break;
                 }

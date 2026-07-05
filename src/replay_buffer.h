@@ -75,6 +75,9 @@ typedef struct {
     
     // Auto-clip: window to receive kill detector messages (WM_AUTOCLIP_*)
     HWND autoClipWnd;
+
+    // Audio init completion notification (WM_AUDIO_INIT_COMPLETE)
+    HWND audioInitNotifyWnd;
     
     // Kill feed sampler instance (created by buffer thread)
     void* killFeedSampler;  /* KillFeedSampler* — opaque to avoid header dependency */
@@ -83,7 +86,7 @@ typedef struct {
 BOOL ReplayBuffer_Init(ReplayBufferState* state);
 void ReplayBuffer_Shutdown(ReplayBufferState* state);
 BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config);
-void ReplayBuffer_Stop(ReplayBufferState* state);
+BOOL ReplayBuffer_Stop(ReplayBufferState* state);
 
 /* Returns TRUE while the buffer thread holds NVENC / capture resources
  * (STARTING, CAPTURING, or STOPPING). Used by Recording_Start to enforce

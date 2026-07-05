@@ -41,6 +41,7 @@
 #include "markers.h"
 #include "debug_console.h"
 #include "kill_feed_sampler.h"
+#include "game_profile.h"
 
 
 #pragma comment(lib, "comctl32.lib")
@@ -491,6 +492,131 @@ static BOOL GetForegroundGameName(char* outBuf, int outSize)
     memcpy(outBuf, base, len);
     outBuf[len] = '\0';
     return TRUE;
+}
+
+/*
+ * Find the topmost visible window whose center sits on the given monitor.
+ * EnumWindows iterates in Z-order top-to-bottom, so the first match is the
+ * frontmost. Skips tool windows, hidden windows, minimized windows, and
+ * windows with no title (overlays, etc.).
+ *
+ * Used by ResolveClipGameName to figure out what was actually visible on
+ * the replay buffer's capture monitor — which is what the buffered frames
+ * actually contain.
+ */
+typedef struct {
+    RECT monRect;
+    HWND foundHwnd;
+} TopWindowFinder_;
+
+static BOOL CALLBACK FindTopWindow_Callback(HWND hwnd, LPARAM lParam)
+{
+    TopWindowFinder_* f = (TopWindowFinder_*)lParam;
+
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (IsIconic(hwnd)) return TRUE;
+    if (GetWindowTextLengthW(hwnd) == 0) return TRUE;
+
+    RECT wr;
+    if (!GetWindowRect(hwnd, &wr)) return TRUE;
+    if (IsRectEmpty(&wr)) return TRUE;
+
+    POINT center = { (wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2 };
+    if (!PtInRect(&f->monRect, center)) return TRUE;
+
+    f->foundHwnd = hwnd;
+    return FALSE;  /* stop — topmost found */
+}
+
+static BOOL FindTopWindowProcessOnMonitor(const RECT* monRect, char* outProc, int outProcSize)
+{
+    if (outProc && outProcSize > 0) outProc[0] = '\0';
+    if (!monRect) return FALSE;
+
+    TopWindowFinder_ finder = { *monRect, NULL };
+    EnumWindows(FindTopWindow_Callback, (LPARAM)&finder);
+    if (!finder.foundHwnd) return FALSE;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(finder.foundHwnd, &pid);
+    if (!pid) return FALSE;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return FALSE;
+
+    char exePath[MAX_PATH];
+    DWORD pathSize = MAX_PATH;
+    BOOL ok = QueryFullProcessImageNameA(hProc, 0, exePath, &pathSize);
+    CloseHandle(hProc);
+    if (!ok) return FALSE;
+
+    char* slash = strrchr(exePath, '\\');
+    char* base = slash ? slash + 1 : exePath;
+    char* dot = strrchr(base, '.');
+    int len = dot ? (int)(dot - base) : (int)strlen(base);
+    if (len <= 0 || len >= outProcSize) return FALSE;
+
+    memcpy(outProc, base, len);
+    outProc[len] = '\0';
+    return TRUE;
+}
+
+/*
+ * Resolve the game name for a manual replay clip.
+ *
+ * The replay buffer captures a fixed monitor — it does not follow specific
+ * windows. So the tag must reflect what was visible on THAT monitor, not
+ * whichever process happens to be in the global foreground (which may be on
+ * a different monitor) and not just any profile game that happens to be
+ * running (which may not be visible).
+ *
+ * Strategy: find the topmost visible window on the buffer's capture monitor
+ * (a good proxy for what the buffered frames actually show). If that
+ * window's process is a catalog profile, use the profile's display name;
+ * otherwise use the raw process basename. Falls back to the global
+ * foreground only when the buffer's monitor can't be resolved.
+ */
+static void ResolveClipGameName(char* outBuf, int outSize)
+{
+    outBuf[0] = '\0';
+
+    int bufMonIdx = g_replayBuffer.monitorIndex;
+    RECT bufMonRect = {0};
+    BOOL haveBufMon = Capture_GetMonitorBoundsByIndex(bufMonIdx, &bufMonRect);
+
+    if (!haveBufMon) {
+        /* Buffer monitor unresolvable — fall back to legacy foreground tag. */
+        GetForegroundGameName(outBuf, outSize);
+        Logger_Log("Manual clip tag: '%s' (fallback: buffer monitor idx=%d unresolved)\n",
+                   outBuf[0] ? outBuf : "<none>", bufMonIdx);
+        return;
+    }
+
+    char topProc[64] = {0};
+    BOOL gotTop = FindTopWindowProcessOnMonitor(&bufMonRect, topProc, sizeof(topProc));
+
+    /* Diagnostic context — log foreground vs. buffer-monitor top so post-hoc
+     * analysis of a mislabeled or empty-tag clip can find the disagreement. */
+    char fgBase[64] = {0};
+    BOOL gotFg = GetForegroundGameName(fgBase, sizeof(fgBase));
+    Logger_Log("Manual clip resolve: buffer_monitor=%d foreground='%s' buffer_monitor_top='%s'\n",
+               bufMonIdx,
+               gotFg ? fgBase : "<none>",
+               gotTop ? topProc : "<none>");
+
+    if (!gotTop) {
+        Logger_Log("Manual clip tag: <none> (no visible window on buffer monitor %d)\n", bufMonIdx);
+        return;
+    }
+
+    /* Prefer profile display name when the top window's process is a known game. */
+    GameProfile* p = GameProfile_FindByExe(topProc);
+    const char* tag = p ? p->displayName : topProc;
+    strncpy(outBuf, tag, outSize - 1);
+    outBuf[outSize - 1] = '\0';
+
+    Logger_Log("Manual clip tag: '%s' (top window on buffer monitor %d%s)\n",
+               outBuf, bufMonIdx, p ? ", profile match" : "");
 }
 
 /*
@@ -1241,6 +1367,20 @@ static HBRUSH g_ctlBgBrush = NULL;    /* Cached background brush for WM_CTLCOLOR
  * large WM_DRAWITEM handler for better readability and maintainability.
  */
 
+static void ShowAudioInitError(HWND hwnd, AACEncoderError audioErr) {
+    if (audioErr == AAC_OK) return;
+
+    const char* errMsg = (audioErr == AAC_ERR_ENCODER_NOT_FOUND)
+        ? "AAC audio encoder not available.\n\n"
+          "Windows Media Foundation AAC encoder is required for audio recording.\n"
+          "Audio will be disabled for this session."
+        : "Audio encoder initialization failed.\n\n"
+          "Audio will be disabled for this session.";
+
+    Logger_Log("Audio encoder error at startup: %d\n", (int)audioErr);
+    MessageBoxA(hwnd, errMsg, "Audio Error", MB_OK | MB_ICONWARNING);
+}
+
 /**
  * Draw a mode button (Capture Area, Capture Window, etc.) with selection state.
  * When settings dialog is open, shows tab labels (Video, Replay, Audio) instead.
@@ -1513,6 +1653,45 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             // Start replay buffer health check timer (every 2 seconds)
             SetTimer(hwnd, ID_TIMER_REPLAY_CHECK, 2000, NULL);
             
+            return 0;
+        }
+
+        case WM_DEFERRED_INIT: {
+            /* Heavy startup deferred from WinMain so the message loop is
+             * already running before NVENC/WASAPI warm up. Without this, the
+             * 1-3s blocking init in ReplayBuffer_Start triggers the Windows
+             * "not responding" spinner on the just-created control panel.
+             * This handler runs exactly once (WinMain posts it just before
+             * the message loop, and nothing else sends WM_DEFERRED_INIT). */
+            Logger_Log("WM_DEFERRED_INIT: starting deferred initialization\n");
+
+            if (g_config.replayEnabled) {
+                Logger_Log("Starting replay buffer (enabled in config)\n");
+                g_replayBuffer.autoClipWnd = hwnd;
+                BOOL started = ReplayBuffer_Start(&g_replayBuffer, &g_config);
+
+                /* Register F5 (or user-configured) global hotkey for replay
+                 * save. There is a brief gap between window-show and this
+                 * call where F5 is unbound; acceptable tradeoff for not
+                 * blocking the UI thread on NVENC warmup. */
+                if (started) {
+                    BOOL ok = RegisterHotKey(hwnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
+                    Logger_Log("RegisterHotKey(HOTKEY_REPLAY_SAVE, key=0x%02X): %s\n",
+                               g_config.replaySaveKey, ok ? "SUCCESS" : "FAILED");
+                    if (!ok) {
+                        Logger_Log("  GetLastError: %lu\n", GetLastError());
+                    }
+                } else {
+                    Logger_Log("ReplayBuffer_Start failed during deferred init; replay hotkey not registered\n");
+                }
+            }
+
+            Logger_Log("WM_DEFERRED_INIT: complete\n");
+            return 0;
+        }
+
+        case WM_AUDIO_INIT_COMPLETE: {
+            ShowAudioInitError(hwnd, (AACEncoderError)wParam);
             return 0;
         }
         
@@ -1926,9 +2105,11 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     return 0;
                 }
                 
-                // Generate filename with game subfolder
+                // Generate filename with game subfolder, biased toward
+                // catalog profiles so a launcher stealing focus over the
+                // configured game doesn't misfile the clip.
                 char gameName[64];
-                GetForegroundGameName(gameName, sizeof(gameName));
+                ResolveClipGameName(gameName, sizeof(gameName));
                 char filename[MAX_PATH];
                 BuildGameSavePath(filename, sizeof(filename), "Replay", gameName);
                 
