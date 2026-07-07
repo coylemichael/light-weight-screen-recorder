@@ -1,0 +1,964 @@
+
+=== Community 0  (89 nodes) ===
+  top files:
+     47  src/nvEncodeAPI.h
+     42  <no-file>
+  top nodes by degree:
+    d=89   _NV_ENCODE_API_FUNCTION_LIST                 src/nvEncodeAPI.h:L4587
+    d=1    version                                      src/nvEncodeAPI.h:L4589
+    d=1    reserved                                     src/nvEncodeAPI.h:L4590
+    d=1    PNVENCOPENENCODESESSION                      -:-
+    d=1    nvEncOpenEncodeSession                       src/nvEncodeAPI.h:L4591
+    d=1    PNVENCGETENCODEGUIDCOUNT                     -:-
+    d=1    nvEncGetEncodeGUIDCount                      src/nvEncodeAPI.h:L4592
+    d=1    PNVENCGETENCODEPROFILEGUIDCOUNT              -:-
+  linked to communities: 35(1)
+
+=== Community 1  (82 nodes) ===
+  top files:
+     31  src/overlay.c
+     24  <no-file>
+      8  src/tray_icon.c
+      6  src/markers.c
+  top nodes by degree:
+    d=53   overlay.c                                    src/overlay.c:L1
+    d=38   ControlWndProc()                             src/overlay.c:L1570
+    d=17   OverlayWndProc()                             src/overlay.c:L1094
+    d=12   Overlay_StartRecording()                     src/overlay.c:L891
+    d=11   Overlay_StopRecording()                      src/overlay.c:L961
+    d=10   BOOL                                         -:-
+    d=10   tray_icon.c                                  src/tray_icon.c:L1
+    d=9    Recording_IsActive()                         src/recording.c:L277
+  linked to communities: 2(20), 4(12), 22(9), 21(7)
+
+=== Community 2  (76 nodes) ===
+  top files:
+     17  <no-file>
+     11  src/kill_feed_sampler.c
+      6  src/audio_device.c
+      5  src/replay_buffer.c
+  top nodes by degree:
+    d=39   replay_buffer.c                              src/replay_buffer.c:L1
+    d=23   logger.h                                     src/logger.h:L1
+    d=22   kill_feed_sampler.c                          src/kill_feed_sampler.c:L1
+    d=21   constants.h                                  src/constants.h:L1
+    d=18   mem_utils.h                                  src/mem_utils.h:L1
+    d=17   main.c                                       src/main.c:L1
+    d=13   config.h                                     src/config.h:L1
+    d=11   audio_device.c                               src/audio_device.c:L1
+  linked to communities: 4(26), 1(20), 11(17), 3(15)
+
+=== Community 3  (63 nodes) ===
+  top files:
+     28  <no-file>
+     21  src/nvenc_encoder.c
+      8  src/recording.c
+      3  src/gpu_converter.c
+  top nodes by degree:
+    d=26   nvenc_encoder.c                              src/nvenc_encoder.c:L1
+    d=16   Recording_Start()                            src/recording.c:L61
+    d=15   NVENCEncoder                                 -:-
+    d=14   InitVideoPipeline()                          src/replay_buffer.c:L698
+    d=13   recording.c                                  src/recording.c:L1
+    d=11   NVENCEncoder_Create()                        src/nvenc_encoder.c:L387
+    d=9    BOOL                                         -:-
+    d=9    NVENCEncoder_Destroy()                       src/nvenc_encoder.c:L744
+  linked to communities: 2(15), 4(9), 1(7), 17(4)
+
+=== Community 4  (62 nodes) ===
+  top files:
+     29  src/capture.c
+     25  <no-file>
+      4  src/kill_feed_sampler.c
+      2  src/replay_buffer.c
+  top nodes by degree:
+    d=53   Logger_Log()                                 src/logger.c:L320
+    d=36   BufferThreadProc()                           src/replay_buffer.c:L1223
+    d=32   capture.c                                    src/capture.c:L1
+    d=17   CaptureState                                 -:-
+    d=15   BOOL                                         -:-
+    d=13   Capture_SetRegion()                          src/capture.c:L442
+    d=10   KillFeedSampler_Init()                       src/kill_feed_sampler.c:L655
+    d=9    Capture_ReinitDuplication()                  src/capture.c:L893
+  linked to communities: 2(26), 12(13), 1(12), 7(11)
+
+=== Community 5  (59 nodes) ===
+  top files:
+     54  src/nvEncodeAPI.h
+      5  <no-file>
+  top nodes by degree:
+    d=64   _NV_ENC_CONFIG_H264                          src/nvEncodeAPI.h:L1801
+    d=1    enableTemporalSVC                            src/nvEncodeAPI.h:L1803
+    d=1    enableStereoMVC                              src/nvEncodeAPI.h:L1804
+    d=1    hierarchicalPFrames                          src/nvEncodeAPI.h:L1805
+    d=1    hierarchicalBFrames                          src/nvEncodeAPI.h:L1806
+    d=1    outputBufferingPeriodSEI                     src/nvEncodeAPI.h:L1807
+    d=1    outputPictureTimingSEI                       src/nvEncodeAPI.h:L1808
+    d=1    outputAUD                                    src/nvEncodeAPI.h:L1809
+  linked to communities: 8(3), 35(1), 24(1), 6(1)
+
+=== Community 6  (55 nodes) ===
+  top files:
+     52  src/nvEncodeAPI.h
+      3  <no-file>
+  top nodes by degree:
+    d=58   _NV_ENC_CONFIG_HEVC                          src/nvEncodeAPI.h:L1911
+    d=3    NV_ENC_TEMPORAL_FILTER_LEVEL                 -:-
+    d=1    level                                        src/nvEncodeAPI.h:L1913
+    d=1    tier                                         src/nvEncodeAPI.h:L1914
+    d=1    NV_ENC_HEVC_CUSIZE                           -:-
+    d=1    minCUSize                                    src/nvEncodeAPI.h:L1915
+    d=1    maxCUSize                                    src/nvEncodeAPI.h:L1916
+    d=1    useConstrainedIntraPred                      src/nvEncodeAPI.h:L1917
+  linked to communities: 8(4), 35(1), 5(1)
+
+=== Community 7  (54 nodes) ===
+  top files:
+     19  src/crash_handler.c
+     15  <no-file>
+      8  src/logger.c
+      5  src/config.c
+  top nodes by degree:
+    d=30   WinMain()                                    src/main.c:L154
+    d=21   crash_handler.c                              src/crash_handler.c:L1
+    d=10   logger.c                                     src/logger.c:L1
+    d=9    HandleCrash()                                src/crash_handler.c:L305
+    d=7    WatchdogThread()                             src/crash_handler.c:L498
+    d=7    Logger_Heartbeat()                           src/logger.c:L364
+    d=6    config.c                                     src/config.c:L1
+    d=6    Config_Save()                                src/config.c:L290
+  linked to communities: 2(13), 4(11), 29(4), 12(3)
+
+=== Community 8  (52 nodes) ===
+  top files:
+     48  src/nvEncodeAPI.h
+      4  <no-file>
+  top nodes by degree:
+    d=57   _NV_ENC_CONFIG_AV1                           src/nvEncodeAPI.h:L2056
+    d=3    NV_ENC_BFRAME_REF_MODE                       -:-
+    d=3    NV_ENC_NUM_REF_FRAMES                        -:-
+    d=3    NV_ENC_BIT_DEPTH                             -:-
+    d=1    level                                        src/nvEncodeAPI.h:L2058
+    d=1    tier                                         src/nvEncodeAPI.h:L2059
+    d=1    NV_ENC_AV1_PART_SIZE                         -:-
+    d=1    minPartSize                                  src/nvEncodeAPI.h:L2060
+  linked to communities: 6(4), 24(3), 5(3), 35(1)
+
+=== Community 9  (49 nodes) ===
+  top files:
+     45  src/nvEncodeAPI.h
+      4  <no-file>
+  top nodes by degree:
+    d=51   _NV_ENC_RC_PARAMS                            src/nvEncodeAPI.h:L1551
+    d=1    version                                      src/nvEncodeAPI.h:L1553
+    d=1    NV_ENC_PARAMS_RC_MODE                        -:-
+    d=1    rateControlMode                              src/nvEncodeAPI.h:L1554
+    d=1    constQP                                      src/nvEncodeAPI.h:L1555
+    d=1    averageBitRate                               src/nvEncodeAPI.h:L1556
+    d=1    maxBitRate                                   src/nvEncodeAPI.h:L1557
+    d=1    vbvBufferSize                                src/nvEncodeAPI.h:L1558
+  linked to communities: 35(1), 64(1), 32(1)
+
+=== Community 10  (47 nodes) ===
+  top files:
+     46  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=40   _NV_ENC_PIC_PARAMS_AV1                       src/nvEncodeAPI.h:L2491
+    d=10   _MASTERING_DISPLAY_INFO                      src/nvEncodeAPI.h:L1696
+    d=4    _CHROMA_POINTS                               src/nvEncodeAPI.h:L1686
+    d=1    x                                            src/nvEncodeAPI.h:L1687
+    d=1    y                                            src/nvEncodeAPI.h:L1688
+    d=1    g                                            src/nvEncodeAPI.h:L1697
+    d=1    b                                            src/nvEncodeAPI.h:L1698
+    d=1    r                                            src/nvEncodeAPI.h:L1699
+  linked to communities: 35(3), 16(1), 66(1), 18(1)
+
+=== Community 11  (44 nodes) ===
+  top files:
+     19  <no-file>
+     13  src/aac_encoder.c
+     11  src/replay_buffer.c
+      1  src/settings_dialog.c
+  top nodes by degree:
+    d=16   aac_encoder.c                                src/aac_encoder.c:L1
+    d=16   InitAudioPipeline()                          src/replay_buffer.c:L760
+    d=13   HandleSaveRequest()                          src/replay_buffer.c:L1108
+    d=10   BOOL                                         -:-
+    d=9    AACEncoder                                   -:-
+    d=9    ReplayBufferState                            -:-
+    d=8    AACEncoder_CreateEx()                        src/aac_encoder.c:L237
+    d=8    ReplayBuffer_Start()                         src/replay_buffer.c:L408
+  linked to communities: 2(17), 4(8), 12(6), 1(4)
+
+=== Community 12  (39 nodes) ===
+  top files:
+     23  src/audio_capture.c
+     12  <no-file>
+      1  src/audio_capture.h
+      1  src/audio_device.c
+  top nodes by degree:
+    d=30   audio_capture.c                              src/audio_capture.c:L1
+    d=11   AudioCaptureContext                          -:-
+    d=11   MixCaptureThread()                           src/audio_capture.c:L906
+    d=8    TryRecoverSource()                           src/audio_capture.c:L205
+    d=8    AudioCapture_StartAt()                       src/audio_capture.c:L1170
+    d=7    BOOL                                         -:-
+    d=7    CreateSource()                               src/audio_capture.c:L86
+    d=7    BYTE                                         -:-
+  linked to communities: 2(14), 4(13), 11(6), 7(3)
+
+=== Community 13  (38 nodes) ===
+  top files:
+     36  src/nvEncodeAPI.h
+      2  <no-file>
+  top nodes by degree:
+    d=43   _NV_ENC_INITIALIZE_PARAMS                    src/nvEncodeAPI.h:L2229
+    d=1    version                                      src/nvEncodeAPI.h:L2231
+    d=1    encodeGUID                                   src/nvEncodeAPI.h:L2232
+    d=1    presetGUID                                   src/nvEncodeAPI.h:L2233
+    d=1    encodeWidth                                  src/nvEncodeAPI.h:L2234
+    d=1    encodeHeight                                 src/nvEncodeAPI.h:L2235
+    d=1    darWidth                                     src/nvEncodeAPI.h:L2236
+    d=1    darHeight                                    src/nvEncodeAPI.h:L2237
+  linked to communities: 35(1), 62(1), 34(1), 51(1)
+
+=== Community 14  (35 nodes) ===
+  top files:
+     34  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=36   _NV_ENC_LOCK_BITSTREAM                       src/nvEncodeAPI.h:L2671
+    d=2    NV_ENC_PIC_STRUCT                            -:-
+    d=1    version                                      src/nvEncodeAPI.h:L2673
+    d=1    doNotWait                                    src/nvEncodeAPI.h:L2674
+    d=1    ltrFrame                                     src/nvEncodeAPI.h:L2675
+    d=1    getRCStats                                   src/nvEncodeAPI.h:L2676
+    d=1    reservedBitFields                            src/nvEncodeAPI.h:L2677
+    d=1    outputBitstream                              src/nvEncodeAPI.h:L2678
+  linked to communities: 35(1), 47(1), 15(1)
+
+=== Community 15  (33 nodes) ===
+  top files:
+     32  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=41   _NV_ENC_PIC_PARAMS                           src/nvEncodeAPI.h:L2560
+    d=1    version                                      src/nvEncodeAPI.h:L2562
+    d=1    inputWidth                                   src/nvEncodeAPI.h:L2563
+    d=1    inputHeight                                  src/nvEncodeAPI.h:L2564
+    d=1    inputPitch                                   src/nvEncodeAPI.h:L2565
+    d=1    encodePicFlags                               src/nvEncodeAPI.h:L2566
+    d=1    frameIdx                                     src/nvEncodeAPI.h:L2567
+    d=1    inputTimeStamp                               src/nvEncodeAPI.h:L2569
+  linked to communities: 35(1), 52(1), 46(1), 47(1)
+
+=== Community 16  (30 nodes) ===
+  top files:
+     30  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=35   _NV_ENC_PIC_PARAMS_HEVC                      src/nvEncodeAPI.h:L2437
+    d=1    displayPOCSyntax                             src/nvEncodeAPI.h:L2439
+    d=1    refPicFlag                                   src/nvEncodeAPI.h:L2440
+    d=1    temporalId                                   src/nvEncodeAPI.h:L2441
+    d=1    forceIntraRefreshWithFrameCnt                src/nvEncodeAPI.h:L2442
+    d=1    constrainedFrame                             src/nvEncodeAPI.h:L2445
+    d=1    sliceModeDataUpdate                          src/nvEncodeAPI.h:L2447
+    d=1    ltrMarkFrame                                 src/nvEncodeAPI.h:L2449
+  linked to communities: 35(1), 60(1), 30(1), 10(1)
+
+=== Community 17  (29 nodes) ===
+  top files:
+     14  src/mp4_muxer.c
+     13  <no-file>
+      1  src/recording.c
+      1  src/util.c
+  top nodes by degree:
+    d=18   mp4_muxer.c                                  src/mp4_muxer.c:L1
+    d=12   MP4Muxer_WriteFileWithAudio()                src/mp4_muxer.c:L360
+    d=12   MP4Muxer_WriteFileWithMultiAudio()           src/mp4_muxer.c:L537
+    d=9    WriteVideoSampleToWriter()                   src/mp4_muxer.c:L144
+    d=9    MP4Muxer_WriteFile()                         src/mp4_muxer.c:L235
+    d=8    CreateHEVCMediaType()                        src/mp4_muxer.c:L50
+    d=8    BOOL                                         -:-
+    d=8    WriteAudioSampleToWriter()                   src/mp4_muxer.c:L194
+  linked to communities: 2(6), 3(4), 11(2)
+
+=== Community 18  (29 nodes) ===
+  top files:
+     29  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=31   _NV_ENC_FILM_GRAIN_PARAMS_AV1                src/nvEncodeAPI.h:L2020
+    d=1    applyGrain                                   src/nvEncodeAPI.h:L2022
+    d=1    chromaScalingFromLuma                        src/nvEncodeAPI.h:L2023
+    d=1    overlapFlag                                  src/nvEncodeAPI.h:L2024
+    d=1    clipToRestrictedRange                        src/nvEncodeAPI.h:L2025
+    d=1    grainScalingMinus8                           src/nvEncodeAPI.h:L2026
+    d=1    arCoeffLag                                   src/nvEncodeAPI.h:L2027
+    d=1    numYPoints                                   src/nvEncodeAPI.h:L2028
+  linked to communities: 35(1), 8(1), 10(1)
+
+=== Community 19  (27 nodes) ===
+  top files:
+     26  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=29   _NV_ENC_PIC_PARAMS_H264                      src/nvEncodeAPI.h:L2391
+    d=1    displayPOCSyntax                             src/nvEncodeAPI.h:L2393
+    d=1    reserved3                                    src/nvEncodeAPI.h:L2394
+    d=1    refPicFlag                                   src/nvEncodeAPI.h:L2395
+    d=1    colourPlaneId                                src/nvEncodeAPI.h:L2396
+    d=1    forceIntraRefreshWithFrameCnt                src/nvEncodeAPI.h:L2397
+    d=1    constrainedFrame                             src/nvEncodeAPI.h:L2400
+    d=1    sliceModeDataUpdate                          src/nvEncodeAPI.h:L2402
+  linked to communities: 35(1), 60(1), 65(1)
+
+=== Community 20  (26 nodes) ===
+  top files:
+     23  src/game_profile.c
+      3  <no-file>
+  top nodes by degree:
+    d=26   game_profile.c                               src/game_profile.c:L1
+    d=11   ParseProfileFile()                           src/game_profile.c:L208
+    d=9    GameProfile                                  -:-
+    d=8    GameProfile_LoadCatalog()                    src/game_profile.c:L285
+    d=7    MigrateLegacyMarathonRegion()                src/game_profile.c:L167
+    d=6    GameProfile_FindByExe()                      src/game_profile.c:L355
+    d=5    BOOL                                         -:-
+    d=5    LoadUserOverrides()                          src/game_profile.c:L138
+  linked to communities: 4(7), 2(3), 29(3), 7(2)
+
+=== Community 21  (23 nodes) ===
+  top files:
+     11  <no-file>
+      7  src/action_toolbar.c
+      4  src/layered_window.c
+      1  src/layered_window.h
+  top nodes by degree:
+    d=12   action_toolbar.c                             src/action_toolbar.c:L1
+    d=8    ToolbarWndProc()                             src/action_toolbar.c:L223
+    d=7    UpdateToolbarBitmap()                        src/action_toolbar.c:L192
+    d=7    LayeredBitmap_Create()                       src/layered_window.c:L7
+    d=7    LayeredBitmap_Apply()                        src/layered_window.c:L51
+    d=6    LayeredBitmap_Destroy()                      src/layered_window.c:L63
+    d=5    layered_window.h                             src/layered_window.h:L1
+    d=4    CreateRoundedRectPath()                      src/action_toolbar.c:L89
+  linked to communities: 1(7), 25(4), 29(3), 42(2)
+
+=== Community 22  (23 nodes) ===
+  top files:
+     16  src/settings_dialog.c
+      6  <no-file>
+      1  src/settings_dialog.h
+  top nodes by degree:
+    d=40   settings_dialog.c                            src/settings_dialog.c:L1
+    d=12   HWND                                         -:-
+    d=9    CreateGeneralSection()                       src/settings_dialog.c:L430
+    d=7    CreateVideoSection()                         src/settings_dialog.c:L758
+    d=7    CreateAudioSection()                         src/settings_dialog.c:L1067
+    d=6    AddToSection()                               src/settings_dialog.c:L352
+    d=6    SettingsDialog_ShowAt()                      src/settings_dialog.c:L1829
+    d=5    SwitchToTab()                                src/settings_dialog.c:L381
+  linked to communities: 29(18), 2(13), 1(9), 4(6)
+
+=== Community 23  (22 nodes) ===
+  top files:
+     11  src/frame_buffer.c
+     10  <no-file>
+      1  src/replay_buffer.c
+  top nodes by degree:
+    d=16   frame_buffer.c                               src/frame_buffer.c:L1
+    d=9    FrameBuffer                                  -:-
+    d=6    FrameBuffer_Add()                            src/frame_buffer.c:L181
+    d=6    FrameBuffer_GetFramesForMuxing()             src/frame_buffer.c:L296
+    d=5    EvictOldFrames()                             src/frame_buffer.c:L44
+    d=5    FrameBuffer_Init()                           src/frame_buffer.c:L91
+    d=5    FrameBuffer_SetSequenceHeader()              src/frame_buffer.c:L407
+    d=4    FreeFrame()                                  src/frame_buffer.c:L29
+  linked to communities: 2(7), 3(3), 4(3), 11(1)
+
+=== Community 24  (22 nodes) ===
+  top files:
+     18  src/nvEncodeAPI.h
+      4  <no-file>
+  top nodes by degree:
+    d=23   _NV_ENC_CONFIG_H264_VUI_PARAMETERS           src/nvEncodeAPI.h:L1720
+    d=2    NV_ENC_VUI_COLOR_PRIMARIES                   -:-
+    d=2    NV_ENC_VUI_TRANSFER_CHARACTERISTIC           -:-
+    d=2    NV_ENC_VUI_MATRIX_COEFFS                     -:-
+    d=1    overscanInfoPresentFlag                      src/nvEncodeAPI.h:L1722
+    d=1    overscanInfo                                 src/nvEncodeAPI.h:L1723
+    d=1    videoSignalTypePresentFlag                   src/nvEncodeAPI.h:L1724
+    d=1    NV_ENC_VUI_VIDEO_FORMAT                      -:-
+  linked to communities: 8(3), 35(1), 5(1)
+
+=== Community 25  (19 nodes) ===
+  top files:
+     13  src/border.c
+      4  <no-file>
+      1  src/border.h
+      1  src/overlay.c
+  top nodes by degree:
+    d=22   border.c                                     src/border.c:L1
+    d=9    UpdateBorderBitmapColored()                  src/border.c:L89
+    d=5    BOOL                                         -:-
+    d=4    Border_Init()                                src/border.c:L42
+    d=4    UpdateBorderBitmap()                         src/border.c:L121
+    d=4    Border_Show()                                src/border.c:L125
+    d=4    Border_Flash()                               src/border.c:L156
+    d=4    Border_FlashColor()                          src/border.c:L170
+  linked to communities: 1(7), 29(4), 48(4), 2(4)
+
+=== Community 26  (19 nodes) ===
+  top files:
+     19  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=20   _NV_ENC_STAT                                 src/nvEncodeAPI.h:L2874
+    d=1    version                                      src/nvEncodeAPI.h:L2876
+    d=1    reserved                                     src/nvEncodeAPI.h:L2877
+    d=1    outputBitStream                              src/nvEncodeAPI.h:L2878
+    d=1    bitStreamSize                                src/nvEncodeAPI.h:L2879
+    d=1    picType                                      src/nvEncodeAPI.h:L2880
+    d=1    lastValidByteOffset                          src/nvEncodeAPI.h:L2881
+    d=1    sliceOffsets                                 src/nvEncodeAPI.h:L2882
+  linked to communities: 35(1), 52(1)
+
+=== Community 27  (18 nodes) ===
+  top files:
+     16  src/nvEncodeAPI.h
+      2  <no-file>
+  top nodes by degree:
+    d=21   _NV_ENC_REGISTER_RESOURCE                    src/nvEncodeAPI.h:L2822
+    d=1    version                                      src/nvEncodeAPI.h:L2824
+    d=1    NV_ENC_INPUT_RESOURCE_TYPE                   -:-
+    d=1    resourceType                                 src/nvEncodeAPI.h:L2825
+    d=1    width                                        src/nvEncodeAPI.h:L2830
+    d=1    height                                       src/nvEncodeAPI.h:L2831
+    d=1    pitch                                        src/nvEncodeAPI.h:L2832
+    d=1    subResourceIndex                             src/nvEncodeAPI.h:L2844
+  linked to communities: 34(2), 35(1), 28(1)
+
+=== Community 28  (17 nodes) ===
+  top files:
+     17  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=13   _NV_ENC_FENCE_POINT_D3D12                    src/nvEncodeAPI.h:L2767
+    d=9    _NV_ENC_INPUT_RESOURCE_D3D12                 src/nvEncodeAPI.h:L2787
+    d=1    version                                      src/nvEncodeAPI.h:L2769
+    d=1    reserved                                     src/nvEncodeAPI.h:L2770
+    d=1    pFence                                       src/nvEncodeAPI.h:L2771
+    d=1    waitValue                                    src/nvEncodeAPI.h:L2772
+    d=1    signalValue                                  src/nvEncodeAPI.h:L2773
+    d=1    bWait                                        src/nvEncodeAPI.h:L2774
+  linked to communities: 35(2), 46(2), 27(1)
+
+=== Community 29  (16 nodes) ===
+  top files:
+      7  src/settings_dialog.c
+      6  <no-file>
+      2  src/overlay.c
+      1  src/border.c
+  top nodes by degree:
+    d=32   SettingsWndProc()                            src/settings_dialog.c:L1241
+    d=11   UpdateRegionOverlayBitmap()                  src/settings_dialog.c:L1974
+    d=7    UpdateReplayPreview()                        src/overlay.c:L2334
+    d=7    RegionOverlayWndProc()                       src/settings_dialog.c:L2025
+    d=5    UpdateReplayRAMEstimate()                    src/settings_dialog.c:L259
+    d=4    DrawOutlineRect()                            src/settings_dialog.c:L1912
+    d=4    DrawLabelOnBitmap()                          src/settings_dialog.c:L1942
+    d=4    AutoClipRegionOverlay_Show()                 src/settings_dialog.c:L2040
+  linked to communities: 22(18), 25(4), 7(4), 11(3)
+
+=== Community 30  (16 nodes) ===
+  top files:
+     16  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=17   _HEVC_3D_REFERENCE_DISPLAY_INFO              src/nvEncodeAPI.h:L1664
+    d=1    refViewingDistanceFlag                       src/nvEncodeAPI.h:L1666
+    d=1    threeDimensionalReferenceDisplaysExtensionFlag src/nvEncodeAPI.h:L1667
+    d=1    reserved                                     src/nvEncodeAPI.h:L1668
+    d=1    precRefDisplayWidth                          src/nvEncodeAPI.h:L1669
+    d=1    precRefViewingDist                           src/nvEncodeAPI.h:L1670
+    d=1    numRefDisplaysMinus1                         src/nvEncodeAPI.h:L1671
+    d=1    leftViewId                                   src/nvEncodeAPI.h:L1672
+  linked to communities: 35(1), 16(1)
+
+=== Community 31  (16 nodes) ===
+  top files:
+     16  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=21   _NV_ENC_MEONLY_PARAMS                        src/nvEncodeAPI.h:L2632
+    d=1    version                                      src/nvEncodeAPI.h:L2634
+    d=1    inputWidth                                   src/nvEncodeAPI.h:L2635
+    d=1    inputHeight                                  src/nvEncodeAPI.h:L2636
+    d=1    reserved                                     src/nvEncodeAPI.h:L2637
+    d=1    inputBuffer                                  src/nvEncodeAPI.h:L2638
+    d=1    referenceFrame                               src/nvEncodeAPI.h:L2639
+    d=1    mvBuffer                                     src/nvEncodeAPI.h:L2640
+  linked to communities: 35(1), 52(1), 46(1), 34(1)
+
+=== Community 32  (15 nodes) ===
+  top files:
+     12  src/nvEncodeAPI.h
+      3  <no-file>
+  top nodes by degree:
+    d=19   _NV_ENC_CONFIG                               src/nvEncodeAPI.h:L2178
+    d=1    version                                      src/nvEncodeAPI.h:L2180
+    d=1    profileGUID                                  src/nvEncodeAPI.h:L2181
+    d=1    gopLength                                    src/nvEncodeAPI.h:L2182
+    d=1    frameIntervalP                               src/nvEncodeAPI.h:L2183
+    d=1    monoChromeEncoding                           src/nvEncodeAPI.h:L2184
+    d=1    NV_ENC_PARAMS_FRAME_FIELD_MODE               -:-
+    d=1    frameFieldMode                               src/nvEncodeAPI.h:L2185
+  linked to communities: 35(1), 62(1), 9(1), 13(1)
+
+=== Community 33  (14 nodes) ===
+  top files:
+     14  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=15   _NVENC_EXTERNAL_ME_SB_HINT                   src/nvEncodeAPI.h:L1780
+    d=1    refidx                                       src/nvEncodeAPI.h:L1782
+    d=1    direction                                    src/nvEncodeAPI.h:L1783
+    d=1    bi                                           src/nvEncodeAPI.h:L1784
+    d=1    partition_type                               src/nvEncodeAPI.h:L1785
+    d=1    x8                                           src/nvEncodeAPI.h:L1786
+    d=1    last_of_cu                                   src/nvEncodeAPI.h:L1787
+    d=1    last_of_sb                                   src/nvEncodeAPI.h:L1788
+  linked to communities: 35(1), 15(1)
+
+=== Community 34  (11 nodes) ===
+  top files:
+      9  src/nvEncodeAPI.h
+      2  <no-file>
+  top nodes by degree:
+    d=12   _NV_ENC_MAP_INPUT_RESOURCE                   src/nvEncodeAPI.h:L2738
+    d=6    NV_ENC_BUFFER_FORMAT                         -:-
+    d=2    NV_ENC_REGISTERED_PTR                        -:-
+    d=1    version                                      src/nvEncodeAPI.h:L2740
+    d=1    subResourceIndex                             src/nvEncodeAPI.h:L2741
+    d=1    inputResource                                src/nvEncodeAPI.h:L2742
+    d=1    registeredResource                           src/nvEncodeAPI.h:L2743
+    d=1    mappedResource                               src/nvEncodeAPI.h:L2744
+  linked to communities: 27(2), 35(1), 46(1), 36(1)
+
+=== Community 35  (11 nodes) ===
+  top files:
+     11  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=57   nvEncodeAPI.h                                src/nvEncodeAPI.h:L1
+    d=4    _NV_ENC_ENCODE_OUT_PARAMS                    src/nvEncodeAPI.h:L1422
+    d=3    _NV_ENC_CONFIG_HEVC_MEONLY                   src/nvEncodeAPI.h:L2153
+    d=3    _NV_ENC_INPUT_RESOURCE_OPENGL_TEX            src/nvEncodeAPI.h:L2758
+    d=1    version                                      src/nvEncodeAPI.h:L1424
+    d=1    bitstreamSizeInBytes                         src/nvEncodeAPI.h:L1425
+    d=1    reserved                                     src/nvEncodeAPI.h:L1426
+    d=1    reserved                                     src/nvEncodeAPI.h:L2155
+  linked to communities: 10(3), 28(2), 43(2), 3(1)
+
+=== Community 36  (11 nodes) ===
+  top files:
+     11  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=14   _NV_ENC_CREATE_INPUT_BUFFER                  src/nvEncodeAPI.h:L1451
+    d=1    version                                      src/nvEncodeAPI.h:L1453
+    d=1    width                                        src/nvEncodeAPI.h:L1454
+    d=1    height                                       src/nvEncodeAPI.h:L1455
+    d=1    memoryHeap                                   src/nvEncodeAPI.h:L1456
+    d=1    bufferFmt                                    src/nvEncodeAPI.h:L1457
+    d=1    reserved                                     src/nvEncodeAPI.h:L1458
+    d=1    inputBuffer                                  src/nvEncodeAPI.h:L1459
+  linked to communities: 35(1), 46(1), 34(1), 37(1)
+
+=== Community 37  (10 nodes) ===
+  top files:
+      9  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=11   _NV_ENC_CREATE_BITSTREAM_BUFFER              src/nvEncodeAPI.h:L1471
+    d=2    NV_ENC_MEMORY_HEAP                           -:-
+    d=1    version                                      src/nvEncodeAPI.h:L1473
+    d=1    size                                         src/nvEncodeAPI.h:L1474
+    d=1    memoryHeap                                   src/nvEncodeAPI.h:L1475
+    d=1    reserved                                     src/nvEncodeAPI.h:L1476
+    d=1    bitstreamBuffer                              src/nvEncodeAPI.h:L1477
+    d=1    bitstreamBufferPtr                           src/nvEncodeAPI.h:L1478
+  linked to communities: 35(1), 52(1), 36(1)
+
+=== Community 38  (10 nodes) ===
+  top files:
+      9  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=11   _NV_ENC_RESTORE_ENCODER_STATE_PARAMS         src/nvEncodeAPI.h:L1370
+    d=1    version                                      src/nvEncodeAPI.h:L1372
+    d=1    bufferIdx                                    src/nvEncodeAPI.h:L1373
+    d=1    NV_ENC_STATE_RESTORE_TYPE                    -:-
+    d=1    state                                        src/nvEncodeAPI.h:L1374
+    d=1    reserved                                     src/nvEncodeAPI.h:L1375
+    d=1    outputBitstream                              src/nvEncodeAPI.h:L1376
+    d=1    completionEvent                              src/nvEncodeAPI.h:L1379
+  linked to communities: 35(1), 52(1)
+
+=== Community 39  (10 nodes) ===
+  top files:
+     10  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=11   _NV_ENC_CLOCK_TIMESTAMP_SET                  src/nvEncodeAPI.h:L1637
+    d=1    countingType                                 src/nvEncodeAPI.h:L1639
+    d=1    discontinuityFlag                            src/nvEncodeAPI.h:L1640
+    d=1    cntDroppedFrames                             src/nvEncodeAPI.h:L1641
+    d=1    nFrames                                      src/nvEncodeAPI.h:L1642
+    d=1    secondsValue                                 src/nvEncodeAPI.h:L1643
+    d=1    minutesValue                                 src/nvEncodeAPI.h:L1644
+    d=1    hoursValue                                   src/nvEncodeAPI.h:L1645
+  linked to communities: 35(1), 60(1)
+
+=== Community 40  (10 nodes) ===
+  top files:
+     10  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=10   _NV_ENC_CONFIG_H264_MEONLY                   src/nvEncodeAPI.h:L2134
+    d=1    disablePartition16x16                        src/nvEncodeAPI.h:L2136
+    d=1    disablePartition8x16                         src/nvEncodeAPI.h:L2137
+    d=1    disablePartition16x8                         src/nvEncodeAPI.h:L2138
+    d=1    disablePartition8x8                          src/nvEncodeAPI.h:L2139
+    d=1    disableIntraSearch                           src/nvEncodeAPI.h:L2140
+    d=1    bStereoEnable                                src/nvEncodeAPI.h:L2141
+    d=1    reserved                                     src/nvEncodeAPI.h:L2142
+  linked to communities: 35(1)
+
+=== Community 41  (9 nodes) ===
+  top files:
+      8  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=9    _NV_ENC_OPEN_ENCODE_SESSIONEX_PARAMS         src/nvEncodeAPI.h:L2939
+    d=1    version                                      src/nvEncodeAPI.h:L2941
+    d=1    NV_ENC_DEVICE_TYPE                           -:-
+    d=1    deviceType                                   src/nvEncodeAPI.h:L2942
+    d=1    device                                       src/nvEncodeAPI.h:L2943
+    d=1    reserved                                     src/nvEncodeAPI.h:L2944
+    d=1    apiVersion                                   src/nvEncodeAPI.h:L2945
+    d=1    reserved1                                    src/nvEncodeAPI.h:L2946
+  linked to communities: 35(1)
+
+=== Community 42  (9 nodes) ===
+  top files:
+      4  <no-file>
+      2  src/action_toolbar.c
+      1  src/overlay.c
+      1  src/settings_dialog.c
+  top nodes by degree:
+    d=11   Overlay_Create()                             src/overlay.c:L680
+    d=4    ActionToolbar_Init()                         src/action_toolbar.c:L319
+    d=3    SettingsDialog_SetExternalHandle()           src/settings_dialog.c:L1872
+    d=3    ApplyRoundedCorners()                        src/ui_draw.c:L119
+    d=2    ActionToolbar_SetCallbacks()                 src/action_toolbar.c:L391
+    d=1    BOOL                                         -:-
+    d=1    HINSTANCE                                    -:-
+    d=1    HINSTANCE                                    -:-
+  linked to communities: 1(4), 22(3), 21(2), 25(1)
+
+=== Community 43  (9 nodes) ===
+  top files:
+      9  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=7    _NV_ENC_H264_MV_DATA                         src/nvEncodeAPI.h:L1498
+    d=5    _NV_ENC_MVECTOR                              src/nvEncodeAPI.h:L1489
+    d=1    mvx                                          src/nvEncodeAPI.h:L1491
+    d=1    mvy                                          src/nvEncodeAPI.h:L1492
+    d=1    mv                                           src/nvEncodeAPI.h:L1500
+    d=1    mbType                                       src/nvEncodeAPI.h:L1501
+    d=1    partitionType                                src/nvEncodeAPI.h:L1502
+    d=1    reserved                                     src/nvEncodeAPI.h:L1503
+  linked to communities: 35(2), 57(1)
+
+=== Community 44  (9 nodes) ===
+  top files:
+      9  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=10   _NV_ENC_LOCK_INPUT_BUFFER                    src/nvEncodeAPI.h:L2718
+    d=1    version                                      src/nvEncodeAPI.h:L2720
+    d=1    doNotWait                                    src/nvEncodeAPI.h:L2721
+    d=1    reservedBitFields                            src/nvEncodeAPI.h:L2722
+    d=1    inputBuffer                                  src/nvEncodeAPI.h:L2723
+    d=1    bufferDataPtr                                src/nvEncodeAPI.h:L2724
+    d=1    pitch                                        src/nvEncodeAPI.h:L2725
+    d=1    reserved1                                    src/nvEncodeAPI.h:L2726
+  linked to communities: 35(1), 46(1)
+
+=== Community 45  (9 nodes) ===
+  top files:
+      9  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=9    _NV_ENC_SEQUENCE_PARAM_PAYLOAD               src/nvEncodeAPI.h:L2904
+    d=1    version                                      src/nvEncodeAPI.h:L2906
+    d=1    inBufferSize                                 src/nvEncodeAPI.h:L2907
+    d=1    spsId                                        src/nvEncodeAPI.h:L2908
+    d=1    ppsId                                        src/nvEncodeAPI.h:L2909
+    d=1    spsppsBuffer                                 src/nvEncodeAPI.h:L2910
+    d=1    outSPSPPSPayloadSize                         src/nvEncodeAPI.h:L2912
+    d=1    reserved                                     src/nvEncodeAPI.h:L2913
+  linked to communities: 35(1)
+
+=== Community 46  (8 nodes) ===
+  top files:
+      7  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=9    _NV_ENC_OUTPUT_RESOURCE_D3D12                src/nvEncodeAPI.h:L2805
+    d=8    NV_ENC_INPUT_PTR                             -:-
+    d=1    version                                      src/nvEncodeAPI.h:L2807
+    d=1    reserved                                     src/nvEncodeAPI.h:L2808
+    d=1    pOutputBuffer                                src/nvEncodeAPI.h:L2809
+    d=1    outputFencePoint                             src/nvEncodeAPI.h:L2811
+    d=1    reserved1                                    src/nvEncodeAPI.h:L2812
+    d=1    reserved2                                    src/nvEncodeAPI.h:L2813
+  linked to communities: 28(2), 35(1), 47(1), 36(1)
+
+=== Community 47  (8 nodes) ===
+  top files:
+      7  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=9    _NV_ENC_LOOKAHEAD_PIC_PARAMS                 src/nvEncodeAPI.h:L1435
+    d=3    NV_ENC_PIC_TYPE                              -:-
+    d=1    version                                      src/nvEncodeAPI.h:L1437
+    d=1    reserved                                     src/nvEncodeAPI.h:L1438
+    d=1    inputBuffer                                  src/nvEncodeAPI.h:L1439
+    d=1    pictureType                                  src/nvEncodeAPI.h:L1440
+    d=1    reserved1                                    src/nvEncodeAPI.h:L1441
+    d=1    reserved2                                    src/nvEncodeAPI.h:L1442
+  linked to communities: 35(1), 46(1), 14(1), 15(1)
+
+=== Community 48  (8 nodes) ===
+  top files:
+      5  <no-file>
+      3  src/border.c
+  top nodes by degree:
+    d=7    BorderWndProc()                              src/border.c:L187
+    d=7    AreaSelectorWndProc()                        src/border.c:L256
+    d=3    HWND                                         -:-
+    d=3    GetResizeEdge()                              src/border.c:L243
+    d=2    LRESULT                                      -:-
+    d=2    UINT                                         -:-
+    d=2    WPARAM                                       -:-
+    d=2    LPARAM                                       -:-
+  linked to communities: 25(4)
+
+=== Community 49  (8 nodes) ===
+  top files:
+      8  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=9    _NV_ENC_RECONFIGURE_PARAMS                   src/nvEncodeAPI.h:L2298
+    d=1    version                                      src/nvEncodeAPI.h:L2300
+    d=1    reserved                                     src/nvEncodeAPI.h:L2301
+    d=1    reInitEncodeParams                           src/nvEncodeAPI.h:L2302
+    d=1    resetEncoder                                 src/nvEncodeAPI.h:L2317
+    d=1    forceIDR                                     src/nvEncodeAPI.h:L2319
+    d=1    reserved1                                    src/nvEncodeAPI.h:L2321
+    d=1    reserved2                                    src/nvEncodeAPI.h:L2322
+  linked to communities: 35(1), 13(1)
+
+=== Community 50  (8 nodes) ===
+  top files:
+      8  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=10   _NVENC_EXTERNAL_ME_HINT                      src/nvEncodeAPI.h:L1765
+    d=1    mvx                                          src/nvEncodeAPI.h:L1767
+    d=1    mvy                                          src/nvEncodeAPI.h:L1768
+    d=1    refidx                                       src/nvEncodeAPI.h:L1769
+    d=1    dir                                          src/nvEncodeAPI.h:L1770
+    d=1    partType                                     src/nvEncodeAPI.h:L1771
+    d=1    lastofPart                                   src/nvEncodeAPI.h:L1772
+    d=1    lastOfMB                                     src/nvEncodeAPI.h:L1773
+  linked to communities: 35(1), 31(1), 15(1)
+
+=== Community 51  (8 nodes) ===
+  top files:
+      8  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=11   _NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE src/nvEncodeAPI.h:L1749
+    d=1    numCandsPerBlk16x16                          src/nvEncodeAPI.h:L1751
+    d=1    numCandsPerBlk16x8                           src/nvEncodeAPI.h:L1752
+    d=1    numCandsPerBlk8x16                           src/nvEncodeAPI.h:L1753
+    d=1    numCandsPerBlk8x8                            src/nvEncodeAPI.h:L1754
+    d=1    numCandsPerSb                                src/nvEncodeAPI.h:L1755
+    d=1    reserved                                     src/nvEncodeAPI.h:L1756
+    d=1    reserved1                                    src/nvEncodeAPI.h:L1757
+  linked to communities: 35(1), 13(1), 31(1), 15(1)
+
+=== Community 52  (7 nodes) ===
+  top files:
+      6  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=7    _NV_ENC_CREATE_MV_BUFFER                     src/nvEncodeAPI.h:L1524
+    d=6    NV_ENC_OUTPUT_PTR                            -:-
+    d=1    version                                      src/nvEncodeAPI.h:L1526
+    d=1    reserved                                     src/nvEncodeAPI.h:L1527
+    d=1    mvBuffer                                     src/nvEncodeAPI.h:L1528
+    d=1    reserved1                                    src/nvEncodeAPI.h:L1529
+    d=1    reserved2                                    src/nvEncodeAPI.h:L1530
+  linked to communities: 35(1), 38(1), 37(1), 31(1)
+
+=== Community 53  (7 nodes) ===
+  top files:
+      7  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=7    _NV_ENC_OUTPUT_STATS_BLOCK                   src/nvEncodeAPI.h:L1390
+    d=1    version                                      src/nvEncodeAPI.h:L1392
+    d=1    QP                                           src/nvEncodeAPI.h:L1393
+    d=1    reserved                                     src/nvEncodeAPI.h:L1394
+    d=1    bitcount                                     src/nvEncodeAPI.h:L1395
+    d=1    satdCost                                     src/nvEncodeAPI.h:L1396
+    d=1    reserved1                                    src/nvEncodeAPI.h:L1397
+  linked to communities: 35(1)
+
+=== Community 54  (7 nodes) ===
+  top files:
+      7  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=7    _NV_ENC_OUTPUT_STATS_ROW                     src/nvEncodeAPI.h:L1406
+    d=1    version                                      src/nvEncodeAPI.h:L1408
+    d=1    QP                                           src/nvEncodeAPI.h:L1409
+    d=1    reserved                                     src/nvEncodeAPI.h:L1410
+    d=1    bitcount                                     src/nvEncodeAPI.h:L1411
+    d=1    satdCost                                     src/nvEncodeAPI.h:L1412
+    d=1    reserved1                                    src/nvEncodeAPI.h:L1413
+  linked to communities: 35(1)
+
+=== Community 55  (7 nodes) ===
+  top files:
+      7  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=7    _NV_ENC_PIC_PARAMS_MVC                       src/nvEncodeAPI.h:L2350
+    d=1    version                                      src/nvEncodeAPI.h:L2352
+    d=1    viewID                                       src/nvEncodeAPI.h:L2353
+    d=1    temporalID                                   src/nvEncodeAPI.h:L2354
+    d=1    priorityID                                   src/nvEncodeAPI.h:L2355
+    d=1    reserved1                                    src/nvEncodeAPI.h:L2356
+    d=1    reserved2                                    src/nvEncodeAPI.h:L2357
+  linked to communities: 35(1)
+
+=== Community 56  (6 nodes) ===
+  top files:
+      6  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=6    _NV_ENC_EVENT_PARAMS                         src/nvEncodeAPI.h:L2924
+    d=1    version                                      src/nvEncodeAPI.h:L2926
+    d=1    reserved                                     src/nvEncodeAPI.h:L2927
+    d=1    completionEvent                              src/nvEncodeAPI.h:L2928
+    d=1    reserved1                                    src/nvEncodeAPI.h:L2929
+    d=1    reserved2                                    src/nvEncodeAPI.h:L2930
+  linked to communities: 35(1)
+
+=== Community 57  (6 nodes) ===
+  top files:
+      6  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=7    _NV_ENC_HEVC_MV_DATA                         src/nvEncodeAPI.h:L1510
+    d=1    mv                                           src/nvEncodeAPI.h:L1512
+    d=1    cuType                                       src/nvEncodeAPI.h:L1513
+    d=1    cuSize                                       src/nvEncodeAPI.h:L1514
+    d=1    partitionMode                                src/nvEncodeAPI.h:L1515
+    d=1    lastCUInCTB                                  src/nvEncodeAPI.h:L1518
+  linked to communities: 35(1), 43(1)
+
+=== Community 58  (6 nodes) ===
+  top files:
+      6  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=7    _NV_ENC_PRESET_CONFIG                        src/nvEncodeAPI.h:L2333
+    d=1    version                                      src/nvEncodeAPI.h:L2335
+    d=1    reserved                                     src/nvEncodeAPI.h:L2336
+    d=1    presetCfg                                    src/nvEncodeAPI.h:L2337
+    d=1    reserved1                                    src/nvEncodeAPI.h:L2338
+    d=1    reserved2                                    src/nvEncodeAPI.h:L2339
+  linked to communities: 35(1), 32(1)
+
+=== Community 59  (5 nodes) ===
+  top files:
+      4  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=5    _NV_ENC_CAPS_PARAM                           src/nvEncodeAPI.h:L1356
+    d=1    version                                      src/nvEncodeAPI.h:L1358
+    d=1    NV_ENC_CAPS                                  -:-
+    d=1    capsToQuery                                  src/nvEncodeAPI.h:L1359
+    d=1    reserved                                     src/nvEncodeAPI.h:L1360
+  linked to communities: 35(1)
+
+=== Community 60  (5 nodes) ===
+  top files:
+      4  src/nvEncodeAPI.h
+      1  <no-file>
+  top nodes by degree:
+    d=8    _NV_ENC_TIME_CODE                            src/nvEncodeAPI.h:L1650
+    d=1    NV_ENC_DISPLAY_PIC_STRUCT                    -:-
+    d=1    displayPicStruct                             src/nvEncodeAPI.h:L1652
+    d=1    clockTimestamp                               src/nvEncodeAPI.h:L1653
+    d=1    skipClockTimestampInsertion                  src/nvEncodeAPI.h:L1654
+  linked to communities: 35(1), 39(1), 19(1), 16(1)
+
+=== Community 61  (5 nodes) ===
+  top files:
+      5  src/debug_console.c
+  top nodes by degree:
+    d=7    debug_console.c                              src/debug_console.c:L1
+    d=3    DebugConsole_Open()                          src/debug_console.c:L53
+    d=3    DebugConsole_Close()                         src/debug_console.c:L103
+    d=3    DebugConsole_Destroy()                       src/debug_console.c:L134
+    d=2    OpenLogFile()                                src/debug_console.c:L19
+  linked to communities: 2(2), 29(2), 4(1), 7(1)
+
+=== Community 62  (5 nodes) ===
+  top files:
+      5  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=7    _GUID                                        src/nvEncodeAPI.h:L83
+    d=1    Data1                                        src/nvEncodeAPI.h:L85
+    d=1    Data2                                        src/nvEncodeAPI.h:L86
+    d=1    Data3                                        src/nvEncodeAPI.h:L87
+    d=1    Data4                                        src/nvEncodeAPI.h:L88
+  linked to communities: 35(1), 32(1), 13(1)
+
+=== Community 63  (5 nodes) ===
+  top files:
+      5  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=5    _NVENC_RECT                                  src/nvEncodeAPI.h:L97
+    d=1    left                                         src/nvEncodeAPI.h:L99
+    d=1    top                                          src/nvEncodeAPI.h:L100
+    d=1    right                                        src/nvEncodeAPI.h:L101
+    d=1    bottom                                       src/nvEncodeAPI.h:L102
+  linked to communities: 35(1)
+
+=== Community 64  (4 nodes) ===
+  top files:
+      4  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=5    _NV_ENC_QP                                   src/nvEncodeAPI.h:L1539
+    d=1    qpInterP                                     src/nvEncodeAPI.h:L1541
+    d=1    qpInterB                                     src/nvEncodeAPI.h:L1542
+    d=1    qpIntra                                      src/nvEncodeAPI.h:L1543
+  linked to communities: 35(1), 9(1)
+
+=== Community 65  (4 nodes) ===
+  top files:
+      4  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=6    _NV_ENC_SEI_PAYLOAD                          src/nvEncodeAPI.h:L2378
+    d=1    payloadSize                                  src/nvEncodeAPI.h:L2380
+    d=1    payloadType                                  src/nvEncodeAPI.h:L2381
+    d=1    payload                                      src/nvEncodeAPI.h:L2382
+  linked to communities: 35(1), 19(1), 16(1)
+
+=== Community 66  (3 nodes) ===
+  top files:
+      3  src/nvEncodeAPI.h
+  top nodes by degree:
+    d=5    _CONTENT_LIGHT_LEVEL                         src/nvEncodeAPI.h:L1709
+    d=1    maxContentLightLevel                         src/nvEncodeAPI.h:L1711
+    d=1    maxPicAverageLightLevel                      src/nvEncodeAPI.h:L1712
+  linked to communities: 35(1), 10(1), 16(1)

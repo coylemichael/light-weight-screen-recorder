@@ -1,0 +1,19 @@
+# Code-only extraction.
+# Markdown, image, PDF, and generic doc nodes require an LLM backend
+# (set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY etc.).
+# Remove these lines and rebuild once a backend is available.
+*.md
+*.mdx
+*.qmd
+*.rst
+*.txt
+*.html
+*.yaml
+*.yml
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.ico
