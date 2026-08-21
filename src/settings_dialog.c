@@ -1202,6 +1202,29 @@ static void CreateAudioSection(HWND hwnd, SettingsLayout* layout) {
 static int s_replayDurationAtOpen = -1;
 static LONG s_replayReloadInFlight = 0;
 
+typedef enum ReplayReloadReason {
+    REPLAY_RELOAD_QUALITY,
+    REPLAY_RELOAD_FPS,
+    REPLAY_RELOAD_DURATION,
+    REPLAY_RELOAD_AUTOCLIP_PROFILE,
+    REPLAY_RELOAD_AUDIO_SOURCE1,
+    REPLAY_RELOAD_AUDIO_SOURCE2,
+    REPLAY_RELOAD_AUDIO_SOURCE3
+} ReplayReloadReason;
+
+static const char* ReplayReloadReasonText(ReplayReloadReason reason) {
+    switch (reason) {
+        case REPLAY_RELOAD_QUALITY:          return "quality change";
+        case REPLAY_RELOAD_FPS:              return "FPS change";
+        case REPLAY_RELOAD_DURATION:         return "duration on close";
+        case REPLAY_RELOAD_AUTOCLIP_PROFILE: return "per-game auto-clip toggle";
+        case REPLAY_RELOAD_AUDIO_SOURCE1:    return "audio source 1";
+        case REPLAY_RELOAD_AUDIO_SOURCE2:    return "audio source 2";
+        case REPLAY_RELOAD_AUDIO_SOURCE3:    return "audio source 3";
+        default:                             return "?";
+    }
+}
+
 static DWORD WINAPI ReplayReloadWorker(LPVOID param) {
     (void)param;
     Logger_Log("Replay reload worker: starting Stop/Start for duration=%ds\n",
@@ -1242,6 +1265,10 @@ static void ScheduleReplayReload(const char* reason) {
         Logger_Log("ScheduleReplayReload: CreateThread failed, falling back to inline\n");
         ReplayReloadWorker(NULL);
     }
+}
+
+static void ScheduleReplayPipelineReload(ReplayReloadReason reason) {
+    ScheduleReplayReload(ReplayReloadReasonText(reason));
 }
 
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1336,7 +1363,13 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     
                 case ID_CMB_QUALITY:
                     if (HIWORD(wParam) == CBN_SELCHANGE) {
-                        g_config.quality = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_QUALITY), CB_GETCURSEL, 0, 0);
+                        int newQuality = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_QUALITY), CB_GETCURSEL, 0, 0);
+                        if (newQuality != g_config.quality) {
+                            int oldQuality = g_config.quality;
+                            g_config.quality = newQuality;
+                            Logger_Log("Quality changed: %d -> %d\n", oldQuality, newQuality);
+                            ScheduleReplayPipelineReload(REPLAY_RELOAD_QUALITY);
+                        }
                     }
                     break;
                     
@@ -1462,7 +1495,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             int oldFPS = g_config.replayFPS;
                             g_config.replayFPS = newFPS;
                             Logger_Log("Replay FPS changed: %d -> %d\n", oldFPS, newFPS);
-                            ScheduleReplayReload("FPS change");
+                            ScheduleReplayPipelineReload(REPLAY_RELOAD_FPS);
                         }
                         
                         UpdateReplayRAMEstimate(hwnd);
@@ -1573,7 +1606,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         BOOL on = IsDlgButtonChecked(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED) == BST_CHECKED;
                         s_selectedProfile->userEnabled = on;
                         GameProfile_SaveUserOverrides(s_selectedProfile);
-                        ScheduleReplayReload("per-game auto-clip toggle");
+                        ScheduleReplayPipelineReload(REPLAY_RELOAD_AUTOCLIP_PROFILE);
                     }
                     break;
                 
@@ -1587,7 +1620,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         } else {
                             g_config.audioSource1[0] = '\0';
                         }
-                        ScheduleReplayReload("audio source 1");
+                        ScheduleReplayPipelineReload(REPLAY_RELOAD_AUDIO_SOURCE1);
                     }
                     break;
                     
@@ -1601,7 +1634,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         } else {
                             g_config.audioSource2[0] = '\0';
                         }
-                        ScheduleReplayReload("audio source 2");
+                        ScheduleReplayPipelineReload(REPLAY_RELOAD_AUDIO_SOURCE2);
                     }
                     break;
                     
@@ -1615,7 +1648,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         } else {
                             g_config.audioSource3[0] = '\0';
                         }
-                        ScheduleReplayReload("audio source 3");
+                        ScheduleReplayPipelineReload(REPLAY_RELOAD_AUDIO_SOURCE3);
                     }
                     break;
                 
@@ -1776,7 +1809,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 g_config.replayDuration != s_replayDurationAtOpen) {
                 Logger_Log("Scheduling replay duration change on close: %ds -> %ds (async)\n",
                            s_replayDurationAtOpen, g_config.replayDuration);
-                ScheduleReplayReload("duration on close");
+                ScheduleReplayPipelineReload(REPLAY_RELOAD_DURATION);
             }
             s_replayDurationAtOpen = -1;
             SaveAreaSelectorPosition();
