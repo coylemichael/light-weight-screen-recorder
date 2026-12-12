@@ -264,7 +264,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
 
     // Initialize replay buffer
     ReplayBuffer_Init(&g_replayBuffer);
-    g_replayBuffer.audioInitNotifyWnd = g_controlWnd;
+    g_replayBuffer.uiNotifyWnd = g_controlWnd;
     replayInited = TRUE;
 
     // Initialize logger only if debug logging is enabled in config

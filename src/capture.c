@@ -286,25 +286,6 @@ static BOOL InitDuplicationForOutput(CaptureState* state, IDXGIAdapter* adapter,
     state->monitorHeight = localDesc.DesktopCoordinates.bottom -
                            localDesc.DesktopCoordinates.top;
 
-    // Lock the physical-monitor identity on the very first successful bind.
-    // Reinits / region switches must not overwrite this — that's how the
-    // pre-fix KVM-swap bug silently re-bound to a different output.
-    if (state->targetMonitorId[0] == '\0') {
-        char nameA[32];
-        WideCharToMultiByte(CP_ACP, 0, localDesc.DeviceName, -1, nameA, sizeof(nameA), NULL, NULL);
-        DISPLAY_DEVICEA dd = { .cb = sizeof(dd) };
-        if (EnumDisplayDevicesA(nameA, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME)
-            && dd.DeviceID[0]) {
-            strncpy_s(state->targetMonitorId, sizeof(state->targetMonitorId),
-                      dd.DeviceID, _TRUNCATE);
-            Logger_Log("Capture: target monitor locked to PnP ID %s\n", state->targetMonitorId);
-        } else {
-            Logger_Log("Capture: WARNING - could not resolve PnP ID for %s (GetLastError=%lu); "
-                       "reinit will fall back to index-based behaviour\n",
-                       nameA, GetLastError());
-        }
-    }
-
     // Default capture region is full monitor
     state->captureRect = localDesc.DesktopCoordinates;
     state->captureWidth = state->monitorWidth;
@@ -318,6 +299,26 @@ cleanup:
     SAFE_RELEASE(dxgiOutput);
     
     return result;
+}
+
+// Only Capture_Init and an output switch in Capture_SetRegion call this.
+// Reinit must not: after a KVM swap or hot-plug reshuffles DXGI indices it
+// has to return to this monitor, not adopt whatever output it bound.
+static void SetTargetToBoundOutput(CaptureState* state) {
+    char nameA[32];
+    WideCharToMultiByte(CP_ACP, 0, state->outputDesc.DeviceName, -1, nameA, sizeof(nameA), NULL, NULL);
+    DISPLAY_DEVICEA dd = { .cb = sizeof(dd) };
+    if (EnumDisplayDevicesA(nameA, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME)
+        && dd.DeviceID[0]) {
+        strncpy_s(state->targetMonitorId, sizeof(state->targetMonitorId),
+                  dd.DeviceID, _TRUNCATE);
+        Logger_Log("Capture: target monitor set to PnP ID %s\n", state->targetMonitorId);
+    } else {
+        state->targetMonitorId[0] = '\0';
+        Logger_Log("Capture: WARNING - could not resolve PnP ID for %s (GetLastError=%lu); "
+                   "reinit will fall back to index-based behaviour\n",
+                   nameA, GetLastError());
+    }
 }
 
 // Find the DXGI output index whose PnP ID matches state->targetMonitorId.
@@ -347,9 +348,9 @@ static int FindTargetOutput(CaptureState* state) {
     return -1;
 }
 
-// Find which DXGI output contains most of the given region
+// Find which DXGI output contains most of the given region; -1 if none overlaps it
 static int FindOutputForRegion(IDXGIAdapter* adapter, RECT region) {
-    int bestOutput = 0;
+    int bestOutput = -1;
     int bestOverlap = 0;
     
     for (int i = 0; i < LWSR_MAX_MONITORS; i++) {
@@ -423,6 +424,7 @@ BOOL Capture_Init(CaptureState* state) {
     
     // Initialize with primary output (output 0)
     if (!InitDuplicationForOutput(state, state->adapter, 0)) goto cleanup;
+    SetTargetToBoundOutput(state);
     
     state->initialized = TRUE;
     result = TRUE;
@@ -439,6 +441,8 @@ cleanup:
     return result;
 }
 
+static BOOL ApplyCrop(CaptureState* state, RECT region);
+
 BOOL Capture_SetRegion(CaptureState* state, RECT region) {
     // Preconditions
     LWSR_ASSERT(state != NULL);
@@ -448,19 +452,13 @@ BOOL Capture_SetRegion(CaptureState* state, RECT region) {
     if (!state) return FALSE;
     if (!state->initialized) return FALSE;
     
-    // Check if region is on a different monitor than current
     int targetOutput = FindOutputForRegion(state->adapter, region);
+    if (targetOutput < 0) {
+        Logger_Log("Capture_SetRegion: region (%ld,%ld)-(%ld,%ld) overlaps no output\n",
+                   region.left, region.top, region.right, region.bottom);
+        return FALSE;
+    }
     if (targetOutput != state->monitorIndex) {
-        // Refuse to follow the rect to a different physical monitor once we've
-        // locked an identity. Without this gate, a topology change that shuffled
-        // DXGI indices would let the recorder silently re-bind to whatever
-        // output the saved rect happens to overlap (the KVM-swap bug).
-        if (state->targetMonitorId[0] != '\0' && FindTargetOutput(state) != targetOutput) {
-            Logger_Log("Capture_SetRegion: refusing to switch to non-target output %d (target PnP=%s)\n",
-                       targetOutput, state->targetMonitorId);
-            return FALSE;
-        }
-        // Need to switch to a different output
         ReleaseDuplication(state);
         if (!InitDuplicationForOutput(state, state->adapter, targetOutput)) {
             // Failed to switch, try to restore original
@@ -471,8 +469,14 @@ BOOL Capture_SetRegion(CaptureState* state, RECT region) {
             }
             return FALSE;
         }
+        SetTargetToBoundOutput(state);
     }
     
+    return ApplyCrop(state, region);
+}
+
+// Crops to the bound output; never switches outputs.
+static BOOL ApplyCrop(CaptureState* state, RECT region) {
     // Clamp to monitor bounds
     IntersectRect(&state->captureRect, &region, &state->outputDesc.DesktopCoordinates);
     
@@ -505,38 +509,12 @@ BOOL Capture_SetRegion(CaptureState* state, RECT region) {
             state->frameBuffer = newBuffer;
             state->frameBufferSize = newSize;
         } else {
-            Logger_Log("Capture_SetRegion: malloc failed for frame buffer (%zu bytes)\n", newSize);
+            Logger_Log("ApplyCrop: malloc failed for frame buffer (%zu bytes)\n", newSize);
             return FALSE;  // Keep existing buffer
         }
     }
     
     return TRUE;
-}
-
-BOOL Capture_SetMonitor(CaptureState* state, int monitorIndex) {
-    // Preconditions
-    LWSR_ASSERT(state != NULL);
-    LWSR_ASSERT(monitorIndex >= 0);
-    
-    if (!state) return FALSE;
-    
-    // NOTE: `monitorIndex` here is in GDI EnumDisplayMonitors order. Capture_SetRegion
-    // (called below) then resolves the matching DXGI output via FindOutputForRegion,
-    // and overwrites state->monitorIndex with the DXGI order. The two enumeration
-    // orders are not guaranteed to match. Callers should treat `state->monitorIndex`
-    // as an opaque DXGI output index, not the value originally passed here.
-    MonitorSearchData search = {0};
-    search.targetIndex = monitorIndex;
-    search.currentIndex = 0;
-    search.found = FALSE;
-    
-    EnumDisplayMonitors(NULL, NULL, MonitorEnumProcInternal, (LPARAM)&search);
-    
-    if (search.found) {
-        return Capture_SetRegion(state, search.bounds);
-    }
-    
-    return FALSE;
 }
 
 // Acquire next duplicated desktop frame and query its ID3D11Texture2D.
@@ -926,7 +904,7 @@ BOOL Capture_ReinitDuplication(CaptureState* state) {
     }
     
     // Restore capture region (aspect-ratio crop)
-    if (!Capture_SetRegion(state, savedRect)) {
+    if (!ApplyCrop(state, savedRect)) {
         return FALSE;
     }
     

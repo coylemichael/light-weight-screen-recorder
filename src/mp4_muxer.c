@@ -232,6 +232,23 @@ cleanup:
     return result;
 }
 
+static void NotifyStreamEnded(IMFSinkWriter* writer, DWORD streamIndex, const char* label, int trackIndex) {
+    HRESULT hr = writer->lpVtbl->NotifyEndOfSegment(writer, streamIndex);
+    if (FAILED(hr)) {
+        if (trackIndex >= 0) {
+            MuxLog("MP4Muxer: NotifyEndOfSegment(%s%d) failed 0x%08X\n", label, trackIndex, hr);
+        } else {
+            MuxLog("MP4Muxer: NotifyEndOfSegment(%s) failed 0x%08X\n", label, hr);
+        }
+    } else {
+        if (trackIndex >= 0) {
+            MuxLog("MP4Muxer: NotifyEndOfSegment(%s%d) OK\n", label, trackIndex);
+        } else {
+            MuxLog("MP4Muxer: NotifyEndOfSegment(%s) OK\n", label);
+        }
+    }
+}
+
 BOOL MP4Muxer_WriteFile(
     const char* outputPath,
     const MuxerSample* samples,
@@ -457,6 +474,8 @@ BOOL MP4Muxer_WriteFileWithAudio(
     int audioIdx = 0;
     int videoWritten = 0;
     int audioWritten = 0;
+    BOOL videoEnded = FALSE;
+    BOOL audioEnded = FALSE;
     int totalSamples = videoSampleCount + audioSampleCount;
     int samplesProcessed = 0;
     int lastProgressPercent = -1;
@@ -484,17 +503,25 @@ BOOL MP4Muxer_WriteFileWithAudio(
         
         if (writeVideo && videoIdx < videoSampleCount) {
             const MuxerSample* sample = &videoSamples[videoIdx++];
-            if (!sample->data || sample->size == 0) continue;
-            
-            if (WriteVideoSampleToWriter(writer, videoStreamIndex, sample)) {
-                videoWritten++;
+            if (sample->data && sample->size > 0) {
+                if (WriteVideoSampleToWriter(writer, videoStreamIndex, sample)) {
+                    videoWritten++;
+                }
+            }
+            if (videoIdx >= videoSampleCount && !videoEnded) {
+                NotifyStreamEnded(writer, videoStreamIndex, "video", -1);
+                videoEnded = TRUE;
             }
         } else if (audioIdx < audioSampleCount) {
             const MuxerAudioSample* sample = &audioSamples[audioIdx++];
-            if (!sample->data || sample->size == 0) continue;
-            
-            if (WriteAudioSampleToWriter(writer, audioStreamIndex, sample)) {
-                audioWritten++;
+            if (sample->data && sample->size > 0) {
+                if (WriteAudioSampleToWriter(writer, audioStreamIndex, sample)) {
+                    audioWritten++;
+                }
+            }
+            if (audioIdx >= audioSampleCount && !audioEnded) {
+                NotifyStreamEnded(writer, audioStreamIndex, "audio", 0);
+                audioEnded = TRUE;
             }
         }
     }
@@ -640,6 +667,8 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
         int audioIdx[MAX_AUDIO_TRACKS] = {0};
         int videoWritten = 0;
         int audioWritten[MAX_AUDIO_TRACKS] = {0};
+        BOOL videoEnded = FALSE;
+        BOOL audioEnded[MAX_AUDIO_TRACKS] = {0};
         int totalSamples = videoSampleCount;
         for (int t = 0; t < audioTrackCount; t++) totalSamples += audioTracks[t].sampleCount;
         int samplesProcessed = 0;
@@ -693,6 +722,10 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
                     if (WriteVideoSampleToWriter(writer, videoStreamIndex, sample))
                         videoWritten++;
                 }
+                if (videoIdx >= videoSampleCount && !videoEnded) {
+                    NotifyStreamEnded(writer, videoStreamIndex, "video", -1);
+                    videoEnded = TRUE;
+                }
             } else {
                 /* Write audio for track */
                 int at = earliestStream;
@@ -701,6 +734,10 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
                 if (sample->data && sample->size > 0) {
                     if (WriteAudioSampleToWriter(writer, audioStreamIndices[at], sample))
                         audioWritten[at]++;
+                }
+                if (audioIdx[at] >= audioTracks[origTrack].sampleCount && !audioEnded[at]) {
+                    NotifyStreamEnded(writer, audioStreamIndices[at], "audio", origTrack);
+                    audioEnded[at] = TRUE;
                 }
             }
         }

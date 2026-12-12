@@ -62,36 +62,39 @@ typedef struct ReplayVideoState {
 } ReplayVideoState;
 
 /*
+ * ReplayAudioTrackBuffer - One encoded AAC output track in the replay buffer.
+ * Mixed audio and per-source audio differ in how PCM is produced, but encoded
+ * AAC samples share the same store/evict/copy/free mechanics.
+ */
+typedef struct ReplayAudioTrackBuffer {
+    AACEncoder* encoder;                /* AAC encoder for this output track */
+    MuxerAudioSample* samples;          /* Circular buffer of AAC samples */
+    int sampleCount;                    /* Current sample count */
+    int sampleCapacity;                 /* Allocated capacity */
+    BYTE* configData;                   /* AAC AudioSpecificConfig (owned by encoder) */
+    int configSize;                     /* Size of configData */
+    LONGLONG maxDuration;               /* Max buffer duration (100-ns units) */
+    CRITICAL_SECTION lock;              /* Protects samples array */
+    BOOL lockInitialized;               /* Track CS initialization */
+    int evictLogCounter;                /* Log throttle (resets on buffer restart) */
+    int reallocFailCount;               /* Realloc failure log cap (resets on buffer restart) */
+    const char* logLabel;               /* Human-readable log label */
+    int sourceIndex;                    /* -1 for mixed, otherwise source index */
+    BOOL trackLeakSamples;              /* Preserve existing leak tracker semantics */
+} ReplayAudioTrackBuffer;
+
+/*
  * ReplayAudioState - Audio encoding pipeline state
  * Owned by: Buffer thread, callbacks protected by lock
  * Lifetime: Created in BufferThreadProc, destroyed on thread exit
  */
 typedef struct ReplayAudioState {
     AudioCaptureContext* capture;       /* WASAPI capture context */
-    AACEncoder* encoder;                /* AAC MFT encoder (mixed track) */
-    MuxerAudioSample* samples;          /* Circular buffer of AAC samples (mixed) */
-    int sampleCount;                    /* Current sample count */
-    int sampleCapacity;                 /* Allocated capacity */
-    BYTE* configData;                   /* AAC AudioSpecificConfig */
-    int configSize;                     /* Size of configData */
-    LONGLONG maxDuration;               /* Max buffer duration (100-ns units) */
-    CRITICAL_SECTION lock;              /* Protects samples array */
-    BOOL lockInitialized;               /* Track CS initialization */
-    int audioEvictLogCounter;           /* Log throttle (resets on buffer restart) */
-    int reallocFailCount;               /* Realloc failure log cap (resets on buffer restart) */
+    ReplayAudioTrackBuffer mixed;       /* Mixed AAC output track */
     
     /* Per-source AAC encoders and sample buffers (for multi-track output) */
     int perSourceCount;                              /* Number of active per-source encoders */
-    AACEncoder* perSourceEncoders[MAX_AUDIO_SOURCES]; /* Per-source AAC encoders */
-    MuxerAudioSample* perSourceSamples[MAX_AUDIO_SOURCES]; /* Per-source sample arrays */
-    int perSourceSampleCount[MAX_AUDIO_SOURCES];
-    int perSourceSampleCapacity[MAX_AUDIO_SOURCES];
-    BYTE* perSourceConfigData[MAX_AUDIO_SOURCES];
-    int perSourceConfigSize[MAX_AUDIO_SOURCES];
-    CRITICAL_SECTION perSourceLocks[MAX_AUDIO_SOURCES];
-    BOOL perSourceLocksInit[MAX_AUDIO_SOURCES];
-    int perSourceEvictLogCounter[MAX_AUDIO_SOURCES];
-    int perSourceReallocFail[MAX_AUDIO_SOURCES];
+    ReplayAudioTrackBuffer perSource[MAX_AUDIO_SOURCES]; /* Individual AAC output tracks */
 } ReplayAudioState;
 
 /*
@@ -113,19 +116,12 @@ static ReplayInternalState g_internal = {0};
 /* ---- External References ---- */
 extern CaptureState g_capture;      /* From main.c - DXGI capture */
 extern AppConfig g_config;          /* From main.c - Application config */
+extern volatile LONG g_isRecording; /* From main.c */
 
 static DWORD WINAPI BufferThreadProc(LPVOID param);
 
 /* Alias for logging */
 #define ReplayLog Logger_Log
-
-/* Per-source callback context (carries source index for the callback) */
-typedef struct {
-    ReplayAudioState* audio;
-    int sourceIndex;
-} PerSourceCallbackCtx;
-
-static PerSourceCallbackCtx g_perSourceCbCtx[MAX_AUDIO_SOURCES] = {0};
 
 /* Callback for draining completed encoded frames into sample buffer */
 /* Called from NVENC output thread - must be thread-safe */
@@ -136,184 +132,227 @@ static void DrainCallback(EncodedFrame* frame, void* userData) {
     }
 }
 
-/* Audio callback - stores encoded AAC samples */
-/* Called from audio mixer thread - protected by audio.lock */
-static void AudioEncoderCallback(const AACSample* sample, void* userData) {
-    ReplayAudioState* audio = (ReplayAudioState*)userData;
-    if (!sample || !sample->data || sample->size <= 0 || !audio) return;
-    
-    EnterCriticalSection(&audio->lock);
-    
-    /* Time-based eviction: remove samples older than max duration */
-    if (audio->sampleCount > 0 && audio->maxDuration > 0) {
-        int evicted = 0;
-        while (audio->sampleCount > 0) {
-            LONGLONG oldest = audio->samples[0].timestamp;
-            LONGLONG span = sample->timestamp - oldest;
-            
-            if (span <= audio->maxDuration) {
-                break;  /* Within duration limit */
-            }
-            
-            /* Evict oldest sample */
-            if (audio->samples[0].data) {
-                LEAK_TRACK_AAC_SAMPLE_FREE();
-                SAFE_FREE(audio->samples[0].data);
-            }
-            memmove(audio->samples, audio->samples + 1, 
-                    (audio->sampleCount - 1) * sizeof(MuxerAudioSample));
-            audio->sampleCount--;
-            evicted++;
-        }
-        
-        /* Log eviction periodically */
-        audio->audioEvictLogCounter++;
-        if (evicted > 0 && (audio->audioEvictLogCounter % AUDIO_EVICT_LOG_INTERVAL) == 0) {
-            double spanSec = 0;
-            if (audio->sampleCount > 0) {
-                spanSec = (sample->timestamp - audio->samples[0].timestamp) / (double)MF_UNITS_PER_SECOND;
-            }
-            ReplayLog("Audio eviction: removed %d samples, count=%d, span=%.2fs\n",
-                      evicted, audio->sampleCount, spanSec);
-        }
-    }
-    
-    /* Grow array if needed (capacity-based) */
-    if (audio->sampleCount >= audio->sampleCapacity) {
-        int newCapacity = audio->sampleCapacity == 0 ? INITIAL_AUDIO_CAPACITY : audio->sampleCapacity * AUDIO_CAPACITY_GROWTH_FACTOR;
-        if (newCapacity > MAX_AUDIO_SAMPLES) newCapacity = MAX_AUDIO_SAMPLES;
-        
-        if (audio->sampleCount >= newCapacity) {
-            /* Still full after time eviction - emergency capacity eviction */
-            int toKeep = (int)(newCapacity * EMERGENCY_KEEP_FRACTION);
-            int toRemove = audio->sampleCount - toKeep;
-            
-            for (int i = 0; i < toRemove && i < audio->sampleCount; i++) {
-                if (audio->samples[i].data) {
-                    LEAK_TRACK_AAC_SAMPLE_FREE();
-                    SAFE_FREE(audio->samples[i].data);
-                }
-            }
-            
-            memmove(audio->samples, audio->samples + toRemove, 
-                    toKeep * sizeof(MuxerAudioSample));
-            audio->sampleCount = toKeep;
-        } else {
-            MuxerAudioSample* newArr = realloc(audio->samples, 
-                                                newCapacity * sizeof(MuxerAudioSample));
-            if (newArr) {
-                /* Zero-initialize new capacity */
-                if (audio->sampleCapacity < newCapacity) {
-                    memset(newArr + audio->sampleCapacity, 0, 
-                           (newCapacity - audio->sampleCapacity) * sizeof(MuxerAudioSample));
-                }
-                audio->samples = newArr;
-                audio->sampleCapacity = newCapacity;
-            } else {
-                if (++audio->reallocFailCount <= MAX_REALLOC_FAIL_LOGS) {
-                    ReplayLog("WARNING: Audio buffer realloc failed (count=%d, capacity=%d)\n", 
-                              audio->sampleCount, newCapacity);
-                }
-            }
-        }
-    }
-    
-    if (audio->sampleCount < audio->sampleCapacity) {
-        MuxerAudioSample* dst = &audio->samples[audio->sampleCount];
-        dst->data = (BYTE*)malloc(sample->size);
-        if (dst->data) {
-            LEAK_TRACK_AAC_SAMPLE_ALLOC();
-            memcpy(dst->data, sample->data, sample->size);
-            dst->size = sample->size;
-            dst->timestamp = sample->timestamp;
-            dst->duration = sample->duration;
-            audio->sampleCount++;
-        }
-    }
-    
-    LeaveCriticalSection(&audio->lock);
+static void ReplayAudioTrackBuffer_SetIdentity(ReplayAudioTrackBuffer* track,
+                                               const char* logLabel,
+                                               int sourceIndex,
+                                               BOOL trackLeakSamples) {
+    track->logLabel = logLabel;
+    track->sourceIndex = sourceIndex;
+    track->trackLeakSamples = trackLeakSamples;
 }
 
-/* Per-source AAC encoder callback - same logic as AudioEncoderCallback but for individual tracks */
-static void PerSourceEncoderCallback(const AACSample* sample, void* userData) {
-    PerSourceCallbackCtx* cbCtx = (PerSourceCallbackCtx*)userData;
-    if (!cbCtx || !sample || !sample->data || sample->size <= 0) return;
-    
-    ReplayAudioState* audio = cbCtx->audio;
-    int idx = cbCtx->sourceIndex;
-    if (idx < 0 || idx >= MAX_AUDIO_SOURCES || !audio->perSourceLocksInit[idx]) return;
-    
-    EnterCriticalSection(&audio->perSourceLocks[idx]);
-    
-    /* Time-based eviction */
-    if (audio->perSourceSampleCount[idx] > 0 && audio->maxDuration > 0) {
+static void ReplayAudioTrackBuffer_InitLock(ReplayAudioTrackBuffer* track,
+                                            const char* logLabel,
+                                            int sourceIndex,
+                                            BOOL trackLeakSamples) {
+    ReplayAudioTrackBuffer_SetIdentity(track, logLabel, sourceIndex, trackLeakSamples);
+    InitializeCriticalSection(&track->lock);
+    track->lockInitialized = TRUE;
+}
+
+static void ReplayAudioTrackBuffer_TrackAlloc(const ReplayAudioTrackBuffer* track) {
+    if (track->trackLeakSamples) {
+        LEAK_TRACK_AAC_SAMPLE_ALLOC();
+    }
+}
+
+static void ReplayAudioTrackBuffer_FreeSampleData(const ReplayAudioTrackBuffer* track,
+                                                  MuxerAudioSample* sample) {
+    if (sample && sample->data) {
+        if (track->trackLeakSamples) {
+            LEAK_TRACK_AAC_SAMPLE_FREE();
+        }
+        SAFE_FREE(sample->data);
+    }
+}
+
+static void ReplayAudioTrackBuffer_ClearSamplesLocked(ReplayAudioTrackBuffer* track,
+                                                      BOOL freeArray) {
+    for (int i = 0; i < track->sampleCount; i++) {
+        ReplayAudioTrackBuffer_FreeSampleData(track, &track->samples[i]);
+    }
+    if (freeArray) {
+        SAFE_FREE(track->samples);
+        track->sampleCapacity = 0;
+    }
+    track->sampleCount = 0;
+}
+
+static void ReplayAudioTrackBuffer_AddSampleLocked(ReplayAudioTrackBuffer* track,
+                                                   const AACSample* sample) {
+    if (!sample || !sample->data || sample->size <= 0 || !track) return;
+
+    if (track->sampleCount > 0 && track->maxDuration > 0) {
         int evicted = 0;
-        while (audio->perSourceSampleCount[idx] > 0) {
-            LONGLONG oldest = audio->perSourceSamples[idx][0].timestamp;
+        while (track->sampleCount > 0) {
+            LONGLONG oldest = track->samples[0].timestamp;
             LONGLONG span = sample->timestamp - oldest;
-            if (span <= audio->maxDuration) break;
-            
-            if (audio->perSourceSamples[idx][0].data) SAFE_FREE(audio->perSourceSamples[idx][0].data);
-            memmove(audio->perSourceSamples[idx], audio->perSourceSamples[idx] + 1,
-                    (audio->perSourceSampleCount[idx] - 1) * sizeof(MuxerAudioSample));
-            audio->perSourceSampleCount[idx]--;
+
+            if (span <= track->maxDuration) {
+                break;
+            }
+
+            ReplayAudioTrackBuffer_FreeSampleData(track, &track->samples[0]);
+            memmove(track->samples, track->samples + 1,
+                    (track->sampleCount - 1) * sizeof(MuxerAudioSample));
+            track->sampleCount--;
             evicted++;
         }
-        
-        audio->perSourceEvictLogCounter[idx]++;
-        if (evicted > 0 && (audio->perSourceEvictLogCounter[idx] % AUDIO_EVICT_LOG_INTERVAL) == 0) {
+
+        track->evictLogCounter++;
+        if (evicted > 0 && (track->evictLogCounter % AUDIO_EVICT_LOG_INTERVAL) == 0) {
             double spanSec = 0;
-            if (audio->perSourceSampleCount[idx] > 0) {
-                spanSec = (sample->timestamp - audio->perSourceSamples[idx][0].timestamp) / (double)MF_UNITS_PER_SECOND;
+            if (track->sampleCount > 0) {
+                spanSec = (sample->timestamp - track->samples[0].timestamp) / (double)MF_UNITS_PER_SECOND;
             }
-            ReplayLog("Audio track %d eviction: removed %d, count=%d, span=%.2fs\n",
-                      idx, evicted, audio->perSourceSampleCount[idx], spanSec);
+            if (track->sourceIndex >= 0) {
+                ReplayLog("Audio track %d eviction: removed %d, count=%d, span=%.2fs\n",
+                          track->sourceIndex, evicted, track->sampleCount, spanSec);
+            } else {
+                ReplayLog("Audio eviction: removed %d samples, count=%d, span=%.2fs\n",
+                          evicted, track->sampleCount, spanSec);
+            }
         }
     }
-    
-    /* Grow array if needed */
-    if (audio->perSourceSampleCount[idx] >= audio->perSourceSampleCapacity[idx]) {
-        int newCap = audio->perSourceSampleCapacity[idx] == 0 ? INITIAL_AUDIO_CAPACITY
-                     : audio->perSourceSampleCapacity[idx] * AUDIO_CAPACITY_GROWTH_FACTOR;
-        if (newCap > MAX_AUDIO_SAMPLES) newCap = MAX_AUDIO_SAMPLES;
-        
-        if (audio->perSourceSampleCount[idx] >= newCap) {
-            /* Emergency eviction */
-            int toKeep = (int)(newCap * EMERGENCY_KEEP_FRACTION);
-            int toRemove = audio->perSourceSampleCount[idx] - toKeep;
-            for (int i = 0; i < toRemove; i++) {
-                if (audio->perSourceSamples[idx][i].data) SAFE_FREE(audio->perSourceSamples[idx][i].data);
+
+    if (track->sampleCount >= track->sampleCapacity) {
+        int newCapacity = track->sampleCapacity == 0 ? INITIAL_AUDIO_CAPACITY : track->sampleCapacity * AUDIO_CAPACITY_GROWTH_FACTOR;
+        if (newCapacity > MAX_AUDIO_SAMPLES) newCapacity = MAX_AUDIO_SAMPLES;
+
+        if (track->sampleCount >= newCapacity) {
+            int toKeep = (int)(newCapacity * EMERGENCY_KEEP_FRACTION);
+            int toRemove = track->sampleCount - toKeep;
+
+            for (int i = 0; i < toRemove && i < track->sampleCount; i++) {
+                ReplayAudioTrackBuffer_FreeSampleData(track, &track->samples[i]);
             }
-            memmove(audio->perSourceSamples[idx], audio->perSourceSamples[idx] + toRemove,
+
+            memmove(track->samples, track->samples + toRemove,
                     toKeep * sizeof(MuxerAudioSample));
-            audio->perSourceSampleCount[idx] = toKeep;
+            track->sampleCount = toKeep;
         } else {
-            MuxerAudioSample* newArr = realloc(audio->perSourceSamples[idx],
-                                                newCap * sizeof(MuxerAudioSample));
+            MuxerAudioSample* newArr = realloc(track->samples,
+                                               newCapacity * sizeof(MuxerAudioSample));
             if (newArr) {
-                if (audio->perSourceSampleCapacity[idx] < newCap) {
-                    memset(newArr + audio->perSourceSampleCapacity[idx], 0,
-                           (newCap - audio->perSourceSampleCapacity[idx]) * sizeof(MuxerAudioSample));
+                if (track->sampleCapacity < newCapacity) {
+                    memset(newArr + track->sampleCapacity, 0,
+                           (newCapacity - track->sampleCapacity) * sizeof(MuxerAudioSample));
                 }
-                audio->perSourceSamples[idx] = newArr;
-                audio->perSourceSampleCapacity[idx] = newCap;
+                track->samples = newArr;
+                track->sampleCapacity = newCapacity;
+            } else {
+                if (++track->reallocFailCount <= MAX_REALLOC_FAIL_LOGS) {
+                    if (track->sourceIndex >= 0) {
+                        ReplayLog("WARNING: Audio track %d buffer realloc failed (count=%d, capacity=%d)\n",
+                                  track->sourceIndex, track->sampleCount, newCapacity);
+                    } else {
+                        ReplayLog("WARNING: Audio buffer realloc failed (count=%d, capacity=%d)\n",
+                                  track->sampleCount, newCapacity);
+                    }
+                }
             }
         }
     }
-    
-    if (audio->perSourceSampleCount[idx] < audio->perSourceSampleCapacity[idx]) {
-        MuxerAudioSample* dst = &audio->perSourceSamples[idx][audio->perSourceSampleCount[idx]];
+
+    if (track->sampleCount < track->sampleCapacity) {
+        MuxerAudioSample* dst = &track->samples[track->sampleCount];
         dst->data = (BYTE*)malloc(sample->size);
         if (dst->data) {
+            ReplayAudioTrackBuffer_TrackAlloc(track);
             memcpy(dst->data, sample->data, sample->size);
             dst->size = sample->size;
             dst->timestamp = sample->timestamp;
             dst->duration = sample->duration;
-            audio->perSourceSampleCount[idx]++;
+            track->sampleCount++;
         }
     }
-    
-    LeaveCriticalSection(&audio->perSourceLocks[idx]);
+}
+
+static BOOL ReplayAudioTrackBuffer_CopySamplesForMuxingLocked(ReplayAudioTrackBuffer* track,
+                                                              MuxerAudioSample** outCopy,
+                                                              int* outCount) {
+    *outCopy = NULL;
+    *outCount = 0;
+
+    if (track->sampleCount <= 0 || !track->samples ||
+        !track->configData || track->configSize <= 0) {
+        return TRUE;
+    }
+
+    int count = track->sampleCount;
+    size_t allocSize = (size_t)count * sizeof(MuxerAudioSample);
+    if (allocSize / sizeof(MuxerAudioSample) != (size_t)count) {
+        ReplayLog("WARNING: Audio allocation overflow, skipping audio\n");
+        return TRUE;
+    }
+
+    MuxerAudioSample* copy = (MuxerAudioSample*)malloc(allocSize);
+    if (!copy) return TRUE;
+    memset(copy, 0, allocSize);
+
+    int copied = 0;
+    for (int i = 0; i < count; i++) {
+        MuxerAudioSample* src = &track->samples[i];
+        if (src->size <= 0 || !src->data) {
+            continue;
+        }
+        copy[i].data = (BYTE*)malloc(src->size);
+        if (copy[i].data) {
+            memcpy(copy[i].data, src->data, src->size);
+            copy[i].size = src->size;
+            copy[i].timestamp = src->timestamp;
+            copy[i].duration = src->duration;
+            copied++;
+        } else {
+            ReplayLog("WARNING: Audio copy malloc failed at sample %d/%d\n", i, count);
+            for (int j = 0; j < i; j++) {
+                if (copy[j].data) free(copy[j].data);
+            }
+            free(copy);
+            return TRUE;
+        }
+    }
+
+    *outCopy = copy;
+    *outCount = copied;
+    return TRUE;
+}
+
+static BOOL ReplayAudioTrackBuffer_CopySamplesForMuxing(ReplayAudioTrackBuffer* track,
+                                                        MuxerAudioSample** outCopy,
+                                                        int* outCount) {
+    *outCopy = NULL;
+    *outCount = 0;
+
+    if (!track->lockInitialized) return TRUE;
+
+    EnterCriticalSection(&track->lock);
+    BOOL ok = ReplayAudioTrackBuffer_CopySamplesForMuxingLocked(track, outCopy, outCount);
+    LeaveCriticalSection(&track->lock);
+    return ok;
+}
+
+static void ReplayAudioTrackBuffer_BuildMuxerTrack(ReplayAudioTrackBuffer* track,
+                                                   MuxerAudioSample* samples,
+                                                   int sampleCount,
+                                                   MuxerAudioTrack* outTrack) {
+    outTrack->samples = samples;
+    outTrack->sampleCount = sampleCount;
+    outTrack->config.sampleRate = AAC_SAMPLE_RATE;
+    outTrack->config.channels = AAC_CHANNELS;
+    outTrack->config.bitrate = AAC_BITRATE;
+    outTrack->config.configData = track->configData;
+    outTrack->config.configSize = track->configSize;
+}
+
+/* Audio track callback - stores encoded AAC samples for one output track */
+static void AudioTrackEncoderCallback(const AACSample* sample, void* userData) {
+    ReplayAudioTrackBuffer* track = (ReplayAudioTrackBuffer*)userData;
+    if (!sample || !sample->data || sample->size <= 0 || !track || !track->lockInitialized) return;
+
+    EnterCriticalSection(&track->lock);
+    ReplayAudioTrackBuffer_AddSampleLocked(track, sample);
+    LeaveCriticalSection(&track->lock);
 }
 
 /* ============================================================================
@@ -336,10 +375,10 @@ BOOL ReplayBuffer_Init(ReplayBufferState* state) {
     /* Re-init robustness: tear down a prior critical section before re-zero,
      * otherwise a second Init without an intervening Shutdown would leak the CS
      * and re-Initialize over a live one. */
-    if (g_internal.audio.lockInitialized) {
+    if (g_internal.audio.mixed.lockInitialized) {
         ReplayLog("ReplayBuffer_Init: prior audio CS still initialized, tearing it down\n");
-        DeleteCriticalSection(&g_internal.audio.lock);
-        g_internal.audio.lockInitialized = FALSE;
+        DeleteCriticalSection(&g_internal.audio.mixed.lock);
+        g_internal.audio.mixed.lockInitialized = FALSE;
     }
     
     /* Initialize internal state structure */
@@ -360,8 +399,7 @@ BOOL ReplayBuffer_Init(ReplayBufferState* state) {
     
     /* Initialize audio critical section */
     state->state = REPLAY_STATE_UNINITIALIZED;
-    InitializeCriticalSection(&g_internal.audio.lock);
-    g_internal.audio.lockInitialized = TRUE;
+    ReplayAudioTrackBuffer_InitLock(&g_internal.audio.mixed, "Audio", -1, TRUE);
     return TRUE;
     
 cleanup:
@@ -388,21 +426,14 @@ void ReplayBuffer_Shutdown(ReplayBufferState* state) {
     
     /* Clean up audio samples - must be done BEFORE deleting critical section */
     ReplayAudioState* audio = &g_internal.audio;
-    if (audio->lockInitialized) {
-        EnterCriticalSection(&audio->lock);
-        if (audio->samples) {
-            for (int i = 0; i < audio->sampleCount; i++) {
-                if (audio->samples[i].data) SAFE_FREE(audio->samples[i].data);
-            }
-            SAFE_FREE(audio->samples);
-        }
-        audio->sampleCount = 0;
-        audio->sampleCapacity = 0;
-        audio->maxDuration = 0;
-        LeaveCriticalSection(&audio->lock);
+    if (audio->mixed.lockInitialized) {
+        EnterCriticalSection(&audio->mixed.lock);
+        ReplayAudioTrackBuffer_ClearSamplesLocked(&audio->mixed, TRUE);
+        audio->mixed.maxDuration = 0;
+        LeaveCriticalSection(&audio->mixed.lock);
         
-        DeleteCriticalSection(&audio->lock);
-        audio->lockInitialized = FALSE;
+        DeleteCriticalSection(&audio->mixed.lock);
+        audio->mixed.lockInitialized = FALSE;
     }
     
     /* Logger cleanup is handled by Logger_Shutdown in main.c */
@@ -421,6 +452,10 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config) {
             return FALSE;
         }
         return TRUE;
+    }
+    if (InterlockedCompareExchange(&g_isRecording, 0, 0)) {
+        ReplayLog("ReplayBuffer_Start: refusing start while recording (shared NVENC and g_capture)\n");
+        return FALSE;
     }
     
     state->enabled = config->replayEnabled;
@@ -467,15 +502,10 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config) {
     
     /* Reset audio buffer using new struct */
     ReplayAudioState* audio = &g_internal.audio;
-    EnterCriticalSection(&audio->lock);
-    for (int i = 0; i < audio->sampleCount; i++) {
-        if (audio->samples[i].data) {
-            SAFE_FREE(audio->samples[i].data);
-        }
-    }
-    audio->sampleCount = 0;
-    audio->maxDuration = 0;
-    LeaveCriticalSection(&audio->lock);
+    EnterCriticalSection(&audio->mixed.lock);
+    ReplayAudioTrackBuffer_ClearSamplesLocked(&audio->mixed, FALSE);
+    audio->mixed.maxDuration = 0;
+    LeaveCriticalSection(&audio->mixed.lock);
     
     state->bufferThread = CreateThread(NULL, 0, BufferThreadProc, state, 0, NULL);
     state->isBuffering = (state->bufferThread != NULL);
@@ -658,11 +688,10 @@ int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, Qualit
  * Sets up monitor bounds as configured.
  * 
  * @param state    Replay buffer state with capture source config
- * @param capture  Capture state to configure
  * @param outRect  Output rectangle for capture bounds
  * @return TRUE if capture region was configured successfully
  */
-static BOOL InitCaptureRegion(ReplayBufferState* state, CaptureState* capture, RECT* outRect) {
+static BOOL InitCaptureRegion(ReplayBufferState* state, RECT* outRect) {
     SetRectEmpty(outRect);
     
     // Configure monitor capture
@@ -670,7 +699,6 @@ static BOOL InitCaptureRegion(ReplayBufferState* state, CaptureState* capture, R
         POINT pt = {0, 0};
         Capture_GetMonitorFromPoint(pt, outRect, NULL);
     }
-    Capture_SetMonitor(capture, state->monitorIndex);
     
     return !IsRectEmpty(outRect);
 }
@@ -806,8 +834,8 @@ static BOOL InitAudioPipeline(ReplayBufferState* state, ReplayAudioState* audio,
     }
     
     AACEncoderError aacErr = AAC_OK;
-    audio->encoder = AACEncoder_CreateEx(&aacErr);
-    if (!audio->encoder) {
+    audio->mixed.encoder = AACEncoder_CreateEx(&aacErr);
+    if (!audio->mixed.encoder) {
         ReplayLog("AACEncoder_Create failed (error=%d)\n", (int)aacErr);
         if (outAudioError) *outAudioError = aacErr;
         AudioCapture_Destroy(audio->capture);
@@ -815,20 +843,22 @@ static BOOL InitAudioPipeline(ReplayBufferState* state, ReplayAudioState* audio,
         return FALSE;
     }
     
-    AACEncoder_SetCallback(audio->encoder, AudioEncoderCallback, audio);
+    ReplayAudioTrackBuffer_SetIdentity(&audio->mixed, "Audio", -1, TRUE);
+    AACEncoder_SetCallback(audio->mixed.encoder, AudioTrackEncoderCallback, &audio->mixed);
     
     /* Set audio max duration to match video buffer (in 100-ns units) */
-    audio->maxDuration = (LONGLONG)g_config.replayDuration * 10000000LL;
+    LONGLONG maxDuration = (LONGLONG)g_config.replayDuration * 10000000LL;
+    audio->mixed.maxDuration = maxDuration;
     ReplayLog("Audio eviction enabled: max duration = %ds\n", g_config.replayDuration);
     
     /* Get AAC config for muxer */
-    AACEncoder_GetConfig(audio->encoder, &audio->configData, &audio->configSize);
+    AACEncoder_GetConfig(audio->mixed.encoder, &audio->mixed.configData, &audio->mixed.configSize);
     
     if (!AudioCapture_StartAt(audio->capture, t0)) {
         ReplayLog("AudioCapture_StartAt failed\n");
-        AACEncoder_Destroy(audio->encoder);
+        AACEncoder_Destroy(audio->mixed.encoder);
         AudioCapture_Destroy(audio->capture);
-        audio->encoder = NULL;
+        audio->mixed.encoder = NULL;
         audio->capture = NULL;
         return FALSE;
     }
@@ -837,16 +867,15 @@ static BOOL InitAudioPipeline(ReplayBufferState* state, ReplayAudioState* audio,
     audio->perSourceCount = AudioCapture_GetSourceCount(audio->capture);
     ReplayLog("Creating %d per-source AAC encoders for multi-track...\n", audio->perSourceCount);
     for (int i = 0; i < audio->perSourceCount; i++) {
-        InitializeCriticalSection(&audio->perSourceLocks[i]);
-        audio->perSourceLocksInit[i] = TRUE;
+        ReplayAudioTrackBuffer* track = &audio->perSource[i];
+        ReplayAudioTrackBuffer_InitLock(track, "Audio track", i, FALSE);
+        track->maxDuration = maxDuration;
         
         AACEncoderError psErr = AAC_OK;
-        audio->perSourceEncoders[i] = AACEncoder_CreateEx(&psErr);
-        if (audio->perSourceEncoders[i]) {
-            g_perSourceCbCtx[i].audio = audio;
-            g_perSourceCbCtx[i].sourceIndex = i;
-            AACEncoder_SetCallback(audio->perSourceEncoders[i], PerSourceEncoderCallback, &g_perSourceCbCtx[i]);
-            AACEncoder_GetConfig(audio->perSourceEncoders[i], &audio->perSourceConfigData[i], &audio->perSourceConfigSize[i]);
+        track->encoder = AACEncoder_CreateEx(&psErr);
+        if (track->encoder) {
+            AACEncoder_SetCallback(track->encoder, AudioTrackEncoderCallback, track);
+            AACEncoder_GetConfig(track->encoder, &track->configData, &track->configSize);
             ReplayLog("  Per-source encoder %d created\n", i);
         } else {
             ReplayLog("  Per-source encoder %d failed (error=%d) - track will be missing\n", i, (int)psErr);
@@ -868,28 +897,24 @@ static void ShutdownAudioPipeline(ReplayAudioState* audio) {
         AudioCapture_Destroy(audio->capture);
         audio->capture = NULL;
     }
-    if (audio->encoder) {
-        AACEncoder_Destroy(audio->encoder);
-        audio->encoder = NULL;
+    if (audio->mixed.encoder) {
+        AACEncoder_Destroy(audio->mixed.encoder);
+        audio->mixed.encoder = NULL;
     }
     
     /* Destroy per-source encoders and free their sample buffers */
     for (int i = 0; i < audio->perSourceCount; i++) {
-        if (audio->perSourceEncoders[i]) {
-            AACEncoder_Destroy(audio->perSourceEncoders[i]);
-            audio->perSourceEncoders[i] = NULL;
+        ReplayAudioTrackBuffer* track = &audio->perSource[i];
+        if (track->encoder) {
+            AACEncoder_Destroy(track->encoder);
+            track->encoder = NULL;
         }
-        if (audio->perSourceLocksInit[i]) {
-            EnterCriticalSection(&audio->perSourceLocks[i]);
-            for (int j = 0; j < audio->perSourceSampleCount[i]; j++) {
-                if (audio->perSourceSamples[i][j].data) SAFE_FREE(audio->perSourceSamples[i][j].data);
-            }
-            SAFE_FREE(audio->perSourceSamples[i]);
-            audio->perSourceSampleCount[i] = 0;
-            audio->perSourceSampleCapacity[i] = 0;
-            LeaveCriticalSection(&audio->perSourceLocks[i]);
-            DeleteCriticalSection(&audio->perSourceLocks[i]);
-            audio->perSourceLocksInit[i] = FALSE;
+        if (track->lockInitialized) {
+            EnterCriticalSection(&track->lock);
+            ReplayAudioTrackBuffer_ClearSamplesLocked(track, TRUE);
+            LeaveCriticalSection(&track->lock);
+            DeleteCriticalSection(&track->lock);
+            track->lockInitialized = FALSE;
         }
     }
     audio->perSourceCount = 0;
@@ -917,72 +942,7 @@ static void ShutdownVideoPipeline(ReplayVideoState* video, GPUConverter* gpuConv
 }
 
 /**
- * Deep copy audio samples for muxing.
- * Creates independent copies of audio data that can be freed after muxing.
- * 
- * @param audio      Audio state to copy from (locked externally)
- * @param outCopy    Output array pointer
- * @param outCount   Output sample count
- * @return TRUE if copy succeeded (may be 0 samples if none available)
- */
-static BOOL CopyAudioSamplesForMuxing(ReplayAudioState* audio, MuxerAudioSample** outCopy, int* outCount) {
-    *outCopy = NULL;
-    *outCount = 0;
-    
-    if (audio->sampleCount <= 0 || !audio->samples || 
-        !audio->configData || audio->configSize <= 0) {
-        return TRUE;  /* No audio - not an error */
-    }
-    
-    int audioCount = audio->sampleCount;
-    
-    /* Overflow check */
-    size_t allocSize = (size_t)audioCount * sizeof(MuxerAudioSample);
-    if (allocSize / sizeof(MuxerAudioSample) != (size_t)audioCount) {
-        ReplayLog("WARNING: Audio allocation overflow, skipping audio\n");
-        return TRUE;
-    }
-    
-    MuxerAudioSample* audioCopy = (MuxerAudioSample*)malloc(allocSize);
-    if (!audioCopy) return TRUE;
-    
-    /* Zero-initialize to ensure safe cleanup on partial allocation failure */
-    memset(audioCopy, 0, allocSize);
-
-    /* PTS preserved as absolute (100ns since shared t0). AlignAudioToVideoWindow
-     * later rebases against the video origin so audio and video share a front edge. */
-    int copiedCount = 0;
-
-    for (int i = 0; i < audioCount; i++) {
-        /* Defensive: skip zero-size or null entries (callback should already reject them) */
-        if (audio->samples[i].size <= 0 || !audio->samples[i].data) {
-            continue;
-        }
-        audioCopy[i].data = (BYTE*)malloc(audio->samples[i].size);
-        if (audioCopy[i].data) {
-            memcpy(audioCopy[i].data, audio->samples[i].data, audio->samples[i].size);
-            audioCopy[i].size = audio->samples[i].size;
-            audioCopy[i].timestamp = audio->samples[i].timestamp;
-            audioCopy[i].duration = audio->samples[i].duration;
-            copiedCount++;
-        } else {
-            /* malloc failed - free all previous copies and abort */
-            ReplayLog("WARNING: Audio copy malloc failed at sample %d/%d\n", i, audioCount);
-            for (int j = 0; j < i; j++) {
-                if (audioCopy[j].data) free(audioCopy[j].data);
-            }
-            free(audioCopy);
-            return TRUE;  /* Continue without audio */
-        }
-    }
-    
-    *outCopy = audioCopy;
-    *outCount = copiedCount;
-    return TRUE;
-}
-
-/**
- * Free audio sample copies created by CopyAudioSamplesForMuxing.
+ * Free audio sample copies created for muxing.
  * 
  * @param samples   Array to free
  * @param count     Number of samples
@@ -1060,62 +1020,6 @@ static void AlignAudioToVideoWindow(MuxerAudioSample* audio, int* audioCount,
 }
 
 /**
- * Copy per-source audio samples for muxing (same pattern as CopyAudioSamplesForMuxing).
- */
-static BOOL CopyPerSourceSamplesForMuxing(ReplayAudioState* audio, int srcIdx,
-                                           MuxerAudioSample** outCopy, int* outCount) {
-    *outCopy = NULL;
-    *outCount = 0;
-    
-    if (srcIdx < 0 || srcIdx >= audio->perSourceCount) return TRUE;
-    if (!audio->perSourceLocksInit[srcIdx]) return TRUE;
-    
-    EnterCriticalSection(&audio->perSourceLocks[srcIdx]);
-    
-    int count = audio->perSourceSampleCount[srcIdx];
-    if (count <= 0 || !audio->perSourceSamples[srcIdx]) {
-        LeaveCriticalSection(&audio->perSourceLocks[srcIdx]);
-        return TRUE;
-    }
-    
-    MuxerAudioSample* copy = (MuxerAudioSample*)malloc((size_t)count * sizeof(MuxerAudioSample));
-    if (!copy) {
-        LeaveCriticalSection(&audio->perSourceLocks[srcIdx]);
-        return TRUE;
-    }
-    memset(copy, 0, (size_t)count * sizeof(MuxerAudioSample));
-
-    /* PTS preserved as absolute (100ns since shared t0); AlignAudioToVideoWindow rebases later. */
-    int copied = 0;
-
-    for (int i = 0; i < count; i++) {
-        MuxerAudioSample* src = &audio->perSourceSamples[srcIdx][i];
-        if (src->size <= 0 || !src->data) {
-            continue;
-        }
-        copy[i].data = (BYTE*)malloc(src->size);
-        if (copy[i].data) {
-            memcpy(copy[i].data, src->data, src->size);
-            copy[i].size = src->size;
-            copy[i].timestamp = src->timestamp;
-            copy[i].duration = src->duration;
-            copied++;
-        } else {
-            for (int j = 0; j < i; j++) { if (copy[j].data) free(copy[j].data); }
-            free(copy);
-            LeaveCriticalSection(&audio->perSourceLocks[srcIdx]);
-            return TRUE;
-        }
-    }
-    
-    LeaveCriticalSection(&audio->perSourceLocks[srcIdx]);
-    
-    *outCopy = copy;
-    *outCount = copied;
-    return TRUE;
-}
-
-/**
  * Handle save request - muxes buffered video and audio to file.
  * Called when save event is signaled during capture loop.
  * 
@@ -1130,16 +1034,13 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
     MuxerAudioSample* audioCopy = NULL;
     int audioCount = 0;
     
-    /* Copy mixed audio samples while holding lock */
-    EnterCriticalSection(&audio->lock);
-    CopyAudioSamplesForMuxing(audio, &audioCopy, &audioCount);
-    LeaveCriticalSection(&audio->lock);
+    ReplayAudioTrackBuffer_CopySamplesForMuxing(&audio->mixed, &audioCopy, &audioCount);
     
     /* Copy per-source audio samples */
     MuxerAudioSample* perSourceCopies[MAX_AUDIO_SOURCES] = {0};
     int perSourceCounts[MAX_AUDIO_SOURCES] = {0};
     for (int i = 0; i < audio->perSourceCount; i++) {
-        CopyPerSourceSamplesForMuxing(audio, i, &perSourceCopies[i], &perSourceCounts[i]);
+        ReplayAudioTrackBuffer_CopySamplesForMuxing(&audio->perSource[i], &perSourceCopies[i], &perSourceCounts[i]);
     }
     
     /* Get video samples \u2014 videoOriginTs is the absolute (shared-t0) PTS of the
@@ -1189,23 +1090,11 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
     MuxerAudioTrack audioTracks[1 + MAX_AUDIO_SOURCES] = {0};
     
     /* Track 0: mixed */
-    audioTracks[0].samples = audioCopy;
-    audioTracks[0].sampleCount = audioCount;
-    audioTracks[0].config.sampleRate = AAC_SAMPLE_RATE;
-    audioTracks[0].config.channels = AAC_CHANNELS;
-    audioTracks[0].config.bitrate = AAC_BITRATE;
-    audioTracks[0].config.configData = audio->configData;
-    audioTracks[0].config.configSize = audio->configSize;
+    ReplayAudioTrackBuffer_BuildMuxerTrack(&audio->mixed, audioCopy, audioCount, &audioTracks[0]);
     
     /* Tracks 1..N: per-source */
     for (int i = 0; i < audio->perSourceCount; i++) {
-        audioTracks[1 + i].samples = perSourceCopies[i];
-        audioTracks[1 + i].sampleCount = perSourceCounts[i];
-        audioTracks[1 + i].config.sampleRate = AAC_SAMPLE_RATE;
-        audioTracks[1 + i].config.channels = AAC_CHANNELS;
-        audioTracks[1 + i].config.bitrate = AAC_BITRATE;
-        audioTracks[1 + i].config.configData = audio->perSourceConfigData[i];
-        audioTracks[1 + i].config.configSize = audio->perSourceConfigSize[i];
+        ReplayAudioTrackBuffer_BuildMuxerTrack(&audio->perSource[i], perSourceCopies[i], perSourceCounts[i], &audioTracks[1 + i]);
     }
     
     /* Mux to file */
@@ -1239,10 +1128,18 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
  * CAPTURE THREAD
  * ============================================================================ */
 
-static DWORD WINAPI BufferThreadProc(LPVOID param) {
-    ReplayBufferState* state = (ReplayBufferState*)param;
-    if (!state) return 1;
-    
+static void BufferThread_Fail(ReplayBufferState* state, ReplayFailure why) {
+    InterlockedExchange(&state->bufferReady, FALSE);
+    LONG prev = InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
+    ReplayLog("Buffer thread failed: reason=%d prev=%ld\n", (int)why, prev);
+    if (prev != REPLAY_STATE_STOPPING && state->uiNotifyWnd) {
+        PostMessage(state->uiNotifyWnd, WM_REPLAY_BUFFER_FAILED, (WPARAM)why, (LPARAM)state->monitorIndex);
+    }
+}
+
+static BOOL BufferThread_InitCOM(ReplayBufferState* state, BOOL* outCoInitialized) {
+    if (outCoInitialized) *outCoInitialized = FALSE;
+
     /* Initialize COM on this thread for WASAPI audio device access.
      * Track whether this call actually acquired an init reference so we only
      * call CoUninitialize() when paired with a successful init. Per MSDN,
@@ -1252,91 +1149,674 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hrCom) && hrCom != RPC_E_CHANGED_MODE) {
         ReplayLog("BufferThread: CoInitializeEx failed (0x%08X)\n", hrCom);
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
-        return 1;
+        BufferThread_Fail(state, REPLAY_FAIL_INTERNAL);
+        return FALSE;
     }
-    BOOL coInitialized = (hrCom == S_OK || hrCom == S_FALSE);
-    
-    /* Reset internal state at start of each run to prevent stale state
+
+    if (outCoInitialized) {
+        *outCoInitialized = (hrCom == S_OK || hrCom == S_FALSE);
+    }
+    return TRUE;
+}
+
+static void BufferThread_UninitCOM(BOOL coInitialized) {
+    if (coInitialized) CoUninitialize();
+}
+
+static void BufferThread_ResetPerRunState(void) {
+    /* Reset internal state at start of each run to prevent stale state.
      * NOTE: We only zero the video state, not audio state.
      * The audio critical section was initialized in ReplayBuffer_Init
      * and CRITICAL_SECTION cannot be copied by value - it must remain in place. */
     ZeroMemory(&g_internal.video, sizeof(g_internal.video));
     /* Audio state (including its samples array) is cleaned up by ReplayBuffer_Start
-     * before creating this thread, so we don't need to touch it here */
-    
-    ReplayLog("BufferThread started (ShadowPlay RAM mode)\n");
-    
-    ReplayLog("Config: replayEnabled=%d, duration=%d, captureSource=%d, monitorIndex=%d\n",
-              g_config.replayEnabled, g_config.replayDuration, 
-              g_config.replayCaptureSource, g_config.replayMonitorIndex);
-              
-    ReplayLog("Config: replayFPS=%d, replayAspectRatio=%d, quality=%d\n",
-              g_config.replayFPS, g_config.replayAspectRatio, g_config.quality);
-    
-    /* Setup capture region */
-    CaptureState* capture = &g_capture;
+     * before creating this thread, so we don't need to touch it here. */
+}
+
+static BOOL BufferThread_SetupCaptureRegion(ReplayBufferState* state, CaptureState* capture,
+                                            RECT* outRect, int* outWidth, int* outHeight,
+                                            int* outFps) {
     RECT rect = {0};
-    
-    if (!InitCaptureRegion(state, capture, &rect)) {
+
+    if (!InitCaptureRegion(state, &rect)) {
         ReplayLog("InitCaptureRegion failed\n");
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
-        if (coInitialized) CoUninitialize();
-        return 1;
+        BufferThread_Fail(state, REPLAY_FAIL_MONITOR);
+        return FALSE;
     }
 
-    /* One-shot topology dump: makes wrong-monitor configs obvious in logs
-     * (e.g. user picked monitor 1 in settings but DXGI bound output 0 because
-     * the PnP lock was set at app-init time before SetMonitor ran). Without
-     * this, a "buffer is on wrong screen" symptom only surfaces when a profile
-     * game becomes foreground and the sampler attach-time mismatch warning fires. */
-    Capture_LogMonitorTopology(capture);
-    
     int width = rect.right - rect.left;
     int height = rect.bottom - rect.top;
-    
-    ReplayLog("Raw monitor bounds: %dx%d (rect: %d,%d,%d,%d)\n", 
+
+    ReplayLog("Raw monitor bounds: %dx%d (rect: %d,%d,%d,%d)\n",
               width, height, rect.left, rect.top, rect.right, rect.bottom);
-    
-    /* Apply aspect ratio adjustment if configured */
+
     ApplyAspectRatioAdjustment(&rect, &width, &height);
-    
+
     if (width <= 0 || height <= 0) {
         ReplayLog("Invalid capture size: %dx%d\n", width, height);
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
-        if (coInitialized) CoUninitialize();
-        return 1;
+        BufferThread_Fail(state, REPLAY_FAIL_MONITOR);
+        return FALSE;
     }
-    
-    // Update capture to use cropped region
+
     if (!Capture_SetRegion(capture, rect)) {
         ReplayLog("Capture_SetRegion failed - cannot capture region %d,%d,%d,%d\n",
                   rect.left, rect.top, rect.right, rect.bottom);
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
-        if (coInitialized) CoUninitialize();
-        return 1;
+        BufferThread_Fail(state, REPLAY_FAIL_MONITOR);
+        return FALSE;
     }
-    
-    // Re-read actual dimensions from capture state - Capture_SetRegion may clamp
-    // the rect to the DXGI output bounds and re-apply even-rounding. Using the
-    // capture's actual dimensions guarantees zero resizing in the pipeline.
+
+    Capture_LogMonitorTopology(capture);
+
+    /* Re-read actual dimensions from capture state - Capture_SetRegion may clamp
+     * the rect to the DXGI output bounds and re-apply even-rounding. Using the
+     * capture's actual dimensions guarantees zero resizing in the pipeline. */
     width = capture->captureWidth;
     height = capture->captureHeight;
-    
+
     int fps = g_config.replayFPS;
     if (fps < MIN_FPS) fps = MIN_FPS;
     if (fps > MAX_FPS) fps = MAX_FPS;
-    
-    ReplayLog("Final capture params: %dx%d @ %d FPS, duration=%ds, quality=%d\n", 
+
+    ReplayLog("Final capture params: %dx%d @ %d FPS, duration=%ds, quality=%d\n",
               width, height, fps, g_config.replayDuration, g_config.quality);
+
+    if (outRect) *outRect = rect;
+    if (outWidth) *outWidth = width;
+    if (outHeight) *outHeight = height;
+    if (outFps) *outFps = fps;
+    return TRUE;
+}
+
+static BOOL BufferThread_StartVideoPipeline(ReplayBufferState* state, CaptureState* capture,
+                                            ReplayVideoState* video, GPUConverter* gpuConverter,
+                                            int width, int height, int fps) {
+    if (!InitVideoPipeline(capture, video, gpuConverter, width, height, fps)) {
+        BufferThread_Fail(state, REPLAY_FAIL_ENCODER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void BufferThread_InitTimingAnchor(LARGE_INTEGER* perfFreq,
+                                          LARGE_INTEGER* captureStartTime,
+                                          LARGE_INTEGER* lastFrameTime) {
+    QueryPerformanceFrequency(perfFreq);
+    QueryPerformanceCounter(captureStartTime);
+    *lastFrameTime = *captureStartTime;
+}
+
+static void BufferThread_ReportAudioInitFailureIfNeeded(ReplayBufferState* state,
+                                                        BOOL audioActive,
+                                                        AACEncoderError audioErr) {
+    if (state->audioEnabled && !audioActive && audioErr != AAC_OK) {
+        InterlockedExchange(&state->audioError, (LONG)audioErr);
+        HWND notifyWnd = state->uiNotifyWnd;
+        if (notifyWnd) {
+            if (!PostMessage(notifyWnd, WM_AUDIO_INIT_COMPLETE, (WPARAM)audioErr, 0)) {
+                ReplayLog("PostMessage(WM_AUDIO_INIT_COMPLETE) failed (GetLastError=%lu)\n", GetLastError());
+            }
+        }
+    }
+}
+
+static void BufferThread_RunLoopHeartbeats(CaptureState* capture,
+                                           int frameCount, int attemptCount,
+                                           ULONGLONG* lastStaleCheckTick,
+                                           int* lastStaleCheckFrames,
+                                           int* lastStaleCheckAttempts,
+                                           ULONGLONG staleCheckIntervalMs,
+                                           ULONGLONG* lastCaptureStatsTick,
+                                           ULONGLONG captureStatsIntervalMs) {
+    Logger_Heartbeat(THREAD_BUFFER);
+
+    /* Staleness check: loop iterating but frameCount frozen for 10s straight
+     * means something silently broke (the buffer is going stale on disk). Done
+     * here so it can't be skipped by any `continue` further down. */
+    {
+        ULONGLONG nowTick = GetTickCount64();
+        if (*lastStaleCheckTick == 0) {
+            *lastStaleCheckTick = nowTick;
+            *lastStaleCheckFrames = frameCount;
+            *lastStaleCheckAttempts = attemptCount;
+        } else if (nowTick - *lastStaleCheckTick >= staleCheckIntervalMs) {
+            int attemptsAdvanced = attemptCount - *lastStaleCheckAttempts;
+            int framesAdvanced = frameCount - *lastStaleCheckFrames;
+            if (framesAdvanced == 0 && attemptsAdvanced > 0) {
+                ReplayLog("WARNING: Capture loop alive but produced 0 frames in %llums "
+                          "(attemptCount=%d advancing, frameCount=%d stuck) "
+                          "-- buffer going stale, autoclip will not fire\n",
+                          nowTick - *lastStaleCheckTick, attemptCount, frameCount);
+            }
+            *lastStaleCheckTick = nowTick;
+            *lastStaleCheckFrames = frameCount;
+            *lastStaleCheckAttempts = attemptCount;
+        }
+    }
+
+    /* Capture-stats heartbeat (debug-console-gated). Cheap when console
+     * closed: one GetTickCount64 + one compare per iteration. */
+    if (DebugConsole_IsOpen()) {
+        ULONGLONG nowTick = GetTickCount64();
+        if (*lastCaptureStatsTick == 0) {
+            *lastCaptureStatsTick = nowTick;
+        } else if (nowTick - *lastCaptureStatsTick >= captureStatsIntervalMs) {
+            Capture_LogStatsHeartbeat(capture);
+            *lastCaptureStatsTick = nowTick;
+        }
+    }
+}
+
+typedef enum BufferThreadEventResult {
+    BUFFER_THREAD_EVENT_NONE = 0,
+    BUFFER_THREAD_EVENT_STOP,
+    BUFFER_THREAD_EVENT_SAVE_HANDLED
+} BufferThreadEventResult;
+
+typedef enum BufferThreadFrameResult {
+    BUFFER_THREAD_FRAME_CONTINUE = 0,
+    BUFFER_THREAD_FRAME_BREAK
+} BufferThreadFrameResult;
+
+typedef struct BufferFrameTimingState {
+    double frameIntervalMs;
+    FrameTimingMode timingMode;
+    LARGE_INTEGER lastFrameTime;
+    LONGLONG lastSubmittedSlot;
+    BOOL haveLastFrame;
+    int dupFramesEmitted;
+    int maxDupFramesPerIter;
+} BufferFrameTimingState;
+
+typedef struct BufferAutoClipState {
+    KillFeedSampler* sampler;
+    GameProfile* currentProfile;
+    HWND lastForegroundHwnd;
+    ULONGLONG lastForegroundPollMs;
+    BOOL lastAutoClipEnabled;
+} BufferAutoClipState;
+
+static void BufferThread_InitFrameTiming(BufferFrameTimingState* timing,
+                                         int fps,
+                                         LARGE_INTEGER captureStartTime) {
+    timing->frameIntervalMs = 1000.0 / (double)fps;
+    timing->timingMode = g_config.frameTimingMode;
+    timing->lastFrameTime = captureStartTime;
+    timing->lastSubmittedSlot = -1;
+    timing->haveLastFrame = FALSE;
+    timing->dupFramesEmitted = 0;
+    timing->maxDupFramesPerIter = 6;
+}
+
+static void BufferThread_SignalReadyIfNeeded(ReplayBufferState* state, LONG newCount) {
+    if (newCount == MIN_FRAMES_FOR_SAVE) {
+        InterlockedExchange(&state->bufferReady, TRUE);
+        SetEvent(state->hReadyEvent);
+        ReplayLog("Minimum frames captured (%d), ready for saves\n", MIN_FRAMES_FOR_SAVE);
+    }
+}
+
+static BOOL BufferThread_PrepareFrameTiming(BufferFrameTimingState* timing,
+                                            int fps,
+                                            LARGE_INTEGER perfFreq,
+                                            LARGE_INTEGER captureStartTime,
+                                            LONGLONG* outCurrentSlot,
+                                            UINT64* outNewFrameTimestamp) {
+    LARGE_INTEGER currentTime = {0};
+    QueryPerformanceCounter(&currentTime);
+    double frameElapsedMs = (double)(currentTime.QuadPart - timing->lastFrameTime.QuadPart) * 1000.0 / perfFreq.QuadPart;
+
+    if (frameElapsedMs < timing->frameIntervalMs) {
+        return FALSE;
+    }
+
+    timing->lastFrameTime.QuadPart += (LONGLONG)(timing->frameIntervalMs * perfFreq.QuadPart / 1000.0);
+
+    if ((currentTime.QuadPart - timing->lastFrameTime.QuadPart) * 1000.0 / perfFreq.QuadPart > timing->frameIntervalMs * 2) {
+        timing->lastFrameTime = currentTime;
+    }
+
+    LONGLONG elapsedHns = Util_QpcDeltaToHns(currentTime, captureStartTime, perfFreq);
+    LONGLONG currentSlot = (timing->timingMode == FRAME_TIMING_CFR)
+        ? (LONGLONG)(((double)elapsedHns * fps + 5000000.0) / 10000000.0)
+        : -1;
+    UINT64 newFrameTimestamp = (timing->timingMode == FRAME_TIMING_CFR)
+        ? (UINT64)((double)currentSlot * timing->frameIntervalMs * 10000.0)
+        : (UINT64)elapsedHns;
+
+    if (outCurrentSlot) *outCurrentSlot = currentSlot;
+    if (outNewFrameTimestamp) *outNewFrameTimestamp = newFrameTimestamp;
+    return TRUE;
+}
+
+static void BufferThread_EmitCfrDuplicates(ReplayBufferState* state,
+                                           ReplayVideoState* video,
+                                           GPUConverter* gpuConverter,
+                                           BufferFrameTimingState* timing,
+                                           LONGLONG currentSlot,
+                                           int* frameCount) {
+    if (timing->timingMode != FRAME_TIMING_CFR || !timing->haveLastFrame ||
+        !video->encoder || !gpuConverter->outputTexture ||
+        currentSlot <= timing->lastSubmittedSlot + 1) {
+        return;
+    }
+
+    LONGLONG gapStart = timing->lastSubmittedSlot + 1;
+    LONGLONG gapEnd = currentSlot - 1;
+    int dupsThisIter = 0;
+    for (LONGLONG s = gapStart; s <= gapEnd && dupsThisIter < timing->maxDupFramesPerIter; s++) {
+        UINT64 dupTs = (UINT64)((double)s * timing->frameIntervalMs * 10000.0);
+        int dupResult = NVENCEncoder_SubmitTexture(video->encoder,
+                                                   gpuConverter->outputTexture,
+                                                   dupTs);
+        if (dupResult != 1) break;
+        (*frameCount)++;
+        timing->dupFramesEmitted++;
+        dupsThisIter++;
+        timing->lastSubmittedSlot = s;
+        LONG newCount = InterlockedIncrement(&state->framesCaptured);
+        BufferThread_SignalReadyIfNeeded(state, newCount);
+    }
+}
+
+static void BufferThread_InitAutoClipState(BufferAutoClipState* autoClip, ReplayBufferState* state) {
+    ZeroMemory(autoClip, sizeof(*autoClip));
+    state->killFeedSampler = NULL;
+}
+
+static void BufferThread_ShutdownAutoClipState(BufferAutoClipState* autoClip, ReplayBufferState* state) {
+    KillFeedSampler_Shutdown(autoClip->sampler);
+    autoClip->sampler = NULL;
+    state->killFeedSampler = NULL;
+}
+
+static void BufferThread_UpdateAutoClipSampler(ReplayBufferState* state,
+                                               CaptureState* capture,
+                                               BufferAutoClipState* autoClip) {
+    if (g_config.autoClipEnabled) {
+        ULONGLONG nowMs = GetTickCount64();
+        BOOL justEnabled = !autoClip->lastAutoClipEnabled;
+        autoClip->lastAutoClipEnabled = TRUE;
+        if (justEnabled || nowMs - autoClip->lastForegroundPollMs >= 500) {
+            autoClip->lastForegroundPollMs = nowMs;
+            BOOL fgChanged = GameProfile_ForegroundChanged(&autoClip->lastForegroundHwnd);
+            if (fgChanged || justEnabled) {
+                GameProfile* matched = GameProfile_GetForegroundMatch();
+                if (matched != autoClip->currentProfile) {
+                    if (autoClip->sampler) {
+                        KillFeedSampler_Shutdown(autoClip->sampler);
+                        autoClip->sampler = NULL;
+                        state->killFeedSampler = NULL;
+                        ReplayLog("Auto-clip sampler shut down (was bound to '%s')\n",
+                                  autoClip->currentProfile ? autoClip->currentProfile->id : "<none>");
+                    }
+                    autoClip->currentProfile = matched;
+                    if (matched && matched->userEnabled) {
+                        autoClip->sampler = KillFeedSampler_Init(matched, capture,
+                                                                 state->autoClipWnd);
+                        if (autoClip->sampler) {
+                            state->killFeedSampler = autoClip->sampler;
+                            ReplayLog("Auto-clip sampler initialized for '%s' (foreground match, re-attach OK)\n",
+                                      matched->id);
+
+                            HWND fgWnd = GetForegroundWindow();
+                            if (fgWnd) {
+                                RECT wr;
+                                if (GetWindowRect(fgWnd, &wr) && !IsRectEmpty(&wr)) {
+                                    POINT center = { (wr.left + wr.right) / 2,
+                                                      (wr.top + wr.bottom) / 2 };
+                                    int gameMon = -1;
+                                    RECT gameMonRect;
+                                    if (Capture_GetMonitorFromPoint(center, &gameMonRect, &gameMon)) {
+                                        if (gameMon != state->monitorIndex) {
+                                            ReplayLog("WARNING: '%s' is on monitor %d but replay buffer "
+                                                      "is capturing monitor %d -- detection AND saved clips "
+                                                      "will be WRONG. Update Settings > Video > Replay monitor.\n",
+                                                      matched->id, gameMon, state->monitorIndex);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!matched) {
+                        ReplayLog("Auto-clip: foreground changed, no catalog profile matches current foreground\n");
+                    }
+                }
+            }
+        }
+    } else {
+        autoClip->lastAutoClipEnabled = FALSE;
+        if (autoClip->sampler) {
+            KillFeedSampler_Shutdown(autoClip->sampler);
+            autoClip->sampler = NULL;
+            state->killFeedSampler = NULL;
+            autoClip->currentProfile = NULL;
+        }
+    }
+}
+
+static void BufferThread_FeedAutoClipSampler(CaptureState* capture,
+                                             BufferAutoClipState* autoClip,
+                                             ID3D11Texture2D* bgraTexture) {
+    if (autoClip->sampler &&
+        Capture_GetMsSinceLastFreshFrame(capture) <= CAPTURE_STALENESS_THRESHOLD_MS) {
+        KillFeedSampler_FeedFrame(autoClip->sampler, capture, bgraTexture);
+    }
+}
+
+static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
+                                          CaptureState* capture,
+                                          HANDLE* waitHandles,
+                                          int* captureNullCount) {
+    ReplayLog("DXGI access lost detected - reinitializing duplication...\n");
+
+    DWORD stabilizeWait = WaitForMultipleObjects(2, waitHandles, FALSE, 500);
+    if (stabilizeWait == WAIT_OBJECT_0) {
+        ReplayLog("Stop event during reinit wait\n");
+        return TRUE;
+    }
+    if (stabilizeWait == WAIT_OBJECT_0 + 1) {
+        ReplayLog("Save requested during reinit - rejecting (access lost)\n");
+        InterlockedExchange(&state->saveSuccess, FALSE);
+        SetEvent(state->hSaveCompleteEvent);
+        InterlockedExchange(&state->savePending, 0);
+    }
+
+    if (Capture_ReinitDuplication(capture)) {
+        ReplayLog("Duplication reinitialized successfully\n");
+        *captureNullCount = 0;
+    } else {
+        ReplayLog("WARNING: Failed to reinit duplication, will retry...\n");
+        WaitForMultipleObjects(2, waitHandles, FALSE, 1000);
+    }
+
+    return FALSE;
+}
+
+static BufferThreadFrameResult BufferThread_CaptureConvertSubmitFrame(
+    ReplayBufferState* state,
+    CaptureState* capture,
+    ReplayVideoState* video,
+    GPUConverter* gpuConverter,
+    BufferAutoClipState* autoClip,
+    BufferFrameTimingState* frameTiming,
+    HANDLE* waitHandles,
+    LARGE_INTEGER perfFreq,
+    UINT64 newFrameTimestamp,
+    LONGLONG currentSlot,
+    int* frameCount,
+    int* captureNullCount,
+    int* convertNullCount,
+    int* encodeFailCount,
+    double* totalCaptureMs,
+    double* totalConvertMs,
+    double* totalSubmitMs,
+    int* timingCount) {
+    LARGE_INTEGER t1, t2, t3, t4;
+
+    if (!gpuConverter->initialized || !video->encoder) {
+        return BUFFER_THREAD_FRAME_CONTINUE;
+    }
+
+    QueryPerformanceCounter(&t1);
+    ID3D11Texture2D* bgraTexture = Capture_GetFrameTexture(capture, NULL);
+    QueryPerformanceCounter(&t2);
+
+    if (bgraTexture) {
+        BufferThread_UpdateAutoClipSampler(state, capture, autoClip);
+        BufferThread_FeedAutoClipSampler(capture, autoClip, bgraTexture);
+
+        ID3D11Texture2D* nv12Texture = GPUConverter_Convert(gpuConverter, bgraTexture);
+        QueryPerformanceCounter(&t3);
+
+        if (nv12Texture) {
+            int submitResult = NVENCEncoder_SubmitTexture(video->encoder, nv12Texture, newFrameTimestamp);
+            QueryPerformanceCounter(&t4);
+
+            if (submitResult == 1) {
+                (*frameCount)++;
+                *encodeFailCount = 0;
+                frameTiming->haveLastFrame = TRUE;
+                if (frameTiming->timingMode == FRAME_TIMING_CFR) {
+                    frameTiming->lastSubmittedSlot = currentSlot;
+                }
+
+                LONG newCount = InterlockedIncrement(&state->framesCaptured);
+                BufferThread_SignalReadyIfNeeded(state, newCount);
+
+                *totalCaptureMs += (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / perfFreq.QuadPart;
+                *totalConvertMs += (double)(t3.QuadPart - t2.QuadPart) * 1000.0 / perfFreq.QuadPart;
+                *totalSubmitMs += (double)(t4.QuadPart - t3.QuadPart) * 1000.0 / perfFreq.QuadPart;
+                (*timingCount)++;
+            } else if (submitResult == -1) {
+                ReplayLog("NVENC DEVICE LOST - exiting for HealthMonitor recovery\n");
+                return BUFFER_THREAD_FRAME_BREAK;
+            } else {
+                (*encodeFailCount)++;
+            }
+        } else {
+            (*convertNullCount)++;
+        }
+    } else {
+        (*captureNullCount)++;
+
+        if (capture->accessLost) {
+            if (BufferThread_HandleAccessLost(state, capture, waitHandles, captureNullCount)) {
+                return BUFFER_THREAD_FRAME_BREAK;
+            }
+        }
+    }
+
+    return BUFFER_THREAD_FRAME_CONTINUE;
+}
+
+static void BufferThread_LogFrameStatus(ReplayVideoState* video,
+                                        BufferFrameTimingState* frameTiming,
+                                        LARGE_INTEGER captureStartTime,
+                                        LARGE_INTEGER perfFreq,
+                                        int fps,
+                                        int attemptCount,
+                                        int frameCount,
+                                        int captureNullCount,
+                                        int convertNullCount,
+                                        int encodeFailCount,
+                                        double totalCaptureMs,
+                                        double totalConvertMs,
+                                        double totalSubmitMs,
+                                        int timingCount,
+                                        int* lastLogFrame) {
+    if (attemptCount == 60 && frameCount == 0) {
+        ReplayLog("WARNING: First 60 capture attempts all failed! Check capture source.\n");
+        ReplayLog("  capture=%d, convert=%d, encode=%d\n",
+                  captureNullCount, convertNullCount, encodeFailCount);
+    }
+
+    if (attemptCount % (fps * 10) == 0 && attemptCount > 0) {
+        if (timingCount > 0) {
+            ReplayLog("Pipeline timing (avg): capture=%.2fms, convert=%.2fms, submit=%.2fms, total=%.2fms\n",
+                      totalCaptureMs / timingCount, totalConvertMs / timingCount,
+                      totalSubmitMs / timingCount,
+                      (totalCaptureMs + totalConvertMs + totalSubmitMs) / timingCount);
+        }
+        if (captureNullCount + convertNullCount + encodeFailCount > 0) {
+            ReplayLog("Frame stats: attempts=%d, success=%d, failures: capture=%d, convert=%d, encode=%d\n",
+                      attemptCount, frameCount, captureNullCount, convertNullCount, encodeFailCount);
+        }
+    }
+
+    if (frameCount - *lastLogFrame >= fps * 5) {
+        LARGE_INTEGER nowTime = {0};
+        QueryPerformanceCounter(&nowTime);
+        double logElapsedSec = (double)(nowTime.QuadPart - captureStartTime.QuadPart) / perfFreq.QuadPart;
+        double actualFPS = frameCount / logElapsedSec;
+        double attemptFPS = attemptCount / logElapsedSec;
+
+        int currentQP = NVENCEncoder_GetQP(video->encoder);
+
+        UINT32 lastFrameSize = 0, minFrameSize = 0, maxFrameSize = 0, avgFrameSize = 0;
+        NVENCEncoder_GetFrameSizeStats(video->encoder, &lastFrameSize, &minFrameSize, &maxFrameSize, &avgFrameSize);
+
+        double duration = FrameBuffer_GetDuration(&video->frameBuffer);
+        int bufCount = FrameBuffer_GetCount(&video->frameBuffer);
+        size_t memMB = FrameBuffer_GetMemoryUsage(&video->frameBuffer) / (1024 * 1024);
+        size_t memKB = FrameBuffer_GetMemoryUsage(&video->frameBuffer) / 1024;
+        int avgKBPerFrame = bufCount > 0 ? (int)(memKB / bufCount) : 0;
+        ReplayLog("Status: %d/%d frames in %.1fs (encode=%.1f fps, attempt=%.1f fps, target=%d fps, dups=%d), buffer=%.1fs (%d samples, %zu MB, %d KB/frame, QP=%d)\n",
+                  frameCount, attemptCount, logElapsedSec, actualFPS, attemptFPS, fps, frameTiming->dupFramesEmitted, duration, bufCount, memMB, avgKBPerFrame, currentQP);
+
+        LeakTracker_LogStatus();
+        ReplayLog("  Frame sizes: last=%u, min=%u, max=%u, avg=%u bytes\n",
+                  lastFrameSize, minFrameSize, maxFrameSize, avgFrameSize);
+
+        if (captureNullCount + convertNullCount + encodeFailCount > 0) {
+            ReplayLog("  Failures: capture=%d, convert=%d, encode=%d\n",
+                      captureNullCount, convertNullCount, encodeFailCount);
+        }
+
+        *lastLogFrame = frameCount;
+    }
+}
+
+static void BufferThread_CleanupRun(ReplayBufferState* state,
+                                    BufferAutoClipState* autoClip,
+                                    ReplayAudioState* audio,
+                                    BOOL audioActive,
+                                    ReplayVideoState* video,
+                                    GPUConverter* gpuConverter,
+                                    BOOL timerPeriodActive,
+                                    BOOL coInitialized) {
+    ReplayLog("Shutting down (state=%d)...\n", InterlockedCompareExchange(&state->state, 0, 0));
+
+    if (timerPeriodActive) {
+        timeEndPeriod(1);
+    }
+
+    BufferThread_ShutdownAutoClipState(autoClip, state);
+    if (audioActive) {
+        ShutdownAudioPipeline(audio);
+    }
+    ShutdownVideoPipeline(video, gpuConverter);
+
+    BufferThread_UninitCOM(coInitialized);
+    ReplayLog("BufferThread exit\n");
+}
+
+static BufferThreadEventResult BufferThread_HandleLoopEvents(ReplayBufferState* state,
+                                                             ReplayVideoState* video,
+                                                             ReplayAudioState* audio,
+                                                             HANDLE* waitHandles,
+                                                             LARGE_INTEGER captureStartTime,
+                                                             LARGE_INTEGER perfFreq,
+                                                             int frameCount,
+                                                             int fps) {
+    DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, 1);
+
+    if (waitResult == WAIT_OBJECT_0) {
+        ReplayLog("Stop event received\n");
+        return BUFFER_THREAD_EVENT_STOP;
+    }
+
+    if (waitResult == WAIT_OBJECT_0 + 1) {
+        double duration = FrameBuffer_GetDuration(&video->frameBuffer);
+        int count = FrameBuffer_GetCount(&video->frameBuffer);
+
+        LARGE_INTEGER nowTime = {0};
+        QueryPerformanceCounter(&nowTime);
+        double realElapsedSec = (double)(nowTime.QuadPart - captureStartTime.QuadPart) / perfFreq.QuadPart;
+        double actualFPS = (realElapsedSec > 0) ? frameCount / realElapsedSec : 0;
+
+        int audioSampleSnapshot = 0;
+        EnterCriticalSection(&audio->mixed.lock);
+        audioSampleSnapshot = audio->mixed.sampleCount;
+        LeaveCriticalSection(&audio->mixed.lock);
+
+        ReplayLog("SAVE REQUEST: %d video samples (%.2fs), %d audio samples, after %.2fs real time\n",
+                  count, duration, audioSampleSnapshot, realElapsedSec);
+        ReplayLog("  Actual capture rate: %.2f fps (target: %d fps)\n", actualFPS, fps);
+        ReplayLog("  Output path: %s\n", state->savePath);
+
+        BOOL saveOk = HandleSaveRequest(state, video, audio);
+        InterlockedExchange(&state->saveSuccess, saveOk);
+
+        /* Snapshot notification target before signaling/clearing so a fast
+         * second SaveAsync cannot race the read against its own write.
+         * SaveAsync gates new requests on savePending until we clear it below. */
+        HWND notifyWnd = state->notifyWindow;
+        UINT notifyMsg = state->notifyMessage;
+        state->notifyWindow = NULL;
+        state->notifyMessage = 0;
+
+        SetEvent(state->hSaveCompleteEvent);
+
+        if (notifyWnd && notifyMsg) {
+            PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, 0);
+            ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
+                      (void*)notifyWnd, notifyMsg, saveOk);
+        }
+
+        InterlockedExchange(&state->savePending, 0);
+        return BUFFER_THREAD_EVENT_SAVE_HANDLED;
+    }
+
+    return BUFFER_THREAD_EVENT_NONE;
+}
+
+static void BufferThread_PollAndFeedAudio(ReplayAudioState* audio, BOOL audioActive) {
+    if (!audioActive || !audio->capture || !audio->mixed.encoder) return;
+
+    BYTE audioPcmBuf[8192];
+    LONGLONG audioTs = 0;
+    int audioBytes = AudioCapture_Read(audio->capture, audioPcmBuf, sizeof(audioPcmBuf), &audioTs);
+    if (audioBytes > 0) {
+        AACEncoder_Feed(audio->mixed.encoder, audioPcmBuf, audioBytes, audioTs);
+    }
+
+    for (int si = 0; si < audio->perSourceCount; si++) {
+        if (!audio->perSource[si].encoder) continue;
+        BYTE srcPcmBuf[8192];
+        LONGLONG srcTs = 0;
+        int srcBytes = AudioCapture_ReadSource(audio->capture, si, srcPcmBuf, sizeof(srcPcmBuf), &srcTs);
+        if (srcBytes > 0) {
+            AACEncoder_Feed(audio->perSource[si].encoder, srcPcmBuf, srcBytes, srcTs);
+        }
+    }
+}
+
+static DWORD WINAPI BufferThreadProc(LPVOID param) {
+    ReplayBufferState* state = (ReplayBufferState*)param;
+    if (!state) return 1;
+
+    BOOL coInitialized = FALSE;
+    if (!BufferThread_InitCOM(state, &coInitialized)) {
+        return 1;
+    }
+
+    BufferThread_ResetPerRunState();
+
+    ReplayLog("BufferThread started (ShadowPlay RAM mode)\n");
+
+    ReplayLog("Config: replayEnabled=%d, duration=%d, captureSource=%d, monitorIndex=%d\n",
+              g_config.replayEnabled, g_config.replayDuration,
+              g_config.replayCaptureSource, g_config.replayMonitorIndex);
+
+    ReplayLog("Config: replayFPS=%d, replayAspectRatio=%d, quality=%d\n",
+              g_config.replayFPS, g_config.replayAspectRatio, g_config.quality);
+
+    CaptureState* capture = &g_capture;
+    RECT rect = {0};
+    int width = 0;
+    int height = 0;
+    int fps = 0;
+    if (!BufferThread_SetupCaptureRegion(state, capture, &rect, &width, &height, &fps)) {
+        BufferThread_UninitCOM(coInitialized);
+        return 1;
+    }
     
     /* Initialize video encoding pipeline */
     GPUConverter gpuConverter = {0};
     ReplayVideoState* video = &g_internal.video;
     
-    if (!InitVideoPipeline(capture, video, &gpuConverter, width, height, fps)) {
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
-        if (coInitialized) CoUninitialize();
+    if (!BufferThread_StartVideoPipeline(state, capture, video, &gpuConverter, width, height, fps)) {
+        BufferThread_UninitCOM(coInitialized);
         return 1;
     }
     
@@ -1346,9 +1826,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
      * before audio init \u2014 so AudioCapture_StartAt receives the same t0 the
      * capture loop will use for video PTS. */
     LARGE_INTEGER perfFreq, lastFrameTime, captureStartTime;
-    QueryPerformanceFrequency(&perfFreq);
-    QueryPerformanceCounter(&captureStartTime);
-    lastFrameTime = captureStartTime;
+    BufferThread_InitTimingAnchor(&perfFreq, &captureStartTime, &lastFrameTime);
 
     /* Initialize audio capture if enabled */
     ReplayAudioState* audio = &g_internal.audio;
@@ -1359,48 +1837,24 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
      * the current foreground window. Created/destroyed inside the capture
      * loop based on GetForegroundWindow polling (cheap; only does real
      * lookup work when HWND actually changes). */
-    KillFeedSampler* kfSampler = NULL;
-    GameProfile* currentProfile = NULL;
-    HWND lastForegroundHwnd = NULL;
-    ULONGLONG lastForegroundPollMs = 0;
-    BOOL lastAutoClipEnabled = FALSE;
-    state->killFeedSampler = NULL;
+    BufferAutoClipState autoClip;
+    BufferThread_InitAutoClipState(&autoClip, state);
     
-    /* Store audio error for caller to check */
-    if (state->audioEnabled && !audioActive && audioErr != AAC_OK) {
-        InterlockedExchange(&state->audioError, (LONG)audioErr);
-        HWND notifyWnd = state->audioInitNotifyWnd;
-        if (notifyWnd) {
-            if (!PostMessage(notifyWnd, WM_AUDIO_INIT_COMPLETE, (WPARAM)audioErr, 0)) {
-                ReplayLog("PostMessage(WM_AUDIO_INIT_COMPLETE) failed (GetLastError=%lu)\n", GetLastError());
-            }
-        }
-    }
+    BufferThread_ReportAudioInitFailureIfNeeded(state, audioActive, audioErr);
     
-    // Timing - use floating point for precise frame intervals
-    double frameIntervalMs = 1000.0 / (double)fps;  // 16.667ms for 60fps
-    const FrameTimingMode timingMode = g_config.frameTimingMode;
+    BufferFrameTimingState frameTiming;
+    BufferThread_InitFrameTiming(&frameTiming, fps, captureStartTime);
     ReplayLog("Frame interval: %.4f ms (target fps=%d, timing=%s)\n",
-              frameIntervalMs, fps,
-              timingMode == FRAME_TIMING_VFR ? "vfr" : "cfr");
+              frameTiming.frameIntervalMs, fps,
+              frameTiming.timingMode == FRAME_TIMING_VFR ? "vfr" : "cfr");
 
     // Request high-resolution timer (1ms precision)
+    BOOL timerPeriodActive = FALSE;
     timeBeginPeriod(1);
+    timerPeriodActive = TRUE;
     
     int frameCount = 0;
     int lastLogFrame = 0;
-
-    /* CFR mode tracks wall-clock "slots" of size 1/fps. Each emitted frame
-     * lands on a slot; gaps from slow capture are padded with duplicates of
-     * the most recent frame so output is true CFR. lastSubmittedSlot = -1
-     * means no frame submitted yet; haveLastFrame gates dup injection until
-     * we have valid prior NV12 content in the GPUConverter output texture. */
-    LONGLONG lastSubmittedSlot = -1;
-    BOOL haveLastFrame = FALSE;
-    int dupFramesEmitted = 0;
-    /* Cap dups per iteration so a long stall (e.g. 5s freeze) doesn't try to
-     * inject hundreds of frames in one loop pass and stall the buffer thread. */
-    const int MAX_DUP_FRAMES_PER_ITER = 6;
 
     // Diagnostic counters (reset each run)
     int attemptCount = 0;
@@ -1435,445 +1889,66 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
     HANDLE waitHandles[2] = { state->hStopEvent, state->hSaveRequestEvent };
     
     while (InterlockedCompareExchange(&state->state, 0, 0) == REPLAY_STATE_CAPTURING) {
-        // Heartbeat every iteration (non-blocking)
-        Logger_Heartbeat(THREAD_BUFFER);
+        BufferThread_RunLoopHeartbeats(capture, frameCount, attemptCount,
+                                       &lastStaleCheckTick,
+                                       &lastStaleCheckFrames,
+                                       &lastStaleCheckAttempts,
+                                       STALE_CHECK_INTERVAL_MS,
+                                       &lastCaptureStatsTick,
+                                       CAPTURE_STATS_INTERVAL_MS);
 
-        /* Staleness check: loop iterating but frameCount frozen for 10s straight
-         * means something silently broke (the buffer is going stale on disk). Done
-         * here so it can't be skipped by any `continue` further down. */
-        {
-            ULONGLONG nowTick = GetTickCount64();
-            if (lastStaleCheckTick == 0) {
-                lastStaleCheckTick = nowTick;
-                lastStaleCheckFrames = frameCount;
-                lastStaleCheckAttempts = attemptCount;
-            } else if (nowTick - lastStaleCheckTick >= STALE_CHECK_INTERVAL_MS) {
-                int attemptsAdvanced = attemptCount - lastStaleCheckAttempts;
-                int framesAdvanced = frameCount - lastStaleCheckFrames;
-                if (framesAdvanced == 0 && attemptsAdvanced > 0) {
-                    ReplayLog("WARNING: Capture loop alive but produced 0 frames in %llums "
-                              "(attemptCount=%d advancing, frameCount=%d stuck) "
-                              "-- buffer going stale, autoclip will not fire\n",
-                              nowTick - lastStaleCheckTick, attemptCount, frameCount);
-                }
-                lastStaleCheckTick = nowTick;
-                lastStaleCheckFrames = frameCount;
-                lastStaleCheckAttempts = attemptCount;
-            }
-        }
-
-        /* Capture-stats heartbeat (debug-console-gated). Cheap when console
-         * closed: one GetTickCount64 + one compare per iteration. */
-        if (DebugConsole_IsOpen()) {
-            ULONGLONG nowTick = GetTickCount64();
-            if (lastCaptureStatsTick == 0) {
-                lastCaptureStatsTick = nowTick;
-            } else if (nowTick - lastCaptureStatsTick >= CAPTURE_STATS_INTERVAL_MS) {
-                Capture_LogStatsHeartbeat(capture);
-                lastCaptureStatsTick = nowTick;
-            }
-        }
-
-        // Check for stop/save events with 1ms timeout (allows frame timing)
-        DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, 1);
-        
-        if (waitResult == WAIT_OBJECT_0) {
-            // Stop event signaled
-            ReplayLog("Stop event received\n");
+        BufferThreadEventResult eventResult = BufferThread_HandleLoopEvents(state, video, audio,
+                                                                            waitHandles,
+                                                                            captureStartTime,
+                                                                            perfFreq,
+                                                                            frameCount,
+                                                                            fps);
+        if (eventResult == BUFFER_THREAD_EVENT_STOP) {
             break;
         }
-        
-        if (waitResult == WAIT_OBJECT_0 + 1) {
-            /* Save request event signaled */
-            double duration = FrameBuffer_GetDuration(&video->frameBuffer);
-            int count = FrameBuffer_GetCount(&video->frameBuffer);
-            
-            /* Calculate actual capture stats for diagnostics */
-            LARGE_INTEGER nowTime = {0};
-            QueryPerformanceCounter(&nowTime);
-            double realElapsedSec = (double)(nowTime.QuadPart - captureStartTime.QuadPart) / perfFreq.QuadPart;
-            double actualFPS = (realElapsedSec > 0) ? frameCount / realElapsedSec : 0;
-            
-            /* Snapshot audio->sampleCount under its lock — diagnostic-only read,
-             * but still racy without the lock since audio thread mutates it. */
-            int audioSampleSnapshot = 0;
-            EnterCriticalSection(&audio->lock);
-            audioSampleSnapshot = audio->sampleCount;
-            LeaveCriticalSection(&audio->lock);
-            
-            ReplayLog("SAVE REQUEST: %d video samples (%.2fs), %d audio samples, after %.2fs real time\n", 
-                      count, duration, audioSampleSnapshot, realElapsedSec);
-            ReplayLog("  Actual capture rate: %.2f fps (target: %d fps)\n", actualFPS, fps);
-            ReplayLog("  Output path: %s\n", state->savePath);
-            
-            /* Use helper function for save operation */
-            BOOL saveOk = HandleSaveRequest(state, video, audio);
-            InterlockedExchange(&state->saveSuccess, saveOk);
-            
-            /* Snapshot notification target before signaling/clearing so a fast
-             * second SaveAsync cannot race the read against its own write.
-             * SaveAsync gates new requests on savePending until we clear it below. */
-            HWND notifyWnd = state->notifyWindow;
-            UINT notifyMsg = state->notifyMessage;
-            state->notifyWindow = NULL;
-            state->notifyMessage = 0;
-            
-            /* Signal completion event (for sync API) */
-            SetEvent(state->hSaveCompleteEvent);
-            
-            /* Post async notification if window was specified */
-            if (notifyWnd && notifyMsg) {
-                PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, 0);
-                ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
-                          (void*)notifyWnd, notifyMsg, saveOk);
-            }
-            
-            /* Release the SaveAsync gate now that savePath/notify slots are
-             * free to reuse and the completion notification has been posted. */
-            InterlockedExchange(&state->savePending, 0);
-            
+        if (eventResult == BUFFER_THREAD_EVENT_SAVE_HANDLED) {
             continue;  /* Skip frame capture this iteration */
         }
         
         /* === AUDIO CAPTURE === */
-        if (audioActive && audio->capture && audio->encoder) {
-            /* Read and encode mixed audio (track 0) */
-            BYTE audioPcmBuf[8192];
-            LONGLONG audioTs = 0;
-            int audioBytes = AudioCapture_Read(audio->capture, audioPcmBuf, sizeof(audioPcmBuf), &audioTs);
-            if (audioBytes > 0) {
-                AACEncoder_Feed(audio->encoder, audioPcmBuf, audioBytes, audioTs);
-            }
-            
-            /* Read and encode per-source audio (tracks 1..N) */
-            for (int si = 0; si < audio->perSourceCount; si++) {
-                if (!audio->perSourceEncoders[si]) continue;
-                BYTE srcPcmBuf[8192];
-                LONGLONG srcTs = 0;
-                int srcBytes = AudioCapture_ReadSource(audio->capture, si, srcPcmBuf, sizeof(srcPcmBuf), &srcTs);
-                if (srcBytes > 0) {
-                    AACEncoder_Feed(audio->perSourceEncoders[si], srcPcmBuf, srcBytes, srcTs);
-                }
-            }
-        }
+        BufferThread_PollAndFeedAudio(audio, audioActive);
         
         /* === FRAME CAPTURE (GPU PATH) === */
-        LARGE_INTEGER currentTime = {0};
-        QueryPerformanceCounter(&currentTime);
-        double frameElapsedMs = (double)(currentTime.QuadPart - lastFrameTime.QuadPart) * 1000.0 / perfFreq.QuadPart;
-        
-        if (frameElapsedMs >= frameIntervalMs) {
-            // Use ideal next frame time (prevents drift accumulation)
-            lastFrameTime.QuadPart += (LONGLONG)(frameIntervalMs * perfFreq.QuadPart / 1000.0);
-            
-            // But if we're way behind, reset to now (prevents "catch up" burst)
-            if ((currentTime.QuadPart - lastFrameTime.QuadPart) * 1000.0 / perfFreq.QuadPart > frameIntervalMs * 2) {
-                lastFrameTime = currentTime;
-            }
-            
+        LONGLONG currentSlot = -1;
+        UINT64 newFrameTimestamp = 0;
+        if (BufferThread_PrepareFrameTiming(&frameTiming, fps, perfFreq, captureStartTime,
+                                            &currentSlot, &newFrameTimestamp)) {
             attemptCount++;
 
-            /* Wall-clock PTS: the timestamp this frame *should* have if the
-             * loop were running on the ideal grid. In CFR mode we snap to the
-             * nearest 1/fps slot so output stays on a constant-frame-rate
-             * grid; in VFR mode we use the raw elapsed time so the file
-             * carries true capture jitter. Both keep the audio/video time
-             * base in agreement, fixing the "video buffer covers more real
-             * seconds than audio buffer" desync (see research notes).
-             *
-             * Must use the split-divide helper: the inline `delta * 1e7 / freq`
-             * pattern overflows LONGLONG at ~25.6h on a 10MHz QPC, silently
-             * freezing the buffer (currentSlot wraps negative, every subsequent
-             * frame is rejected by the `currentSlot <= lastSubmittedSlot` skip). */
-            LONGLONG elapsedHns = Util_QpcDeltaToHns(currentTime, captureStartTime, perfFreq);
-            LONGLONG currentSlot = (timingMode == FRAME_TIMING_CFR)
-                ? (LONGLONG)(((double)elapsedHns * fps + 5000000.0) / 10000000.0)  /* round */
-                : -1;  /* unused in VFR mode */
-            UINT64 newFrameTimestamp = (timingMode == FRAME_TIMING_CFR)
-                ? (UINT64)((double)currentSlot * frameIntervalMs * 10000.0)
-                : (UINT64)elapsedHns;
-
-            /* CFR gap fill: re-submit the previous frame's NV12 data (still
-             * present in GPUConverter outputTexture from the prior iteration
-             * since we haven't called Convert yet) for every missing slot. */
-            if (timingMode == FRAME_TIMING_CFR && haveLastFrame && video->encoder &&
-                gpuConverter.outputTexture && currentSlot > lastSubmittedSlot + 1) {
-                LONGLONG gapStart = lastSubmittedSlot + 1;
-                LONGLONG gapEnd = currentSlot - 1;
-                int dupsThisIter = 0;
-                for (LONGLONG s = gapStart; s <= gapEnd && dupsThisIter < MAX_DUP_FRAMES_PER_ITER; s++) {
-                    UINT64 dupTs = (UINT64)((double)s * frameIntervalMs * 10000.0);
-                    int dupResult = NVENCEncoder_SubmitTexture(video->encoder,
-                                                               gpuConverter.outputTexture,
-                                                               dupTs);
-                    if (dupResult != 1) break;  /* stop on failure; new frame attempt follows */
-                    frameCount++;
-                    dupFramesEmitted++;
-                    dupsThisIter++;
-                    lastSubmittedSlot = s;
-                    LONG newCount = InterlockedIncrement(&state->framesCaptured);
-                    if (newCount == MIN_FRAMES_FOR_SAVE) {
-                        InterlockedExchange(&state->bufferReady, TRUE);
-                        SetEvent(state->hReadyEvent);
-                        ReplayLog("Minimum frames captured (%d), ready for saves\n", MIN_FRAMES_FOR_SAVE);
-                    }
-                }
-            }
+            BufferThread_EmitCfrDuplicates(state, video, &gpuConverter, &frameTiming,
+                                           currentSlot, &frameCount);
 
             /* In CFR mode, skip if this slot was already filled by a dup or
              * the loop is firing faster than the slot rate. */
-            if (timingMode == FRAME_TIMING_CFR && currentSlot <= lastSubmittedSlot) {
+            if (frameTiming.timingMode == FRAME_TIMING_CFR &&
+                currentSlot <= frameTiming.lastSubmittedSlot) {
                 continue;
             }
 
-            // GPU path: capture → color convert → NVENC (all on GPU)
-            
-            // Pipeline timing for diagnostics
-            LARGE_INTEGER t1, t2, t3, t4;
-            
-            if (gpuConverter.initialized && video->encoder) {
-                QueryPerformanceCounter(&t1);
-                ID3D11Texture2D* bgraTexture = Capture_GetFrameTexture(capture, NULL);
-                QueryPerformanceCounter(&t2);
-                
-                if (bgraTexture) {
-                    /* Auto-clip: poll foreground at ~2Hz and swap the sampler
-                     * when the active game changes. The sampler doesn't even
-                     * exist when the foreground exe isn't in our catalog. */
-                    if (g_config.autoClipEnabled) {
-                        ULONGLONG nowMs = GetTickCount64();
-                        BOOL justEnabled = !lastAutoClipEnabled;
-                        lastAutoClipEnabled = TRUE;
-                        if (justEnabled || nowMs - lastForegroundPollMs >= 500) {
-                            lastForegroundPollMs = nowMs;
-                            BOOL fgChanged = GameProfile_ForegroundChanged(&lastForegroundHwnd);
-                            if (fgChanged || justEnabled) {
-                                GameProfile* matched = GameProfile_GetForegroundMatch();
-                                if (matched != currentProfile) {
-                                    if (kfSampler) {
-                                        KillFeedSampler_Shutdown(kfSampler);
-                                        kfSampler = NULL;
-                                        state->killFeedSampler = NULL;
-                                        ReplayLog("Auto-clip sampler shut down (was bound to '%s')\n",
-                                                  currentProfile ? currentProfile->id : "<none>");
-                                    }
-                                    currentProfile = matched;
-                                    if (matched && matched->userEnabled) {
-                                        kfSampler = KillFeedSampler_Init(matched, capture,
-                                                                         state->autoClipWnd);
-                                        if (kfSampler) {
-                                            state->killFeedSampler = kfSampler;
-                                            ReplayLog("Auto-clip sampler initialized for '%s' (foreground match, re-attach OK)\n",
-                                                      matched->id);
-
-                                            /* Cross-monitor sanity check: if the
-                                             * profile game's window is NOT on the
-                                             * monitor the buffer is capturing, the
-                                             * sampler will read the wrong region
-                                             * for kill-feed detection AND any clip
-                                             * saved will not show the game. Log
-                                             * loudly so users can correct the
-                                             * replay monitor setting. */
-                                            HWND fgWnd = GetForegroundWindow();
-                                            if (fgWnd) {
-                                                RECT wr;
-                                                if (GetWindowRect(fgWnd, &wr) && !IsRectEmpty(&wr)) {
-                                                    POINT center = { (wr.left + wr.right) / 2,
-                                                                      (wr.top + wr.bottom) / 2 };
-                                                    int gameMon = -1;
-                                                    RECT gameMonRect;
-                                                    if (Capture_GetMonitorFromPoint(center, &gameMonRect, &gameMon)) {
-                                                        if (gameMon != state->monitorIndex) {
-                                                            ReplayLog("WARNING: '%s' is on monitor %d but replay buffer "
-                                                                      "is capturing monitor %d -- detection AND saved clips "
-                                                                      "will be WRONG. Update Settings > Video > Replay monitor.\n",
-                                                                      matched->id, gameMon, state->monitorIndex);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if (!matched) {
-                                        ReplayLog("Auto-clip: foreground changed, no catalog profile matches current foreground\n");
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        lastAutoClipEnabled = FALSE;
-                        if (kfSampler) {
-                            KillFeedSampler_Shutdown(kfSampler);
-                            kfSampler = NULL;
-                            state->killFeedSampler = NULL;
-                            currentProfile = NULL;
-                        }
-                    }
-
-                    /* Feed kill feed sampler (handles scan interval internally).
-                     * Skip on stale frames: otherwise NCC would run against the
-                     * cached pre-FSE texture and potentially trigger an
-                     * auto-clip save on stale content. The save path also
-                     * rejects on staleness, but skipping here saves the
-                     * NCC CPU cost. */
-                    if (kfSampler &&
-                        Capture_GetMsSinceLastFreshFrame(capture) <= CAPTURE_STALENESS_THRESHOLD_MS) {
-                        KillFeedSampler_FeedFrame(kfSampler, capture, bgraTexture);
-                    }
-                    
-                    ID3D11Texture2D* nv12Texture = GPUConverter_Convert(&gpuConverter, bgraTexture);
-                    QueryPerformanceCounter(&t3);
-                    
-                    if (nv12Texture) {
-                        /* Async API: Submit frame (fast, non-blocking)
-                         * Output thread will call DrainCallback when frame completes
-                         * Returns: 1=success, 0=transient failure, -1=device lost */
-                        int submitResult = NVENCEncoder_SubmitTexture(video->encoder, nv12Texture, newFrameTimestamp);
-                        QueryPerformanceCounter(&t4);
-                        
-                        if (submitResult == 1) {
-                            frameCount++;  // Count submissions (frames delivered via callback)
-                            encodeFailCount = 0;  // Reset consecutive failure counter
-                            haveLastFrame = TRUE;
-                            if (timingMode == FRAME_TIMING_CFR) {
-                                lastSubmittedSlot = currentSlot;
-                            }
-                            
-                            // Update state machine frame count
-                            LONG newCount = InterlockedIncrement(&state->framesCaptured);
-                            
-                            // Signal ready event once we have enough frames
-                            if (newCount == MIN_FRAMES_FOR_SAVE) {
-                                InterlockedExchange(&state->bufferReady, TRUE);
-                                SetEvent(state->hReadyEvent);
-                                ReplayLog("Minimum frames captured (%d), ready for saves\n", MIN_FRAMES_FOR_SAVE);
-                            }
-                            
-                            // Accumulate timing stats (submit should be <1ms in async mode)
-                            totalCaptureMs += (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / perfFreq.QuadPart;
-                            totalConvertMs += (double)(t3.QuadPart - t2.QuadPart) * 1000.0 / perfFreq.QuadPart;
-                            totalSubmitMs += (double)(t4.QuadPart - t3.QuadPart) * 1000.0 / perfFreq.QuadPart;
-                            timingCount++;
-                        } else if (submitResult == -1) {
-                            // Device lost - exit cleanly, HealthMonitor will detect and recover
-                            ReplayLog("NVENC DEVICE LOST - exiting for HealthMonitor recovery\n");
-                            break;
-                        } else {
-                            // submitResult == 0: Transient failure (frame dropped)
-                            encodeFailCount++;  // Track for diagnostics
-                            // Don't try to self-recover - HealthMonitor will detect if we get stuck
-                        }
-                    } else {
-                        convertNullCount++;
-                    }
-                } else {
-                    captureNullCount++;
-                    
-                    // Check if access was lost (monitor sleep, resolution change, etc.)
-                    if (capture->accessLost) {
-                        ReplayLog("DXGI access lost detected - reinitializing duplication...\n");
-                        
-                        // Wait for desktop to stabilize, but check stop/save events
-                        DWORD stabilizeWait = WaitForMultipleObjects(2, waitHandles, FALSE, 500);
-                        if (stabilizeWait == WAIT_OBJECT_0) {
-                            ReplayLog("Stop event during reinit wait\n");
-                            break;  // Exit capture loop
-                        }
-                        if (stabilizeWait == WAIT_OBJECT_0 + 1) {
-                            // Save requested during reinit - can't save with stale data
-                            ReplayLog("Save requested during reinit - rejecting (access lost)\n");
-                            InterlockedExchange(&state->saveSuccess, FALSE);
-                            SetEvent(state->hSaveCompleteEvent);
-                            /* Release SaveAsync gate so caller can retry once reinit completes */
-                            InterlockedExchange(&state->savePending, 0);
-                        }
-                        
-                        if (Capture_ReinitDuplication(capture)) {
-                            ReplayLog("Duplication reinitialized successfully\n");
-                            captureNullCount = 0;  // Reset counter after reinit
-                        } else {
-                            ReplayLog("WARNING: Failed to reinit duplication, will retry...\n");
-                            // Longer wait before retry, but still check events
-                            WaitForMultipleObjects(2, waitHandles, FALSE, 1000);
-                        }
-                    }
-                }
+            BufferThreadFrameResult frameResult = BufferThread_CaptureConvertSubmitFrame(
+                state, capture, video, &gpuConverter, &autoClip, &frameTiming,
+                waitHandles, perfFreq, newFrameTimestamp, currentSlot,
+                &frameCount, &captureNullCount, &convertNullCount, &encodeFailCount,
+                &totalCaptureMs, &totalConvertMs, &totalSubmitMs, &timingCount);
+            if (frameResult == BUFFER_THREAD_FRAME_BREAK) {
+                break;
             }
             
-            // Early failure detection - if first 60 attempts all fail, log warning
-            if (attemptCount == 60 && frameCount == 0) {
-                ReplayLog("WARNING: First 60 capture attempts all failed! Check capture source.\n");
-                ReplayLog("  capture=%d, convert=%d, encode=%d\n",
-                          captureNullCount, convertNullCount, encodeFailCount);
-            }
-            
-            // Log failures and timing periodically (every 10 seconds worth of attempts)
-            if (attemptCount % (fps * 10) == 0 && attemptCount > 0) {
-                if (timingCount > 0) {
-                    ReplayLog("Pipeline timing (avg): capture=%.2fms, convert=%.2fms, submit=%.2fms, total=%.2fms\n",
-                              totalCaptureMs / timingCount, totalConvertMs / timingCount, 
-                              totalSubmitMs / timingCount,
-                              (totalCaptureMs + totalConvertMs + totalSubmitMs) / timingCount);
-                }
-                if (captureNullCount + convertNullCount + encodeFailCount > 0) {
-                    ReplayLog("Frame stats: attempts=%d, success=%d, failures: capture=%d, convert=%d, encode=%d\n",
-                              attemptCount, frameCount, captureNullCount, convertNullCount, encodeFailCount);
-                }
-            }
-            
-            /* Periodic log with actual FPS calculation */
-            if (frameCount - lastLogFrame >= fps * 5) {
-                LARGE_INTEGER nowTime = {0};
-                QueryPerformanceCounter(&nowTime);
-                double logElapsedSec = (double)(nowTime.QuadPart - captureStartTime.QuadPart) / perfFreq.QuadPart;
-                double actualFPS = frameCount / logElapsedSec;
-                double attemptFPS = attemptCount / logElapsedSec;
-                
-                int currentQP = NVENCEncoder_GetQP(video->encoder);
-                
-                /* Get frame size stats to detect quality drift */
-                UINT32 lastFrameSize = 0, minFrameSize = 0, maxFrameSize = 0, avgFrameSize = 0;
-                NVENCEncoder_GetFrameSizeStats(video->encoder, &lastFrameSize, &minFrameSize, &maxFrameSize, &avgFrameSize);
-                
-                double duration = FrameBuffer_GetDuration(&video->frameBuffer);
-                int bufCount = FrameBuffer_GetCount(&video->frameBuffer);
-                size_t memMB = FrameBuffer_GetMemoryUsage(&video->frameBuffer) / (1024 * 1024);
-                size_t memKB = FrameBuffer_GetMemoryUsage(&video->frameBuffer) / 1024;
-                int avgKBPerFrame = bufCount > 0 ? (int)(memKB / bufCount) : 0;
-                ReplayLog("Status: %d/%d frames in %.1fs (encode=%.1f fps, attempt=%.1f fps, target=%d fps, dups=%d), buffer=%.1fs (%d samples, %zu MB, %d KB/frame, QP=%d)\n",
-                          frameCount, attemptCount, logElapsedSec, actualFPS, attemptFPS, fps, dupFramesEmitted, duration, bufCount, memMB, avgKBPerFrame, currentQP);
-                
-                /* Log leak tracker status if enabled (rate-limited internally) */
-                LeakTracker_LogStatus();
-                ReplayLog("  Frame sizes: last=%u, min=%u, max=%u, avg=%u bytes\n",
-                          lastFrameSize, minFrameSize, maxFrameSize, avgFrameSize);
-                
-                /* Log failure breakdown if any */
-                if (captureNullCount + convertNullCount + encodeFailCount > 0) {
-                    ReplayLog("  Failures: capture=%d, convert=%d, encode=%d\n",
-                              captureNullCount, convertNullCount, encodeFailCount);
-                }
-                
-                lastLogFrame = frameCount;
-            }
+            BufferThread_LogFrameStatus(video, &frameTiming, captureStartTime, perfFreq,
+                                        fps, attemptCount, frameCount,
+                                        captureNullCount, convertNullCount, encodeFailCount,
+                                        totalCaptureMs, totalConvertMs, totalSubmitMs,
+                                        timingCount, &lastLogFrame);
         }
         /* No Sleep() needed - WaitForMultipleObjects provides timing */
     }
     
-    /* Cleanup */
-    ReplayLog("Shutting down (state=%d)...\n", InterlockedCompareExchange(&state->state, 0, 0));
-    
-    /* Restore timer resolution */
-    timeEndPeriod(1);
-    
-    /* Shutdown pipelines using helper functions */
-    KillFeedSampler_Shutdown(kfSampler);
-    state->killFeedSampler = NULL;
-    if (audioActive) {
-        ShutdownAudioPipeline(audio);
-    }
-    ShutdownVideoPipeline(video, &gpuConverter);
-    
-    if (coInitialized) CoUninitialize();
-    ReplayLog("BufferThread exit\n");
+    BufferThread_CleanupRun(state, &autoClip, audio, audioActive, video, &gpuConverter,
+                            timerPeriodActive, coInitialized);
     return 0;
 }
