@@ -439,7 +439,7 @@ void ReplayBuffer_Shutdown(ReplayBufferState* state) {
     /* Logger cleanup is handled by Logger_Shutdown in main.c */
 }
 
-BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config) {
+BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config) {
     /* Preconditions */
     LWSR_ASSERT(state != NULL);
     LWSR_ASSERT(config != NULL);
@@ -461,7 +461,20 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config) {
     state->enabled = config->replayEnabled;
     state->durationSeconds = config->replayDuration;
     state->captureSource = config->replayCaptureSource;
-    state->monitorIndex = config->replayMonitorIndex;
+    BOOL hadMonitorId = config->replayMonitorId[0] != '\0';
+    int monitorIndex = Capture_ResolveMonitor(config->replayMonitorId, sizeof(config->replayMonitorId),
+                                              config->replayMonitorIndex);
+    state->monitorIndex = monitorIndex;
+    BOOL moved = monitorIndex >= 0 && monitorIndex != config->replayMonitorIndex;
+    if (moved) {
+        ReplayLog("ReplayBuffer_Start: replay monitor %s moved from index %d to %d\n",
+                  config->replayMonitorId, config->replayMonitorIndex, monitorIndex);
+        config->replayMonitorIndex = monitorIndex;
+    }
+    // Saved now because the app usually ends with the session, without a clean exit
+    if (moved || (!hadMonitorId && config->replayMonitorId[0] != '\0')) {
+        Config_Save(config);
+    }
     
     /* Copy audio settings */
     state->audioEnabled = config->audioEnabled;
@@ -693,13 +706,8 @@ int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, Qualit
  */
 static BOOL InitCaptureRegion(ReplayBufferState* state, RECT* outRect) {
     SetRectEmpty(outRect);
-    
-    // Configure monitor capture
-    if (!Capture_GetMonitorBoundsByIndex(state->monitorIndex, outRect)) {
-        POINT pt = {0, 0};
-        Capture_GetMonitorFromPoint(pt, outRect, NULL);
-    }
-    
+    if (state->monitorIndex < 0) return FALSE;
+    Capture_GetMonitorBoundsByIndex(state->monitorIndex, outRect);
     return !IsRectEmpty(outRect);
 }
 
@@ -1133,7 +1141,7 @@ static void BufferThread_Fail(ReplayBufferState* state, ReplayFailure why) {
     LONG prev = InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
     ReplayLog("Buffer thread failed: reason=%d prev=%ld\n", (int)why, prev);
     if (prev != REPLAY_STATE_STOPPING && state->uiNotifyWnd) {
-        PostMessage(state->uiNotifyWnd, WM_REPLAY_BUFFER_FAILED, (WPARAM)why, (LPARAM)state->monitorIndex);
+        PostMessage(state->uiNotifyWnd, WM_REPLAY_BUFFER_FAILED, (WPARAM)why, 0);
     }
 }
 

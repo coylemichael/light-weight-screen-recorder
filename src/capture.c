@@ -68,6 +68,55 @@ BOOL Capture_GetMonitorBoundsByIndex(int monitorIndex, RECT* bounds) {
     return FALSE;
 }
 
+static BOOL GetMonitorIdForDevice(const char* deviceName, char* outId, size_t outSize) {
+    DISPLAY_DEVICEA dd = { .cb = sizeof(dd) };
+    if (!EnumDisplayDevicesA(deviceName, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME) || !dd.DeviceID[0]) {
+        return FALSE;
+    }
+    strncpy_s(outId, outSize, dd.DeviceID, _TRUNCATE);
+    return TRUE;
+}
+
+typedef struct {
+    char* monitorId;
+    size_t monitorIdSize;
+    int fallbackIndex;
+    int next;
+    int found;
+} ResolveMonitorContext;
+
+static BOOL CALLBACK ResolveMonitorProc(HMONITOR hMon, HDC hdc, LPRECT lprc, LPARAM lParam) {
+    (void)hdc; (void)lprc;
+    ResolveMonitorContext* ctx = (ResolveMonitorContext*)lParam;
+    int index = ctx->next++;
+    MONITORINFOEXA mi;
+    mi.cbSize = sizeof(mi);
+    BOOL haveInfo = GetMonitorInfoA(hMon, (MONITORINFO*)&mi);
+
+    if (ctx->monitorId[0] == '\0') {
+        if (index != ctx->fallbackIndex) return TRUE;
+        if (haveInfo) GetMonitorIdForDevice(mi.szDevice, ctx->monitorId, ctx->monitorIdSize);
+        ctx->found = index;
+        return FALSE;
+    }
+
+    char id[256];
+    if (haveInfo && GetMonitorIdForDevice(mi.szDevice, id, sizeof(id)) && strcmp(id, ctx->monitorId) == 0) {
+        ctx->found = index;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int Capture_ResolveMonitor(char* monitorId, size_t monitorIdSize, int fallbackIndex) {
+    LWSR_ASSERT(monitorId != NULL);
+    if (!monitorId) return -1;
+
+    ResolveMonitorContext ctx = { monitorId, monitorIdSize, fallbackIndex, 0, -1 };
+    EnumDisplayMonitors(NULL, NULL, ResolveMonitorProc, (LPARAM)&ctx);
+    return ctx.found;
+}
+
 BOOL Capture_GetMonitorFromPoint(POINT pt, RECT* monitorRect, int* monitorIndex) {
     // Preconditions
     LWSR_ASSERT(monitorRect != NULL);
@@ -143,10 +192,7 @@ void Capture_LogMonitorTopology(const CaptureState* state) {
             WideCharToMultiByte(CP_ACP, 0, desc.DeviceName, -1, nameA, sizeof(nameA), NULL, NULL);
 
             char pnp[256] = {0};
-            DISPLAY_DEVICEA dd = { .cb = sizeof(dd) };
-            if (EnumDisplayDevicesA(nameA, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME)) {
-                strncpy_s(pnp, sizeof(pnp), dd.DeviceID, _TRUNCATE);
-            }
+            GetMonitorIdForDevice(nameA, pnp, sizeof(pnp));
 
             Logger_Log("  DXGI[%d]: device='%s' bounds=(%ld,%ld)-(%ld,%ld) attached=%d pnp=%s%s\n",
                        i, nameA,
@@ -307,11 +353,7 @@ cleanup:
 static void SetTargetToBoundOutput(CaptureState* state) {
     char nameA[32];
     WideCharToMultiByte(CP_ACP, 0, state->outputDesc.DeviceName, -1, nameA, sizeof(nameA), NULL, NULL);
-    DISPLAY_DEVICEA dd = { .cb = sizeof(dd) };
-    if (EnumDisplayDevicesA(nameA, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME)
-        && dd.DeviceID[0]) {
-        strncpy_s(state->targetMonitorId, sizeof(state->targetMonitorId),
-                  dd.DeviceID, _TRUNCATE);
+    if (GetMonitorIdForDevice(nameA, state->targetMonitorId, sizeof(state->targetMonitorId))) {
         Logger_Log("Capture: target monitor set to PnP ID %s\n", state->targetMonitorId);
     } else {
         state->targetMonitorId[0] = '\0';
@@ -339,9 +381,9 @@ static int FindTargetOutput(CaptureState* state) {
 
         char nameA[32];
         WideCharToMultiByte(CP_ACP, 0, desc.DeviceName, -1, nameA, sizeof(nameA), NULL, NULL);
-        DISPLAY_DEVICEA dd = { .cb = sizeof(dd) };
-        if (EnumDisplayDevicesA(nameA, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME)
-            && strcmp(dd.DeviceID, state->targetMonitorId) == 0) {
+        char id[256];
+        if (GetMonitorIdForDevice(nameA, id, sizeof(id))
+            && strcmp(id, state->targetMonitorId) == 0) {
             return i;
         }
     }

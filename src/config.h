@@ -51,6 +51,7 @@ typedef struct {
     int replayDuration;              // Buffer duration in seconds (REPLAY_DURATION_MIN_SECS..REPLAY_DURATION_MAX_SECS)
     CaptureMode replayCaptureSource; // What to capture for replay
     int replayMonitorIndex;          // Which monitor (if MODE_MONITOR)
+    char replayMonitorId[256];       // PnP ID of that monitor; the index is derived from it
     int replaySaveKey;               // Hotkey to save replay (default: F9)
     RECT replayAreaRect;             // Custom area for replay (if MODE_AREA)
     int replayAspectRatio;           // See Util_GetAspectRatioDimensions: 0=Native, 1=16:9, 6=4:3, 7=21:9, etc.

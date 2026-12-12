@@ -98,6 +98,10 @@ BOOL Capture_GetAllMonitorsBounds(RECT* bounds);
 // Helper: Get monitor bounds by index
 BOOL Capture_GetMonitorBoundsByIndex(int monitorIndex, RECT* bounds);
 
+// Returns the EnumDisplayMonitors index of the replay monitor, or -1 if monitorId names a monitor that is not connected.
+// If monitorId is empty it is filled from fallbackIndex (it stays empty when that monitor has no PnP ID) and fallbackIndex is returned, or -1 if no monitor has that index.
+int Capture_ResolveMonitor(char* monitorId, size_t monitorIdSize, int fallbackIndex);
+
 // Reinitialize desktop duplication (after access lost)
 // Returns TRUE if successful, FALSE if needs retry
 BOOL Capture_ReinitDuplication(CaptureState* state);

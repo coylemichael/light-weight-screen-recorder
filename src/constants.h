@@ -440,7 +440,7 @@ void Logger_Log(const char* fmt, ...);
 #define WM_AUDIO_INIT_COMPLETE      (WM_USER + 9)
 
 /* Posted by the buffer thread when it stops without a Stop request.
- * wParam = ReplayFailure, lParam = 0-based replay monitor index. */
+ * wParam = ReplayFailure, lParam = 0. */
 #define WM_REPLAY_BUFFER_FAILED     (WM_USER + 10)
 
 /* System tray callback message. Posted to the control window by Shell_NotifyIconA. */
