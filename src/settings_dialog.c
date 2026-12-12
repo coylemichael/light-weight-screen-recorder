@@ -1209,7 +1209,9 @@ typedef enum ReplayReloadReason {
     REPLAY_RELOAD_AUTOCLIP_PROFILE,
     REPLAY_RELOAD_AUDIO_SOURCE1,
     REPLAY_RELOAD_AUDIO_SOURCE2,
-    REPLAY_RELOAD_AUDIO_SOURCE3
+    REPLAY_RELOAD_AUDIO_SOURCE3,
+    REPLAY_RELOAD_MONITOR,
+    REPLAY_RELOAD_ASPECT
 } ReplayReloadReason;
 
 static const char* ReplayReloadReasonText(ReplayReloadReason reason) {
@@ -1221,6 +1223,8 @@ static const char* ReplayReloadReasonText(ReplayReloadReason reason) {
         case REPLAY_RELOAD_AUDIO_SOURCE1:    return "audio source 1";
         case REPLAY_RELOAD_AUDIO_SOURCE2:    return "audio source 2";
         case REPLAY_RELOAD_AUDIO_SOURCE3:    return "audio source 3";
+        case REPLAY_RELOAD_MONITOR:          return "replay monitor";
+        case REPLAY_RELOAD_ASPECT:           return "aspect ratio";
         default:                             return "?";
     }
 }
@@ -1436,6 +1440,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     if (HIWORD(wParam) == CBN_SELCHANGE) {
                         int sel = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_SOURCE), CB_GETCURSEL, 0, 0);
                         int monCount = GetSystemMetrics(SM_CMONITORS);
+                        int oldMonitor = g_config.replayMonitorIndex;
                         
                         if (sel < monCount) {
                             g_config.replayCaptureSource = MODE_MONITOR;
@@ -1449,6 +1454,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         BOOL enableAspect = (g_config.replayCaptureSource == MODE_MONITOR);
                         EnableWindow(GetDlgItem(hwnd, ID_CMB_REPLAY_ASPECT), enableAspect);
                         UpdateReplayPreview();
+                        
+                        if (g_config.replayCaptureSource == MODE_MONITOR &&
+                            g_config.replayMonitorIndex != oldMonitor) {
+                            ScheduleReplayPipelineReload(REPLAY_RELOAD_MONITOR);
+                        }
                     }
                     break;
                     
@@ -1471,6 +1481,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     if (HIWORD(wParam) == CBN_SELCHANGE) {
                         HWND cmbAspect = GetDlgItem(hwnd, ID_CMB_REPLAY_ASPECT);
                         int sel = (int)SendMessage(cmbAspect, CB_GETCURSEL, 0, 0);
+                        int oldAspect = g_config.replayAspectRatio;
                         g_config.replayAspectRatio = (int)SendMessage(cmbAspect, CB_GETITEMDATA, sel, 0);
                         
                         if (g_config.replayAspectRatio > 0) {
@@ -1482,6 +1493,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         
                         UpdateReplayPreview();
                         UpdateReplayRAMEstimate(hwnd);
+                        
+                        if (g_config.replayAspectRatio != oldAspect) {
+                            ScheduleReplayPipelineReload(REPLAY_RELOAD_ASPECT);
+                        }
                     }
                     break;
                 
