@@ -92,7 +92,7 @@ typedef struct {
 
 BOOL ReplayBuffer_Init(ReplayBufferState* state);
 void ReplayBuffer_Shutdown(ReplayBufferState* state);
-BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config);
+BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config);
 BOOL ReplayBuffer_Stop(ReplayBufferState* state);
 
 /* Returns TRUE while the buffer thread holds NVENC / capture resources

@@ -66,6 +66,7 @@ void Config_Load(AppConfig* config) {
     config->replayDuration = REPLAY_DURATION_DEFAULT;  // 1 minute default
     config->replayCaptureSource = MODE_MONITOR;
     config->replayMonitorIndex = 0;  // Primary monitor
+    config->replayMonitorId[0] = '\0';
     config->replaySaveKey = VK_F9;  // F9 to save replay
     
     // Default replay area (will be centered on screen when first used)
@@ -139,6 +140,8 @@ void Config_Load(AppConfig* config) {
             "ReplayBuffer", "CaptureSource", MODE_MONITOR, configPath);
         config->replayMonitorIndex = GetPrivateProfileIntA(
             "ReplayBuffer", "MonitorIndex", 0, configPath);
+        GetPrivateProfileStringA("ReplayBuffer", "MonitorId", "",
+            config->replayMonitorId, sizeof(config->replayMonitorId), configPath);
         config->replaySaveKey = GetPrivateProfileIntA(
             "ReplayBuffer", "SaveKey", VK_F9, configPath);
         config->replayAreaRect.left = GetPrivateProfileIntA(
@@ -326,6 +329,7 @@ void Config_Save(const AppConfig* config) {
     
     snprintf(buffer, sizeof(buffer), "%d", config->replayMonitorIndex);
     WritePrivateProfileStringA("ReplayBuffer", "MonitorIndex", buffer, configPath);
+    WritePrivateProfileStringA("ReplayBuffer", "MonitorId", config->replayMonitorId, configPath);
     
     snprintf(buffer, sizeof(buffer), "%d", config->replaySaveKey);
     WritePrivateProfileStringA("ReplayBuffer", "SaveKey", buffer, configPath);

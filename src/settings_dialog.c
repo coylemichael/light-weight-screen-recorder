@@ -893,6 +893,11 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
     SendMessageW(cmbSource, CB_ADDSTRING, 0, (LPARAM)L"Custom Area");
     
     int srcIdx = 0;
+    if (g_config.replayCaptureSource == MODE_MONITOR) {
+        int resolved = Capture_ResolveMonitor(g_config.replayMonitorId, sizeof(g_config.replayMonitorId),
+                                              g_config.replayMonitorIndex);
+        if (resolved >= 0) g_config.replayMonitorIndex = resolved;
+    }
     switch (g_config.replayCaptureSource) {
         case MODE_MONITOR: srcIdx = g_config.replayMonitorIndex; break;
         case MODE_WINDOW:  srcIdx = monCount; break;
@@ -1441,10 +1446,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         int sel = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_SOURCE), CB_GETCURSEL, 0, 0);
                         int monCount = GetSystemMetrics(SM_CMONITORS);
                         int oldMonitor = g_config.replayMonitorIndex;
+                        char oldMonitorId[sizeof(g_config.replayMonitorId)];
+                        strcpy_s(oldMonitorId, sizeof(oldMonitorId), g_config.replayMonitorId);
                         
                         if (sel < monCount) {
                             g_config.replayCaptureSource = MODE_MONITOR;
                             g_config.replayMonitorIndex = sel;
+                            g_config.replayMonitorId[0] = '\0';
+                            Capture_ResolveMonitor(g_config.replayMonitorId, sizeof(g_config.replayMonitorId), sel);
                         } else if (sel == monCount) {
                             g_config.replayCaptureSource = MODE_WINDOW;
                         } else {
@@ -1456,7 +1465,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         UpdateReplayPreview();
                         
                         if (g_config.replayCaptureSource == MODE_MONITOR &&
-                            g_config.replayMonitorIndex != oldMonitor) {
+                            (g_config.replayMonitorIndex != oldMonitor ||
+                             strcmp(g_config.replayMonitorId, oldMonitorId) != 0)) {
                             ScheduleReplayPipelineReload(REPLAY_RELOAD_MONITOR);
                         }
                     }

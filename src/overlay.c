@@ -1391,22 +1391,18 @@ static void ShowAudioInitError(HWND hwnd, AACEncoderError audioErr) {
     MessageBoxA(hwnd, errMsg, "Audio Error", MB_OK | MB_ICONWARNING);
 }
 
-static void ShowReplayBufferError(HWND hwnd, ReplayFailure why, int monitorIndex) {
-    char monitorMsg[256];
+static void ShowReplayBufferError(HWND hwnd, ReplayFailure why) {
     const char* msg = "The replay buffer failed to start.\n\n"
                       "The save hotkey will not work.";
     if (why == REPLAY_FAIL_MONITOR) {
-        snprintf(monitorMsg, sizeof(monitorMsg),
-            "The replay buffer could not capture Monitor %d.\n\n"
-            "The save hotkey will not work until you choose a connected monitor in Settings.",
-            monitorIndex + 1);
-        msg = monitorMsg;
+        msg = "The replay buffer could not capture the selected monitor.\n\n"
+              "The save hotkey will not work until that monitor is connected or you choose another in Settings.";
     } else if (why == REPLAY_FAIL_ENCODER) {
         msg = "The replay buffer could not start the NVIDIA encoder.\n\n"
               "The save hotkey will not work. An NVIDIA GPU with NVENC is required.";
     }
 
-    Logger_Log("Replay buffer failed: reason=%d monitor=%d\n", (int)why, monitorIndex);
+    Logger_Log("Replay buffer failed: reason=%d\n", (int)why);
     MessageBoxA(hwnd, msg, "Replay Buffer Error", MB_OK | MB_ICONWARNING);
 }
 
@@ -1729,7 +1725,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (InterlockedCompareExchange(&g_replayBuffer.state, 0, 0) != REPLAY_STATE_ERROR) {
                 return 0;
             }
-            ShowReplayBufferError(hwnd, (ReplayFailure)wParam, (int)lParam);
+            ShowReplayBufferError(hwnd, (ReplayFailure)wParam);
             return 0;
         }
         
