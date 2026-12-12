@@ -18,6 +18,7 @@
 
 #include "logger.h"
 #include "mem_utils.h"
+#include "constants.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -124,6 +125,15 @@ static ThreadHeartbeat g_heartbeats[THREAD_MAX] = {0};
  * LOGGER THREAD
  * ============================================================================ */
 
+/* Logger thread only. Runs for days, so the file is closed once it passes the cap;
+ * later messages are still consumed from the queue but dropped. */
+static void StopAtSizeCap(void) {
+    if (_ftelli64(g_log.file) < (__int64)LOG_MAX_FILE_MB * 1024 * 1024) return;
+    fprintf(g_log.file, "Logging stopped: log file reached the %d MB size cap\n", LOG_MAX_FILE_MB);
+    fclose(g_log.file);
+    g_log.file = NULL;
+}
+
 static DWORD WINAPI LoggerThreadProc(LPVOID param) {
     (void)param;
     
@@ -159,6 +169,7 @@ static DWORD WINAPI LoggerThreadProc(LPVOID param) {
                         relativeMs % 1000,
                         entry->message);
                 fflush(g_log.file);
+                StopAtSizeCap();
             }
             
             // Mark entry as consumed
@@ -198,6 +209,7 @@ static DWORD WINAPI LoggerThreadProc(LPVOID param) {
                 }
                 fprintf(g_log.file, "=========================\n");
                 fflush(g_log.file);
+                StopAtSizeCap();
             }
         }
     }

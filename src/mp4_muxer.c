@@ -278,10 +278,10 @@ BOOL MP4Muxer_WriteFile(
     
     MuxLog("MP4Muxer: Writing %d samples to %s\n", sampleCount, outputPath);
     
-    // Convert path to wide string (UTF-8 -> UTF-16) so non-ANSI paths survive
+    // Paths are ANSI (CP_ACP) app-wide: INI, SHGetFolderPathA, folder picker
     WCHAR wPath[MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
-        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid UTF-8)\n");
+    if (MultiByteToWideChar(CP_ACP, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
+        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid ANSI)\n");
         return FALSE;
     }
     
@@ -411,10 +411,10 @@ BOOL MP4Muxer_WriteFileWithAudio(
     MuxLog("MP4Muxer: Writing %d video + %d audio samples to %s\n", 
            videoSampleCount, audioSampleCount, outputPath);
     
-    // Convert path to wide string (UTF-8 -> UTF-16) so non-ANSI paths survive
+    // Paths are ANSI (CP_ACP) app-wide: INI, SHGetFolderPathA, folder picker
     WCHAR wPath[MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
-        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid UTF-8)\n");
+    if (MultiByteToWideChar(CP_ACP, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
+        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid ANSI)\n");
         return FALSE;
     }
     
@@ -604,8 +604,8 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
            videoSampleCount, audioTrackCount, outputPath);
 
     WCHAR wPath[MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
-        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid UTF-8)\n");
+    if (MultiByteToWideChar(CP_ACP, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
+        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid ANSI)\n");
         return FALSE;
     }
 
@@ -822,10 +822,10 @@ StreamingMuxer* StreamingMuxer_CreateWithAudio(
     MuxLog("StreamingMuxer: Creating %s (%dx%d @ %d fps)\n", 
            outputPath, videoConfig->width, videoConfig->height, videoConfig->fps);
     
-    // Convert path to wide string (UTF-8 -> UTF-16) so non-ANSI paths survive
+    // Paths are ANSI (CP_ACP) app-wide: INI, SHGetFolderPathA, folder picker
     WCHAR wPath[MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
-        MuxLog("StreamingMuxer: MultiByteToWideChar failed (path too long or invalid UTF-8)\n");
+    if (MultiByteToWideChar(CP_ACP, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
+        MuxLog("StreamingMuxer: MultiByteToWideChar failed (path too long or invalid ANSI)\n");
         goto cleanup;
     }
     

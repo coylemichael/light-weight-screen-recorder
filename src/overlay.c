@@ -33,6 +33,7 @@
 #include "config.h"
 #include "replay_buffer.h"
 #include "logger.h"
+#include "crash_handler.h"
 #include "constants.h"
 #include "ui_draw.h"
 #include "tray_icon.h"
@@ -834,8 +835,9 @@ void Overlay_Destroy(void) {
     }
     
     if (g_windows.settingsWnd) {
-        DestroyWindow(g_windows.settingsWnd);
-        g_windows.settingsWnd = NULL;
+        // Stop the buffer first so the settings close cannot schedule a replay reload
+        ReplayBuffer_Stop(&g_replayBuffer);
+        SettingsDialog_Close();
     }
     
     // Shutdown action toolbar module
@@ -1838,6 +1840,11 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         ReplayBuffer_Stop(&g_replayBuffer);
                     }
                     
+                    // After the buffer stop, so the settings close cannot schedule a replay reload
+                    SettingsDialog_Close();
+                    Config_Save(&g_config);
+                    Logger_Flush();
+                    
                     // Fast exit - normal return path has slow NVIDIA driver cleanup
                     ExitProcess(0);
                     break;
@@ -1863,7 +1870,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 // Update timer display
                 UpdateTimerDisplay();
             } else if (wParam == ID_TIMER_REPLAY_CHECK) {
-                // Reserved for future periodic UI updates if needed
+                // Modal loops (MessageBox, menus, window drags) bypass WinMain's loop but still dispatch WM_TIMER
+                CrashHandler_Heartbeat();
             } else if (wParam == ID_TIMER_AUTOCLIP_DELAY) {
                 KillTimer(hwnd, ID_TIMER_AUTOCLIP_DELAY);
                 Logger_Log("Auto-clip: delay timer fired, saving now\n");
