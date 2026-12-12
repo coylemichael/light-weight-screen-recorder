@@ -116,6 +116,7 @@ static ReplayInternalState g_internal = {0};
 /* ---- External References ---- */
 extern CaptureState g_capture;      /* From main.c - DXGI capture */
 extern AppConfig g_config;          /* From main.c - Application config */
+extern volatile LONG g_isRecording; /* From main.c */
 
 static DWORD WINAPI BufferThreadProc(LPVOID param);
 
@@ -452,6 +453,10 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, const AppConfig* config) {
         }
         return TRUE;
     }
+    if (InterlockedCompareExchange(&g_isRecording, 0, 0)) {
+        ReplayLog("ReplayBuffer_Start: refusing start while recording (shared NVENC and g_capture)\n");
+        return FALSE;
+    }
     
     state->enabled = config->replayEnabled;
     state->durationSeconds = config->replayDuration;
@@ -683,11 +688,10 @@ int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, Qualit
  * Sets up monitor bounds as configured.
  * 
  * @param state    Replay buffer state with capture source config
- * @param capture  Capture state to configure
  * @param outRect  Output rectangle for capture bounds
  * @return TRUE if capture region was configured successfully
  */
-static BOOL InitCaptureRegion(ReplayBufferState* state, CaptureState* capture, RECT* outRect) {
+static BOOL InitCaptureRegion(ReplayBufferState* state, RECT* outRect) {
     SetRectEmpty(outRect);
     
     // Configure monitor capture
@@ -695,7 +699,6 @@ static BOOL InitCaptureRegion(ReplayBufferState* state, CaptureState* capture, R
         POINT pt = {0, 0};
         Capture_GetMonitorFromPoint(pt, outRect, NULL);
     }
-    Capture_SetMonitor(capture, state->monitorIndex);
     
     return !IsRectEmpty(outRect);
 }
@@ -1125,6 +1128,15 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
  * CAPTURE THREAD
  * ============================================================================ */
 
+static void BufferThread_Fail(ReplayBufferState* state, ReplayFailure why) {
+    InterlockedExchange(&state->bufferReady, FALSE);
+    LONG prev = InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
+    ReplayLog("Buffer thread failed: reason=%d prev=%ld\n", (int)why, prev);
+    if (prev != REPLAY_STATE_STOPPING && state->uiNotifyWnd) {
+        PostMessage(state->uiNotifyWnd, WM_REPLAY_BUFFER_FAILED, (WPARAM)why, (LPARAM)state->monitorIndex);
+    }
+}
+
 static BOOL BufferThread_InitCOM(ReplayBufferState* state, BOOL* outCoInitialized) {
     if (outCoInitialized) *outCoInitialized = FALSE;
 
@@ -1137,7 +1149,7 @@ static BOOL BufferThread_InitCOM(ReplayBufferState* state, BOOL* outCoInitialize
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hrCom) && hrCom != RPC_E_CHANGED_MODE) {
         ReplayLog("BufferThread: CoInitializeEx failed (0x%08X)\n", hrCom);
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
+        BufferThread_Fail(state, REPLAY_FAIL_INTERNAL);
         return FALSE;
     }
 
@@ -1166,18 +1178,11 @@ static BOOL BufferThread_SetupCaptureRegion(ReplayBufferState* state, CaptureSta
                                             int* outFps) {
     RECT rect = {0};
 
-    if (!InitCaptureRegion(state, capture, &rect)) {
+    if (!InitCaptureRegion(state, &rect)) {
         ReplayLog("InitCaptureRegion failed\n");
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
+        BufferThread_Fail(state, REPLAY_FAIL_MONITOR);
         return FALSE;
     }
-
-    /* One-shot topology dump: makes wrong-monitor configs obvious in logs
-     * (e.g. user picked monitor 1 in settings but DXGI bound output 0 because
-     * the PnP lock was set at app-init time before SetMonitor ran). Without
-     * this, a "buffer is on wrong screen" symptom only surfaces when a profile
-     * game becomes foreground and the sampler attach-time mismatch warning fires. */
-    Capture_LogMonitorTopology(capture);
 
     int width = rect.right - rect.left;
     int height = rect.bottom - rect.top;
@@ -1189,16 +1194,18 @@ static BOOL BufferThread_SetupCaptureRegion(ReplayBufferState* state, CaptureSta
 
     if (width <= 0 || height <= 0) {
         ReplayLog("Invalid capture size: %dx%d\n", width, height);
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
+        BufferThread_Fail(state, REPLAY_FAIL_MONITOR);
         return FALSE;
     }
 
     if (!Capture_SetRegion(capture, rect)) {
         ReplayLog("Capture_SetRegion failed - cannot capture region %d,%d,%d,%d\n",
                   rect.left, rect.top, rect.right, rect.bottom);
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
+        BufferThread_Fail(state, REPLAY_FAIL_MONITOR);
         return FALSE;
     }
+
+    Capture_LogMonitorTopology(capture);
 
     /* Re-read actual dimensions from capture state - Capture_SetRegion may clamp
      * the rect to the DXGI output bounds and re-apply even-rounding. Using the
@@ -1224,7 +1231,7 @@ static BOOL BufferThread_StartVideoPipeline(ReplayBufferState* state, CaptureSta
                                             ReplayVideoState* video, GPUConverter* gpuConverter,
                                             int width, int height, int fps) {
     if (!InitVideoPipeline(capture, video, gpuConverter, width, height, fps)) {
-        InterlockedExchange(&state->state, REPLAY_STATE_ERROR);
+        BufferThread_Fail(state, REPLAY_FAIL_ENCODER);
         return FALSE;
     }
     return TRUE;
@@ -1243,7 +1250,7 @@ static void BufferThread_ReportAudioInitFailureIfNeeded(ReplayBufferState* state
                                                         AACEncoderError audioErr) {
     if (state->audioEnabled && !audioActive && audioErr != AAC_OK) {
         InterlockedExchange(&state->audioError, (LONG)audioErr);
-        HWND notifyWnd = state->audioInitNotifyWnd;
+        HWND notifyWnd = state->uiNotifyWnd;
         if (notifyWnd) {
             if (!PostMessage(notifyWnd, WM_AUDIO_INIT_COMPLETE, (WPARAM)audioErr, 0)) {
                 ReplayLog("PostMessage(WM_AUDIO_INIT_COMPLETE) failed (GetLastError=%lu)\n", GetLastError());

@@ -892,6 +892,17 @@ static void Overlay_StartRecording(void) {
     if (Recording_IsActive(&g_recording)) return;
     if (IsRectEmpty(&g_selection.selectedRect)) return;
     
+    // The buffer thread owns g_capture and NVENC while it runs
+    if (g_replayBuffer.isBuffering) {
+        MessageBoxW(g_controlWnd,
+            L"Cannot start recording while replay buffer is running.\n\n"
+            L"Please disable the replay buffer in Settings > Video\n"
+            L"before starting a manual recording.",
+            L"Recording Unavailable",
+            MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    
     // Set capture region
     if (!Capture_SetRegion(&g_capture, g_selection.selectedRect)) {
         MessageBoxA(NULL, "Failed to set capture region", "Error", MB_OK | MB_ICONERROR);
@@ -1380,6 +1391,25 @@ static void ShowAudioInitError(HWND hwnd, AACEncoderError audioErr) {
     MessageBoxA(hwnd, errMsg, "Audio Error", MB_OK | MB_ICONWARNING);
 }
 
+static void ShowReplayBufferError(HWND hwnd, ReplayFailure why, int monitorIndex) {
+    char monitorMsg[256];
+    const char* msg = "The replay buffer failed to start.\n\n"
+                      "The save hotkey will not work.";
+    if (why == REPLAY_FAIL_MONITOR) {
+        snprintf(monitorMsg, sizeof(monitorMsg),
+            "The replay buffer could not capture Monitor %d.\n\n"
+            "The save hotkey will not work until you choose a connected monitor in Settings.",
+            monitorIndex + 1);
+        msg = monitorMsg;
+    } else if (why == REPLAY_FAIL_ENCODER) {
+        msg = "The replay buffer could not start the NVIDIA encoder.\n\n"
+              "The save hotkey will not work. An NVIDIA GPU with NVENC is required.";
+    }
+
+    Logger_Log("Replay buffer failed: reason=%d monitor=%d\n", (int)why, monitorIndex);
+    MessageBoxA(hwnd, msg, "Replay Buffer Error", MB_OK | MB_ICONWARNING);
+}
+
 /**
  * Draw a mode button (Capture Area, Capture Window, etc.) with selection state.
  * When settings dialog is open, shows tab labels (Video, Replay, Audio) instead.
@@ -1693,6 +1723,15 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             ShowAudioInitError(hwnd, (AACEncoderError)wParam);
             return 0;
         }
+
+        case WM_REPLAY_BUFFER_FAILED: {
+            // A settings reload may have restarted the buffer since this was posted
+            if (InterlockedCompareExchange(&g_replayBuffer.state, 0, 0) != REPLAY_STATE_ERROR) {
+                return 0;
+            }
+            ShowReplayBufferError(hwnd, (ReplayFailure)wParam, (int)lParam);
+            return 0;
+        }
         
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
@@ -1774,16 +1813,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     if (InterlockedCompareExchange(&g_isRecording, 0, 0)) {
                         Overlay_StopRecording();
                     } else {
-                        /* Check if replay buffer is running - can't record simultaneously */
-                        if (g_replayBuffer.isBuffering) {
-                            MessageBoxW(hwnd,
-                                L"Cannot start recording while replay buffer is running.\n\n"
-                                L"Please disable the replay buffer in Settings > Video\n"
-                                L"before starting a manual recording.",
-                                L"Recording Unavailable",
-                                MB_OK | MB_ICONINFORMATION);
-                            break;
-                        }
                         // If no selection, use full primary monitor
                         if (IsRectEmpty(&g_selection.selectedRect)) {
                             HMONITOR hMon = MonitorFromPoint((POINT){0,0}, MONITOR_DEFAULTTOPRIMARY);

@@ -25,7 +25,8 @@ typedef struct {
     int monitorHeight;
     int monitorRefreshRate;
 
-    // PnP DeviceID of the originally-bound output; empty if unresolvable (RDP / virtual display).
+    // PnP DeviceID of the monitor chosen by Capture_Init or by a Capture_SetRegion call that
+    // switched outputs; reinit rebinds to it. Empty if unresolvable (RDP / virtual display).
     char targetMonitorId[256];
 
     // Capture region
@@ -67,11 +68,9 @@ typedef struct {
 // Initialize the capture system
 BOOL Capture_Init(CaptureState* state);
 
-// Set capture region (screen coordinates)
+// Set capture region (screen coordinates). Binds the output under the region and
+// makes it the reinit target. Owner thread of the CaptureState only.
 BOOL Capture_SetRegion(CaptureState* state, RECT region);
-
-// Set to capture specific monitor
-BOOL Capture_SetMonitor(CaptureState* state, int monitorIndex);
 
 // Get a frame (returns pointer to RGB data)
 BYTE* Capture_GetFrame(CaptureState* state, UINT64* timestamp);

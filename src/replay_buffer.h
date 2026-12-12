@@ -28,6 +28,13 @@ typedef enum {
     REPLAY_STATE_ERROR          // Fatal error occurred
 } ReplayStateEnum;
 
+// Why the buffer thread stopped without a Stop request (WM_REPLAY_BUFFER_FAILED wParam)
+typedef enum {
+    REPLAY_FAIL_MONITOR = 1,
+    REPLAY_FAIL_ENCODER,
+    REPLAY_FAIL_INTERNAL
+} ReplayFailure;
+
 typedef struct {
     BOOL enabled;
     int durationSeconds;
@@ -76,8 +83,8 @@ typedef struct {
     // Auto-clip: window to receive kill detector messages (WM_AUTOCLIP_*)
     HWND autoClipWnd;
 
-    // Audio init completion notification (WM_AUDIO_INIT_COMPLETE)
-    HWND audioInitNotifyWnd;
+    // Receives WM_AUDIO_INIT_COMPLETE and WM_REPLAY_BUFFER_FAILED
+    HWND uiNotifyWnd;
     
     // Kill feed sampler instance (created by buffer thread)
     void* killFeedSampler;  /* KillFeedSampler* — opaque to avoid header dependency */
