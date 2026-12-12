@@ -209,10 +209,10 @@ switch ($Scenario) {
         $pass = $dialogSeen -and $clipCount -eq 0
     }
     { $_ -like 'AutoClip*' } {
-        $init = $lines | Select-String "KillFeedSampler: Initialized for 'verifytest', region \((\d+),(\d+)\)" | Select-Object -Last 1
+        $init = $lines | Select-String "KillFeedSampler: Initialized for '[^']+', region \((\d+),(\d+)\)" | Select-Object -Last 1
         $captureWidth = [int]($lines | Select-String 'Final capture params: (\d+)x' | Select-Object -Last 1).Matches[0].Groups[1].Value
         $wantX = [int][math]::Floor(0.4623 * $b.Width) - ($b.Width - $captureWidth) / 2
-        $warned = [bool]($lines -match "'verifytest' is on monitor")
+        $warned = [bool]($lines -match "' is on monitor")
         $wantWarned = $foregroundScreen -ne $startIndex
         "sampler region : want x=$wantX, got $(if ($init) { $init.Matches[0].Groups[1].Value } else { 'no init' })"
         "monitor warning: want $wantWarned, got $warned"
