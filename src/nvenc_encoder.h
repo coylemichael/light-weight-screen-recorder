@@ -42,6 +42,9 @@ NVENCEncoder* NVENCEncoder_Create(ID3D11Device* d3dDevice, int width, int height
 // Set callback for completed frames
 void NVENCEncoder_SetCallback(NVENCEncoder* enc, EncodedFrameCallback callback, void* userData);
 
+// Make the calling thread the owner; call only once the previous owner has stopped using enc
+void NVENCEncoder_AdoptCurrentThread(NVENCEncoder* enc);
+
 // Submit NV12 frame for encoding (CPU buffers)
 // data[0] = Y plane, data[1] = UV plane
 // linesize[0] = Y stride, linesize[1] = UV stride

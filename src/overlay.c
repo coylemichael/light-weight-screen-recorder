@@ -680,6 +680,7 @@ BOOL Overlay_Create(HINSTANCE hInstance) {
     if (!hInstance) return FALSE;
     
     g_windows.hInstance = hInstance;
+    Recording_Init(&g_recording);
     
     // GDI+ is now initialized globally via g_gdip in main.c
     
@@ -823,6 +824,7 @@ void Overlay_Destroy(void) {
     if (InterlockedCompareExchange(&g_isRecording, 0, 0)) {
         Overlay_StopRecording();
     }
+    Recording_Shutdown(&g_recording);
     
     // GDI+ is now shut down globally via g_gdip in main.c
     
