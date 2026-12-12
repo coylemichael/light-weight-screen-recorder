@@ -594,6 +594,7 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
     IMFMediaType* audioTypes[MAX_AUDIO_TRACKS] = {0};
     DWORD videoStreamIndex = 0;
     DWORD audioStreamIndices[MAX_AUDIO_TRACKS] = {0};
+    int trackForIdx[MAX_AUDIO_TRACKS] = {0};  /* maps actualTrack -> original track index */
     int actualTrackCount = 0;
     BOOL beginWritingCalled = FALSE;
 
@@ -639,10 +640,11 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
 
         hr = writer->lpVtbl->SetInputMediaType(writer, audioStreamIndices[actualTrackCount],
                                                 audioTypes[actualTrackCount], NULL);
-        if (FAILED(hr)) continue;
+        if (FAILED(hr)) { SAFE_RELEASE(audioTypes[actualTrackCount]); continue; }
 
         MuxLog("MP4Muxer: Audio track %d: %d samples, stream index %u\n",
                t, audioTracks[t].sampleCount, audioStreamIndices[actualTrackCount]);
+        trackForIdx[actualTrackCount] = t;
         actualTrackCount++;
     }
 
@@ -673,16 +675,6 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
         for (int t = 0; t < audioTrackCount; t++) totalSamples += audioTracks[t].sampleCount;
         int samplesProcessed = 0;
         int lastProgressPercent = -1;
-        int trackForIdx[MAX_AUDIO_TRACKS];  /* maps actualTrack -> original track index */
-        {
-            int at = 0;
-            for (int t = 0; t < audioTrackCount; t++) {
-                if (audioTracks[t].samples && audioTracks[t].sampleCount > 0 && at < actualTrackCount) {
-                    trackForIdx[at] = t;
-                    at++;
-                }
-            }
-        }
 
         for (;;) {
             /* Find stream with earliest next timestamp */

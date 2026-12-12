@@ -286,7 +286,7 @@ static float TemplateMatchNCC(const BYTE* image, int imgW, int imgH,
 }
 
 static float TemplateMatchMultiScale(const BYTE* imageGray, int imgW, int imgH,
-                                     const Template* tmpl,
+                                     const Template* tmpl, HANDLE hStopEvent,
                                      int* bestX, int* bestY,
                                      int* bestMatchW, int* bestMatchH)
 {
@@ -297,6 +297,7 @@ static float TemplateMatchMultiScale(const BYTE* imageGray, int imgW, int imgH,
     *bestMatchH = 0;
 
     for (int s = 0; s < (int)NUM_TEMPLATE_SCALES; s++) {
+        if (WaitForSingleObject(hStopEvent, 0) == WAIT_OBJECT_0) break;
         float scale = TEMPLATE_SCALES[s];
         int scaledW, scaledH;
         BYTE* scaledTmpl = NULL;
@@ -527,12 +528,14 @@ static DWORD WINAPI ScanWorkerProc(LPVOID param)
             if (WaitForSingleObject(s->hStopEvent, 0) == WAIT_OBJECT_0) {
                 free(work.gray);
                 work.gray = NULL;
+                free(work.bgra);
                 goto worker_exit;
             }
             if (!s->templates[i].loaded) continue;
             int mx, my, mxW, mxH;
             float score = TemplateMatchMultiScale(work.gray, work.w, work.h,
-                                                  &s->templates[i], &mx, &my, &mxW, &mxH);
+                                                  &s->templates[i], s->hStopEvent,
+                                                  &mx, &my, &mxW, &mxH);
             if (score > 0.60f)
                 DebugConsole_Print("SCAN: %s score=%.3f\n", s->templates[i].name, score);
             if (score > bestScore) {
@@ -899,7 +902,7 @@ void KillFeedSampler_Shutdown(KillFeedSampler* s)
     /* Signal worker to stop and wait */
     if (s->hStopEvent) SetEvent(s->hStopEvent);
     if (s->workerThread) {
-        WaitForSingleObject(s->workerThread, 1000);
+        WaitForSingleObject(s->workerThread, INFINITE);
         SAFE_CLOSE_HANDLE(s->workerThread);
     }
     SAFE_CLOSE_HANDLE(s->hWorkReady);

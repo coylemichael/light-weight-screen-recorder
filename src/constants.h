@@ -209,7 +209,10 @@ void Logger_Log(const char* fmt, ...);
  * MIN/MAX_BUFFER_CAPACITY: Hard limits on how many samples a buffer can hold.
  *   - Minimum prevents thrashing from constant reallocation on tiny buffers
  *   - Maximum prevents runaway memory consumption if something goes wrong
- *   At 60fps, 100 samples = 1.67 seconds, 100000 samples = 27+ minutes
+ *   Maximum is derived from the longest replay at the highest frame rate
+ *   (REPLAY_DURATION_MAX_SECS * MAX_FPS) with the same headroom, so a
+ *   configured buffer can never be shorter than its duration.
+ *   At 60fps, 100 samples = 1.67 seconds; the maximum is 432000 frames.
  * 
  * BUFFER_CAPACITY_HEADROOM: When calculating required capacity, multiply
  *   by this factor to provide breathing room. A value of 1.5 means we
@@ -221,7 +224,7 @@ void Logger_Log(const char* fmt, ...);
  *   for MP4 muxing. 256 bytes is generous; typical headers are 50-100 bytes.
  */
 #define MIN_BUFFER_CAPACITY         100
-#define MAX_BUFFER_CAPACITY         100000
+#define MAX_BUFFER_CAPACITY         ((int)(REPLAY_DURATION_MAX_SECS * MAX_FPS * BUFFER_CAPACITY_HEADROOM))
 #define BUFFER_CAPACITY_HEADROOM    1.5f
 #define MAX_SEQ_HEADER_SIZE         256
 
@@ -243,11 +246,15 @@ void Logger_Log(const char* fmt, ...);
  *   desktop audio), we process this many samples at a time. 4096 samples
  *   is a good balance between processing overhead (fewer chunks = less
  *   overhead) and memory locality (smaller chunks = better cache usage).
+ * 
+ * MAX_AUDIO_SAMPLES: AAC packets per replay audio track, derived from the
+ *   longest replay (one packet = AAC_SAMPLES_PER_FRAME / AAC_SAMPLE_RATE s,
+ *   about 46.9 per second) with BUFFER_CAPACITY_HEADROOM: 84375 packets.
  */
 #define INITIAL_AUDIO_CAPACITY          1024
 #define AUDIO_CAPACITY_GROWTH_FACTOR    2
 #define AUDIO_MIX_CHUNK_SIZE            4096
-#define MAX_AUDIO_SAMPLES               16384
+#define MAX_AUDIO_SAMPLES               ((int)(REPLAY_DURATION_MAX_SECS * AAC_SAMPLE_RATE / AAC_SAMPLES_PER_FRAME * BUFFER_CAPACITY_HEADROOM))
 
 /* ============================================================================
  * AUDIO FORMAT CONSTANTS - Sample Value Normalization

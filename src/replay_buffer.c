@@ -123,6 +123,8 @@ static DWORD WINAPI BufferThreadProc(LPVOID param);
 /* Alias for logging */
 #define ReplayLog Logger_Log
 
+#define ENCODE_FAIL_LIMIT 300
+
 /* Callback for draining completed encoded frames into sample buffer */
 /* Called from NVENC output thread - must be thread-safe */
 static void DrainCallback(EncodedFrame* frame, void* userData) {
@@ -554,8 +556,9 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
     SetEvent(state->hStopEvent);
     
     if (state->bufferThread) {
-        /* 10s budget covers worst-case inner waits: kill-feed shutdown (1s),
-         * audio-capture stop (3s/source + 3s mix = up to 12s theoretical but
+        /* 10s budget covers worst-case inner waits: kill-feed shutdown (no
+         * timeout, but the worker checks stop between template scales),
+         * audio-capture stop (3s mix + 3s/source = up to 12s theoretical but
          * < 3s in practice), and NVENC destroy (no inner timeout). */
         DWORD waitResult = WaitForSingleObject(state->bufferThread, 10000);
         
@@ -593,6 +596,20 @@ BOOL ReplayBuffer_IsActive(const ReplayBufferState* state) {
             s == REPLAY_STATE_STOPPING);
 }
 
+/* A still desktop or windowed app also stops fresh frames, and there the
+ * cached frame is correct. Shell desktop windows cover the output too. */
+static BOOL ForegroundCoversCapturedOutput(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == GetShellWindow()) return FALSE;
+    char cls[16];
+    if (GetClassNameA(fg, cls, sizeof(cls)) && strcmp(cls, "WorkerW") == 0) return FALSE;
+    RECT wr;
+    if (!GetWindowRect(fg, &wr)) return FALSE;
+    RECT out = g_capture.outputDesc.DesktopCoordinates;
+    return wr.left <= out.left && wr.top <= out.top &&
+           wr.right >= out.right && wr.bottom >= out.bottom;
+}
+
 BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
                             HWND notifyWindow, UINT notifyMessage) {
     // Preconditions
@@ -620,7 +637,8 @@ BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
         return FALSE;
     }
 
-    /* Reject if DXGI hasn't delivered a fresh frame recently. Without this,
+    /* Reject if DXGI hasn't delivered a fresh frame recently while a window
+     * covers the whole output. Without this,
      * an FSE game (Marathon, ARK, any DX11/12 exclusive-fullscreen title)
      * causes Desktop Duplication to return WAIT_TIMEOUT continuously, and
      * Capture_GetFrameTexture re-emits the cached pre-FSE texture at full
@@ -629,11 +647,11 @@ BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
      * problem (audible beep on F5, debug log line) instead of silently
      * producing wrong clips. See CAPTURE_STALENESS_THRESHOLD_MS. */
     ULONGLONG msSinceFresh = Capture_GetMsSinceLastFreshFrame(&g_capture);
-    if (msSinceFresh > CAPTURE_STALENESS_THRESHOLD_MS) {
+    if (msSinceFresh > CAPTURE_STALENESS_THRESHOLD_MS && ForegroundCoversCapturedOutput()) {
         ReplayLog("SaveAsync rejected: no fresh capture frame for %llu ms "
-                  "(>%d ms threshold). Likely causes: foreground game is in fullscreen-exclusive "
-                  "mode (switch to borderless windowed), display is sleeping, or session is locked. "
-                  "Buffer contents would be stale.\n",
+                  "(>%d ms threshold) while the foreground window covers the captured output. "
+                  "Likely cause: the game is in fullscreen-exclusive mode (switch to borderless "
+                  "windowed). Buffer contents would be stale.\n",
                   msSinceFresh, CAPTURE_STALENESS_THRESHOLD_MS);
         return FALSE;
     }
@@ -1614,11 +1632,10 @@ static BufferThreadFrameResult BufferThread_CaptureConvertSubmitFrame(
                 *totalConvertMs += (double)(t3.QuadPart - t2.QuadPart) * 1000.0 / perfFreq.QuadPart;
                 *totalSubmitMs += (double)(t4.QuadPart - t3.QuadPart) * 1000.0 / perfFreq.QuadPart;
                 (*timingCount)++;
-            } else if (submitResult == -1) {
-                ReplayLog("NVENC DEVICE LOST - exiting for HealthMonitor recovery\n");
+            } else if (++(*encodeFailCount) >= ENCODE_FAIL_LIMIT) {
+                ReplayLog("NVENC failed %d consecutive submits - stopping replay buffer\n", *encodeFailCount);
+                BufferThread_Fail(state, REPLAY_FAIL_ENCODER);
                 return BUFFER_THREAD_FRAME_BREAK;
-            } else {
-                (*encodeFailCount)++;
             }
         } else {
             (*convertNullCount)++;
@@ -1653,7 +1670,7 @@ static void BufferThread_LogFrameStatus(ReplayVideoState* video,
                                         int* lastLogFrame) {
     if (attemptCount == 60 && frameCount == 0) {
         ReplayLog("WARNING: First 60 capture attempts all failed! Check capture source.\n");
-        ReplayLog("  capture=%d, convert=%d, encode=%d\n",
+        ReplayLog("  capture=%d, convert=%d, consecutive encode=%d\n",
                   captureNullCount, convertNullCount, encodeFailCount);
     }
 
@@ -1665,7 +1682,7 @@ static void BufferThread_LogFrameStatus(ReplayVideoState* video,
                       (totalCaptureMs + totalConvertMs + totalSubmitMs) / timingCount);
         }
         if (captureNullCount + convertNullCount + encodeFailCount > 0) {
-            ReplayLog("Frame stats: attempts=%d, success=%d, failures: capture=%d, convert=%d, encode=%d\n",
+            ReplayLog("Frame stats: attempts=%d, success=%d, failures: capture=%d, convert=%d, consecutive encode=%d\n",
                       attemptCount, frameCount, captureNullCount, convertNullCount, encodeFailCount);
         }
     }
@@ -1695,7 +1712,7 @@ static void BufferThread_LogFrameStatus(ReplayVideoState* video,
                   lastFrameSize, minFrameSize, maxFrameSize, avgFrameSize);
 
         if (captureNullCount + convertNullCount + encodeFailCount > 0) {
-            ReplayLog("  Failures: capture=%d, convert=%d, encode=%d\n",
+            ReplayLog("  Failures: capture=%d, convert=%d, consecutive encode=%d\n",
                       captureNullCount, convertNullCount, encodeFailCount);
         }
 
@@ -1868,7 +1885,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
     int attemptCount = 0;
     int captureNullCount = 0;
     int convertNullCount = 0;
-    int encodeFailCount = 0;  // Diagnostic counter only (no threshold logic)
+    int encodeFailCount = 0;  // Consecutive; reset on each successful submit
     double totalCaptureMs = 0, totalConvertMs = 0, totalSubmitMs = 0;
     int timingCount = 0;
 
