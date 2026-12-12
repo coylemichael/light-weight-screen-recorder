@@ -1,6 +1,6 @@
-<#
+﻿<#
 Drives lwsr.exe through the replay cases and reports PASS or FAIL.
-Restores lwsr_config.ini afterwards and saves clips to a temp folder.
+Restores lwsr_config.ini afterwards and saves clips to a temp folder with a non-ASCII name.
 Needs two monitors and NVENC.
 
   -Scenario Startup         buffer starts on a non-primary monitor, F5 saves
@@ -101,14 +101,15 @@ $startIndex = switch ($Scenario) {
 $finalIndex = switch ($Scenario) { { $_ -in 'SettingsSwitch', 'Renumbered' } { $otherIndex } default { $startIndex } }
 $monitorId = if ($Scenario -eq 'Renumbered') { Get-MonitorId $screens[$otherIndex].DeviceName } else { '' }
 
-$saveDir = Join-Path $env:TEMP "lwsr-verify-$PID"
+$ansi = [Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
+$saveDir = Join-Path $env:TEMP "lwsr-vérify-$PID"
 $null = New-Item -ItemType Directory -Force $saveDir
 $profileIni = Join-Path $bin 'games\verifytest.ini'
 $backup = "$ini.verify-backup"
 Copy-Item $ini $backup -Force
 $proc = $null; $foregroundScreen = -1; $dialogSeen = $false; $iniAfter = ''; $growthMb = -1
 try {
-    $text = Get-Content $ini -Raw
+    $text = [IO.File]::ReadAllText($ini, $ansi)
     $saveKey = [int](Get-IniValue $text 'SaveKey')
     $text = Set-IniValue $text 'ReplayBuffer' 'Enabled' ([int]($Scenario -ne 'RecordingLeak'))
     $text = Set-IniValue $text 'ReplayBuffer' 'CaptureSource' '3'
@@ -127,7 +128,7 @@ try {
         $text = Set-IniValue $text 'AutoClip.verifytest' 'Enabled' '1'
         Set-Content $profileIni "[Profile]`r`nName=VerifyTest`r`nExes=$fgExe`r`n[Detection]`r`nMethod=Template`r`nTemplatesDir=marathon`r`nTemplates=runner_down`r`nTemplateThreshold=0.99`r`nCooldownSec=30`r`nSaveLabel=Verify`r`n[DefaultRegion]`r`nXPct=0.4623`r`nYPct=0.6847`r`nWPct=0.0357`r`nHPct=0.0757"
     }
-    Set-Content $ini $text -NoNewline
+    [IO.File]::WriteAllText($ini, $text, $ansi)
 
     $started = Get-Date
     $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
@@ -170,7 +171,7 @@ try {
         if ($control) { $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_CLOSE, [IntPtr]::Zero) }
         if (-not $proc.WaitForExit(15000)) { $proc.Kill() }
     }
-    $iniAfter = Get-Content $ini -Raw
+    $iniAfter = [IO.File]::ReadAllText($ini, $ansi)
     Copy-Item $backup $ini -Force
     Remove-Item $backup
     Remove-Item $profileIni -ErrorAction SilentlyContinue
