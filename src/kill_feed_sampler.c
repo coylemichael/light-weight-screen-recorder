@@ -681,8 +681,9 @@ KillFeedSampler* KillFeedSampler_Init(GameProfile* profile, const CaptureState* 
     /* Resolve detection region */
     int monW = capture->monitorWidth;
     int monH = capture->monitorHeight;
-    int cropX = capture->captureRect.left;
-    int cropY = capture->captureRect.top;
+    /* captureRect is in desktop coordinates; the region is relative to the monitor */
+    int cropX = capture->captureRect.left - capture->outputDesc.DesktopCoordinates.left;
+    int cropY = capture->captureRect.top - capture->outputDesc.DesktopCoordinates.top;
 
     if (monW <= 0 || monH <= 0) {
         monW = captureWidth;
