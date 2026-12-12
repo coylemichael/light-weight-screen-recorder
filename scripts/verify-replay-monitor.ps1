@@ -1,14 +1,20 @@
 <#
-Drives lwsr.exe through the replay-monitor cases and reports PASS or FAIL.
-Restores lwsr_config.ini afterwards. Needs two monitors and NVENC.
+Drives lwsr.exe through the replay cases and reports PASS or FAIL.
+Restores lwsr_config.ini afterwards and saves clips to a temp folder.
+Needs two monitors and NVENC.
 
-  pwsh scripts/verify-replay-monitor.ps1 -Scenario Startup         # buffer starts on a non-primary monitor, F5 saves
-  pwsh scripts/verify-replay-monitor.ps1 -Scenario Primary         # control run on the primary monitor
-  pwsh scripts/verify-replay-monitor.ps1 -Scenario SettingsSwitch  # start on primary, pick the other monitor in Settings, F5 saves
-  pwsh scripts/verify-replay-monitor.ps1 -Scenario MissingMonitor  # configured monitor does not exist, error dialog appears
+  -Scenario Startup         buffer starts on a non-primary monitor, F5 saves
+  -Scenario Primary         control run on the primary monitor
+  -Scenario SettingsSwitch  start on primary, pick the other monitor in Settings, F5 saves
+  -Scenario MissingMonitor  configured monitor does not exist, error dialog appears
+  -Scenario Renumbered      MonitorId names the other monitor but MonitorIndex is stale; the buffer follows MonitorId
+  -Scenario AutoClipRegion  auto-clip sampler attaches on a non-primary monitor with the right scan region,
+                            and warns only when the foreground window is on another monitor
+  -Scenario AutoClipPrimary same on the primary monitor
+The AutoClip scenarios bind a test profile to whatever process is in the foreground, so they do not take focus.
 #>
 param(
-    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor')]
+    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary')]
     [string]$Scenario = 'Startup',
     [string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe",
     [int]$WarmupSeconds = 8
@@ -20,14 +26,24 @@ Add-Type -Namespace Native -Name U32 -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, System.IntPtr lp);
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
 [DllImport("user32.dll")] public static extern System.IntPtr GetDlgItem(System.IntPtr h, int id);
-[DllImport("user32.dll")] public static extern int GetDlgCtrlID(System.IntPtr h);
 [DllImport("user32.dll")] public static extern System.IntPtr SendMessage(System.IntPtr h, uint msg, System.IntPtr w, System.IntPtr l);
 [DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint msg, System.IntPtr w, System.IntPtr l);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll", CharSet = CharSet.Ansi)] public static extern bool EnumDisplayDevicesA(string dev, uint n, ref DISPLAY_DEVICE dd, uint flags);
 public delegate bool EnumProc(System.IntPtr h, System.IntPtr lp);
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+public struct DISPLAY_DEVICE {
+    public int cb;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+    public int StateFlags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+}
 '@
 $WM_CLOSE = 0x10; $WM_COMMAND = 0x111; $CB_SETCURSEL = 0x14E; $CBN_SELCHANGE = 1
-$ID_BTN_SETTINGS = 1013; $ID_CMB_REPLAY_SOURCE = 4002
+$ID_BTN_SETTINGS = 1013; $ID_BTN_CLOSE = 1005; $ID_CMB_REPLAY_SOURCE = 4002
 
 function Get-ProcessWindows([int]$processId) {
     $found = [System.Collections.Generic.List[IntPtr]]::new()
@@ -49,6 +65,23 @@ function Send-Key([int]$vk) {
     [Native.U32]::keybd_event($vk, 0, 0, [UIntPtr]::Zero)
     [Native.U32]::keybd_event($vk, 0, 2, [UIntPtr]::Zero)
 }
+function Get-MonitorId([string]$deviceName) {
+    $dd = [Native.U32+DISPLAY_DEVICE]::new(); $dd.cb = [Runtime.InteropServices.Marshal]::SizeOf($dd)
+    if ([Native.U32]::EnumDisplayDevicesA($deviceName, 0, [ref]$dd, 1)) { $dd.DeviceID } else { '' }
+}
+function Set-IniValue([string]$text, [string]$section, [string]$key, [string]$value) {
+    $lines = [System.Collections.Generic.List[string]]($text -split "\r?\n")
+    $start = $lines.IndexOf("[$section]")
+    if ($start -lt 0) { $lines.Add("[$section]"); $lines.Add("$key=$value"); return $lines -join "`r`n" }
+    $end = $start + 1
+    while ($end -lt $lines.Count -and -not $lines[$end].StartsWith('[')) {
+        if ($lines[$end].StartsWith("$key=")) { $lines[$end] = "$key=$value"; return $lines -join "`r`n" }
+        $end++
+    }
+    $lines.Insert($start + 1, "$key=$value")
+    $lines -join "`r`n"
+}
+function Get-IniValue([string]$text, [string]$key) { [regex]::Match($text, "(?m)^$key=(.*)$").Groups[1].Value.Trim() }
 
 $Exe = (Resolve-Path $Exe).Path
 $bin = Split-Path $Exe
@@ -59,77 +92,121 @@ $screens = [System.Windows.Forms.Screen]::AllScreens
 $primaryIndex = [array]::IndexOf($screens, ($screens | Where-Object Primary))
 $otherIndex = [array]::IndexOf($screens, ($screens | Where-Object { -not $_.Primary } | Select-Object -First 1))
 if ($otherIndex -lt 0) { throw 'This check needs a second monitor.' }
-$startIndex = switch ($Scenario) { 'Startup' { $otherIndex } 'MissingMonitor' { $screens.Count + 5 } default { $primaryIndex } }
-$finalIndex = switch ($Scenario) { 'SettingsSwitch' { $otherIndex } default { $startIndex } }
+$startIndex = switch ($Scenario) {
+    { $_ -in 'Startup', 'AutoClipRegion' } { $otherIndex }
+    'MissingMonitor' { $screens.Count + 5 }
+    default { $primaryIndex }
+}
+$finalIndex = switch ($Scenario) { { $_ -in 'SettingsSwitch', 'Renumbered' } { $otherIndex } default { $startIndex } }
+$monitorId = if ($Scenario -eq 'Renumbered') { Get-MonitorId $screens[$otherIndex].DeviceName } else { '' }
 
+$saveDir = Join-Path $env:TEMP "lwsr-verify-$PID"
+$null = New-Item -ItemType Directory -Force $saveDir
+$profileIni = Join-Path $bin 'games\verifytest.ini'
 $backup = "$ini.verify-backup"
 Copy-Item $ini $backup -Force
-$proc = $null; $dialogSeen = $false
+$proc = $null; $foregroundScreen = -1; $dialogSeen = $false; $iniAfter = ''
 try {
     $text = Get-Content $ini -Raw
-    $text = $text -replace '(?m)^MonitorIndex=.*$', "MonitorIndex=$startIndex"
-    $text = $text -replace '(?m)^CaptureSource=.*$', 'CaptureSource=3'
-    $text = $text -replace '(?ms)(\[ReplayBuffer\]\r?\nEnabled=)\d', '${1}1'
-    $text = $text -replace '(?ms)(\[Debug\]\r?\nLogging=)\d', '${1}1'
+    $saveKey = [int](Get-IniValue $text 'SaveKey')
+    $text = Set-IniValue $text 'ReplayBuffer' 'Enabled' '1'
+    $text = Set-IniValue $text 'ReplayBuffer' 'CaptureSource' '3'
+    $text = Set-IniValue $text 'ReplayBuffer' 'MonitorIndex' $startIndex
+    $text = Set-IniValue $text 'ReplayBuffer' 'MonitorId' $monitorId
+    $text = Set-IniValue $text 'ReplayBuffer' 'Duration' '10'
+    $text = Set-IniValue $text 'Recording' 'SavePath' $saveDir
+    $text = Set-IniValue $text 'Debug' 'Logging' '1'
+    $text = Set-IniValue $text 'AutoClip' 'Enabled' ([int]($Scenario -like 'AutoClip*'))
+    if ($Scenario -like 'AutoClip*') {
+        $fg = [Native.U32]::GetForegroundWindow()
+        $fgPid = 0; $null = [Native.U32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+        $fgExe = (Get-Process -Id $fgPid).ProcessName
+        $foregroundScreen = [array]::IndexOf($screens, [System.Windows.Forms.Screen]::FromHandle($fg))
+        $text = Set-IniValue $text 'AutoClip.verifytest' 'Enabled' '1'
+        Set-Content $profileIni "[Profile]`r`nName=VerifyTest`r`nExes=$fgExe`r`n[Detection]`r`nMethod=Template`r`nTemplatesDir=marathon`r`nTemplates=runner_down`r`nTemplateThreshold=0.99`r`nCooldownSec=30`r`nSaveLabel=Verify`r`n[DefaultRegion]`r`nXPct=0.4623`r`nYPct=0.6847`r`nWPct=0.0357`r`nHPct=0.0757"
+    }
     Set-Content $ini $text -NoNewline
-    $saveKey = [int]([regex]::Match($text, '(?m)^SaveKey=(\d+)').Groups[1].Value)
-    $savePath = [regex]::Match($text, '(?m)^SavePath=(.*)$').Groups[1].Value.Trim()
 
     $started = Get-Date
     $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
-    Start-Sleep -Seconds $WarmupSeconds
-
-    if ($Scenario -eq 'MissingMonitor') {
+    $deadline = (Get-Date).AddSeconds($WarmupSeconds)
+    while ((Get-Date) -lt $deadline) {
         $dialog = Find-WindowTitled $proc.Id 'Replay Buffer Error'
-        $dialogSeen = [bool]$dialog
-        if ($dialog) { $null = [Native.U32]::PostMessage($dialog, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1 }
+        if ($dialog) { $dialogSeen = $true; $null = [Native.U32]::PostMessage($dialog, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) }
+        Start-Sleep -Milliseconds 100
     }
-    if ($Scenario -eq 'SettingsSwitch') {
-        $control = Find-WindowWithControl $proc.Id $ID_BTN_SETTINGS
-        if (-not $control) { throw 'Control window not found.' }
-        $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_SETTINGS, [IntPtr]::Zero)
-        Start-Sleep -Seconds 2
-        $settings = Find-WindowWithControl $proc.Id $ID_CMB_REPLAY_SOURCE
-        if (-not $settings) { throw 'Settings window not found.' }
-        $combo = [Native.U32]::GetDlgItem($settings, $ID_CMB_REPLAY_SOURCE)
-        $null = [Native.U32]::SendMessage($combo, $CB_SETCURSEL, [IntPtr]$otherIndex, [IntPtr]::Zero)
-        $null = [Native.U32]::SendMessage($settings, $WM_COMMAND, [IntPtr](($CBN_SELCHANGE -shl 16) -bor $ID_CMB_REPLAY_SOURCE), $combo)
-        Start-Sleep -Seconds $WarmupSeconds
+
+    switch ($Scenario) {
+        'SettingsSwitch' {
+            $control = Find-WindowWithControl $proc.Id $ID_BTN_SETTINGS
+            if (-not $control) { throw 'Control window not found.' }
+            $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_SETTINGS, [IntPtr]::Zero)
+            Start-Sleep -Seconds 2
+            $settings = Find-WindowWithControl $proc.Id $ID_CMB_REPLAY_SOURCE
+            if (-not $settings) { throw 'Settings window not found.' }
+            $combo = [Native.U32]::GetDlgItem($settings, $ID_CMB_REPLAY_SOURCE)
+            $null = [Native.U32]::SendMessage($combo, $CB_SETCURSEL, [IntPtr]$otherIndex, [IntPtr]::Zero)
+            $null = [Native.U32]::SendMessage($settings, $WM_COMMAND, [IntPtr](($CBN_SELCHANGE -shl 16) -bor $ID_CMB_REPLAY_SOURCE), $combo)
+            Start-Sleep -Seconds $WarmupSeconds
+        }
     }
     Send-Key $saveKey
     Start-Sleep -Seconds 6
 } finally {
     if ($proc -and -not $proc.HasExited) {
-        $null = $proc.CloseMainWindow()
+        $control = Find-WindowWithControl $proc.Id $ID_BTN_CLOSE
+        if ($control) { $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_CLOSE, [IntPtr]::Zero) }
         if (-not $proc.WaitForExit(15000)) { $proc.Kill() }
     }
+    $iniAfter = Get-Content $ini -Raw
     Copy-Item $backup $ini -Force
     Remove-Item $backup
+    Remove-Item $profileIni -ErrorAction SilentlyContinue
 }
 
 $log = Get-ChildItem (Join-Path $bin 'Debug') -Filter 'lwsr_log_*.txt' |
     Where-Object LastWriteTime -ge $started | Sort-Object LastWriteTime | Select-Object -Last 1
 if (-not $log) { throw 'No log written by this run.' }
 $lines = Get-Content $log.FullName
-$clips = @(Get-ChildItem $savePath -Recurse -Filter '*.mp4' -ErrorAction SilentlyContinue |
-    Where-Object LastWriteTime -ge $started)
+$clipCount = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4').Count
+Remove-Item $saveDir -Recurse -Force
 
 "scenario       : $Scenario (start index $startIndex, expected final index $finalIndex)"
 "log            : $($log.Name)"
-$lines | Select-String 'refusing to switch|Capture_SetRegion failed|Buffer thread failed|Replay buffer failed|ScheduleReplayReload|BufferThread started|Final capture params|\[BOUND\]|ready for saves|HOTKEY_REPLAY_SAVE matched|Buffer not ready|SAVE (OK|FAILED)' |
-    ForEach-Object { "  " + ($_.Line -replace ' attached=.*?(\[BOUND\])', ' $1') }
-"clips written  : $($clips.Count) $($clips | ForEach-Object Name)"
+$show = 'refusing to switch|Capture_SetRegion failed|Buffer thread failed|Replay buffer failed|ScheduleReplayReload|BufferThread started|Final capture params|\[BOUND\]|ready for saves|Buffer not ready|KillFeedSampler: (Init|.*outside)|is on monitor|HOTKEY_REPLAY_SAVE matched|SAVE (OK|FAILED)'
+$lines | Select-String $show | ForEach-Object { "  " + ($_.Line -replace ' attached=.*?(\[BOUND\])', ' $1') }
+"clips written  : $clipCount"
+"error dialog   : $dialogSeen"
 
-if ($Scenario -eq 'MissingMonitor') {
-    "error dialog   : $dialogSeen"
-    $pass = $dialogSeen -and $clips.Count -eq 0
-} else {
-    $b = $screens[$finalIndex].Bounds
-    $want = "bounds=($($b.Left),$($b.Top))-($($b.Right),$($b.Bottom))"
-    $bound = @($lines | Select-String '\[BOUND\]') | Select-Object -Last 1
-    $onMonitor = $bound -and $bound.Line.Contains($want)
-    "bound monitor  : want $want, match=$onMonitor"
-    $pass = $clips.Count -ge 1 -and ($lines -match 'SAVE OK') -and $onMonitor
+$b = $screens[[math]::Min($finalIndex, $screens.Count - 1)].Bounds
+$want = "bounds=($($b.Left),$($b.Top))-($($b.Right),$($b.Bottom))"
+$bound = @($lines | Select-String '\[BOUND\]') | Select-Object -Last 1
+$onMonitor = $bound -and $bound.Line.Contains($want)
+$savedOk = $clipCount -ge 1 -and [bool]($lines -match 'SAVE OK')
+switch ($Scenario) {
+    'MissingMonitor' {
+        $pass = $dialogSeen -and $clipCount -eq 0
+    }
+    { $_ -like 'AutoClip*' } {
+        $init = $lines | Select-String "KillFeedSampler: Initialized for 'verifytest', region \((\d+),(\d+)\)" | Select-Object -Last 1
+        $captureWidth = [int]($lines | Select-String 'Final capture params: (\d+)x' | Select-Object -Last 1).Matches[0].Groups[1].Value
+        $wantX = [int][math]::Floor(0.4623 * $b.Width) - ($b.Width - $captureWidth) / 2
+        $warned = [bool]($lines -match "'verifytest' is on monitor")
+        $wantWarned = $foregroundScreen -ne $startIndex
+        "sampler region : want x=$wantX, got $(if ($init) { $init.Matches[0].Groups[1].Value } else { 'no init' })"
+        "monitor warning: want $wantWarned, got $warned"
+        $pass = $onMonitor -and $init -and [int]$init.Matches[0].Groups[1].Value -eq $wantX -and $warned -eq $wantWarned
+    }
+    'Renumbered' {
+        $savedIndex = Get-IniValue $iniAfter 'MonitorIndex'
+        "bound monitor  : want $want, match=$onMonitor; saved MonitorIndex=$savedIndex"
+        $pass = $savedOk -and $onMonitor -and $savedIndex -eq "$otherIndex"
+    }
+    default {
+        $savedId = [bool](Get-IniValue $iniAfter 'MonitorId')
+        "bound monitor  : want $want, match=$onMonitor; MonitorId saved=$savedId"
+        $pass = $savedOk -and $onMonitor -and $savedId
+    }
 }
 if ($pass) { 'RESULT: PASS'; exit 0 }
 'RESULT: FAIL'; exit 1
