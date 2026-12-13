@@ -351,6 +351,8 @@ void Logger_Log(const char* fmt, ...);
 #define AUDIO_EVICT_LOG_INTERVAL    500
 #define MAX_REALLOC_FAIL_LOGS       5
 #define EMERGENCY_KEEP_FRACTION     0.75f
+#define LOG_MAX_FILE_MB             50      // Debug log stops writing past this size
+#define LOG_RETENTION_DAYS          14      // Debug logs older than this are deleted at startup
 
 /* ============================================================================
  * BITRATE CALCULATION - Adaptive Quality Scaling

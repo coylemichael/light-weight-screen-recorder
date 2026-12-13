@@ -283,6 +283,8 @@ static DWORD WINAPI DumpWriterThread(LPVOID param) {
         fclose(logFile);
     }
     
+    SetEvent(g_dumpCompleteEvent);
+    
     // Show message to user
     char msg[512];
     snprintf(msg, sizeof(msg), 
@@ -294,7 +296,6 @@ static DWORD WINAPI DumpWriterThread(LPVOID param) {
         dumpPath);
     MessageBoxA(NULL, msg, "LWSR Crash", MB_ICONERROR | MB_OK | MB_SYSTEMMODAL);
     
-    SetEvent(g_dumpCompleteEvent);
     return 0;
 }
 
@@ -330,7 +331,10 @@ static void HandleCrash(EXCEPTION_POINTERS* exInfo, const char* reason) {
     if (dumpThread) {
         // Wait for dump to complete (with timeout to prevent infinite wait)
         if (g_dumpCompleteEvent) {
-            WaitForSingleObject(g_dumpCompleteEvent, 30000);
+            // Files are written; the thread now only waits for the user to close the crash dialog
+            if (WaitForSingleObject(g_dumpCompleteEvent, 30000) == WAIT_OBJECT_0) {
+                WaitForSingleObject(dumpThread, INFINITE);
+            }
         } else {
             // Fallback: event creation failed, wait on the thread itself
             WaitForSingleObject(dumpThread, 30000);

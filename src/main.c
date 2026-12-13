@@ -151,6 +151,32 @@ static HANDLE g_mutex = NULL;
  */
 static const char* const MUTEX_NAME = "LightweightScreenRecorderMutex";
 
+static void DeleteOldLogs(const char* debugFolder) {
+    char pattern[MAX_PATH];
+    char path[MAX_PATH];
+    snprintf(pattern, sizeof(pattern), "%s\\lwsr_log_*.txt", debugFolder);
+
+    FILETIME nowFt;
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER cutoff;
+    cutoff.LowPart = nowFt.dwLowDateTime;
+    cutoff.HighPart = nowFt.dwHighDateTime;
+    cutoff.QuadPart -= (ULONGLONG)LOG_RETENTION_DAYS * 24 * 60 * 60 * 10000000ULL;
+    FILETIME cutoffFt = { cutoff.LowPart, cutoff.HighPart };
+
+    WIN32_FIND_DATAA fd;
+    HANDLE find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (CompareFileTime(&fd.ftLastWriteTime, &cutoffFt) < 0) {
+            snprintf(path, sizeof(path), "%s\\%s", debugFolder, fd.cFileName);
+            DeleteFileA(path);
+        }
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+}
+
 int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
                    _In_ LPSTR lpCmdLine, _In_ int nCmdShow) {
     (void)hPrevInstance;
@@ -280,6 +306,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
             *lastSlash = '\0';
             snprintf(debugFolder, sizeof(debugFolder), "%s\\Debug", exePath);
             CreateDirectoryA(debugFolder, NULL);  // Create Debug folder if it doesn't exist
+            DeleteOldLogs(debugFolder);
 
             SYSTEMTIME st;
             GetLocalTime(&st);
