@@ -119,8 +119,7 @@ if "%BUILD_TYPE%"=="debug" (
         %LIBS% %RESOURCES%
 ) else (
     echo Building Lightweight Screen Recorder [RELEASE]...
-    REM /GS- disables stack buffer security checks for perf (no user-controlled input buffers)
-    cl.exe /nologo /O2 /GL /GS- /MD ^
+    cl.exe /nologo /O2 /GL /MD ^
         /W4 /WX /wd4201 ^
         /D "NDEBUG" /D "WIN32" /D "_WINDOWS" /D "_CRT_SECURE_NO_WARNINGS" /D "NVENCAPI=__stdcall" ^
         /Fe"bin\lwsr.exe" ^
@@ -134,6 +133,10 @@ if %ERRORLEVEL% neq 0 (
     echo Build failed!
     exit /b 1
 )
+
+REM Auto-clip loads profiles from bin\games and templates from bin\static
+xcopy /E /I /Y /Q games bin\games >nul
+xcopy /E /I /Y /Q static\marathon bin\static\marathon >nul
 
 REM Clean up intermediate files
 del bin\*.obj >nul 2>&1
