@@ -1697,25 +1697,29 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (g_config.replayEnabled) {
                 Logger_Log("Starting replay buffer (enabled in config)\n");
                 g_replayBuffer.autoClipWnd = hwnd;
-                BOOL started = ReplayBuffer_Start(&g_replayBuffer, &g_config);
-
-                /* Register F5 (or user-configured) global hotkey for replay
-                 * save. There is a brief gap between window-show and this
-                 * call where F5 is unbound; acceptable tradeoff for not
-                 * blocking the UI thread on NVENC warmup. */
-                if (started) {
-                    BOOL ok = RegisterHotKey(hwnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
-                    Logger_Log("RegisterHotKey(HOTKEY_REPLAY_SAVE, key=0x%02X): %s\n",
-                               g_config.replaySaveKey, ok ? "SUCCESS" : "FAILED");
-                    if (!ok) {
-                        Logger_Log("  GetLastError: %lu\n", GetLastError());
-                    }
-                } else {
+                if (!ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
                     Logger_Log("ReplayBuffer_Start failed during deferred init; replay hotkey not registered\n");
                 }
+                /* There is a brief gap between window-show and this call
+                 * where F5 is unbound; acceptable tradeoff for not blocking
+                 * the UI thread on NVENC warmup. */
+                SendMessage(hwnd, WM_SYNC_REPLAY_HOTKEY, 0, 0);
             }
 
             Logger_Log("WM_DEFERRED_INIT: complete\n");
+            return 0;
+        }
+
+        case WM_SYNC_REPLAY_HOTKEY: {
+            UnregisterHotKey(hwnd, HOTKEY_REPLAY_SAVE);
+            if (g_config.replayEnabled && g_replayBuffer.isBuffering) {
+                BOOL ok = RegisterHotKey(hwnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
+                Logger_Log("RegisterHotKey(HOTKEY_REPLAY_SAVE, key=0x%02X): %s\n",
+                           g_config.replaySaveKey, ok ? "SUCCESS" : "FAILED");
+                if (!ok) {
+                    Logger_Log("  GetLastError: %lu\n", GetLastError());
+                }
+            }
             return 0;
         }
 
@@ -2180,9 +2184,9 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (success) {
                 // Write marker sidecar file for replay if any markers exist
                 if (Markers_GetCount(&g_replayBuffer.markers) > 0 && g_replaySavePath[0]) {
-                    ULONGLONG bufferDurationMs = (ULONGLONG)g_config.replayDuration * 1000;
-                    ULONGLONG startMs = (g_replaySaveRequestMs > bufferDurationMs) 
-                                        ? (g_replaySaveRequestMs - bufferDurationMs) : 0;
+                    ULONGLONG clipMs = (ULONGLONG)lParam;
+                    ULONGLONG startMs = (g_replaySaveRequestMs > clipMs)
+                                        ? (g_replaySaveRequestMs - clipMs) : 0;
                     Markers_WriteSidecar(&g_replayBuffer.markers, g_replaySavePath,
                                         startMs, g_replaySaveRequestMs);
                 }
@@ -2218,6 +2222,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 Logger_Log("Auto-clip: buffer not ready, ignoring\n");
                 return 0;
             }
+            Markers_Add(&g_replayBuffer.markers, GetTickCount64());
             
             int delaySec = g_config.autoClipDelaySec;
             if (delaySec > 0) {
@@ -2256,8 +2261,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (started) {
                 Logger_Log("Auto-clip save started (source=auto-clip): %s\n", filename);
                 DebugConsole_Print("SAVING: %s\n", filename);
-                // Add marker for the kill event
-                Markers_Add(&g_replayBuffer.markers, GetTickCount64());
                 // Green border flash for auto-clip
                 Border_FlashColor(0, 255, 100);
             } else {
@@ -2410,35 +2413,6 @@ void UpdateReplayPreview(void) {
             }
             break;
         }
-        case MODE_AREA: {
-            // Show draggable area selector
-            // Check if saved area is valid, otherwise create a centered default
-            RECT areaRect = g_config.replayAreaRect;
-            int areaW = areaRect.right - areaRect.left;
-            int areaH = areaRect.bottom - areaRect.top;
-            
-            if (areaW < 100 || areaH < 100) {
-                // Invalid or first-time - create a 640x480 box centered on primary monitor
-                HMONITOR hMon = MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
-                MONITORINFO mi = { sizeof(mi) };
-                GetMonitorInfo(hMon, &mi);
-                int monW = mi.rcMonitor.right - mi.rcMonitor.left;
-                int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
-                int defaultW = 640;
-                int defaultH = 480;
-                areaRect.left = mi.rcMonitor.left + (monW - defaultW) / 2;
-                areaRect.top = mi.rcMonitor.top + (monH - defaultH) / 2;
-                areaRect.right = areaRect.left + defaultW;
-                areaRect.bottom = areaRect.top + defaultH;
-                g_config.replayAreaRect = areaRect;
-            }
-            
-            AreaSelector_Show(areaRect, TRUE);
-            break;
-        }
-        case MODE_WINDOW:
-            // No preview for window mode - user selects window separately
-            break;
         default:
             break;
     }

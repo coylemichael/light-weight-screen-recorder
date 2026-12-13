@@ -12,10 +12,11 @@ Needs two monitors and NVENC.
                             and warns only when the foreground window is on another monitor
   -Scenario AutoClipPrimary same on the primary monitor
   -Scenario RecordingLeak   a 20 s manual recording writes a file and does not grow process memory
+  -Scenario ToggleRace      change the monitor, untick Enable replay buffer at once; the buffer must stay off
 The AutoClip scenarios bind a test profile to whatever process is in the foreground, so they do not take focus.
 #>
 param(
-    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak')]
+    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak', 'ToggleRace')]
     [string]$Scenario = 'Startup',
     [string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe",
     [int]$WarmupSeconds = 8
@@ -44,7 +45,7 @@ public struct DISPLAY_DEVICE {
 }
 '@
 $WM_CLOSE = 0x10; $WM_COMMAND = 0x111; $CB_SETCURSEL = 0x14E; $CBN_SELCHANGE = 1
-$ID_BTN_SETTINGS = 1013; $ID_BTN_CLOSE = 1005; $ID_BTN_RECORD = 1015; $ID_CMB_REPLAY_SOURCE = 4002
+$ID_BTN_SETTINGS = 1013; $ID_BTN_CLOSE = 1005; $ID_BTN_RECORD = 1015; $ID_CMB_REPLAY_SOURCE = 4002; $ID_CHK_REPLAY_ENABLED = 4001; $BM_CLICK = 0xF5
 
 function Get-ProcessWindows([int]$processId) {
     $found = [System.Collections.Generic.List[IntPtr]]::new()
@@ -98,7 +99,7 @@ $startIndex = switch ($Scenario) {
     'MissingMonitor' { $screens.Count + 5 }
     default { $primaryIndex }
 }
-$finalIndex = switch ($Scenario) { { $_ -in 'SettingsSwitch', 'Renumbered' } { $otherIndex } default { $startIndex } }
+$finalIndex = switch ($Scenario) { { $_ -in 'SettingsSwitch', 'Renumbered', 'ToggleRace' } { $otherIndex } default { $startIndex } }
 $monitorId = if ($Scenario -eq 'Renumbered') { Get-MonitorId $screens[$otherIndex].DeviceName } else { '' }
 
 $ansi = [Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
@@ -151,7 +152,7 @@ try {
             $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_RECORD, [IntPtr]::Zero)
             Start-Sleep -Seconds 4
         }
-        'SettingsSwitch' {
+        { $_ -in 'SettingsSwitch', 'ToggleRace' } {
             $control = Find-WindowWithControl $proc.Id $ID_BTN_SETTINGS
             if (-not $control) { throw 'Control window not found.' }
             $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_SETTINGS, [IntPtr]::Zero)
@@ -161,6 +162,7 @@ try {
             $combo = [Native.U32]::GetDlgItem($settings, $ID_CMB_REPLAY_SOURCE)
             $null = [Native.U32]::SendMessage($combo, $CB_SETCURSEL, [IntPtr]$otherIndex, [IntPtr]::Zero)
             $null = [Native.U32]::SendMessage($settings, $WM_COMMAND, [IntPtr](($CBN_SELCHANGE -shl 16) -bor $ID_CMB_REPLAY_SOURCE), $combo)
+            if ($Scenario -eq 'ToggleRace') { $null = [Native.U32]::SendMessage([Native.U32]::GetDlgItem($settings, $ID_CHK_REPLAY_ENABLED), $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero) }
             Start-Sleep -Seconds $WarmupSeconds
         }
     }
@@ -199,6 +201,13 @@ $bound = @($lines | Select-String '\[BOUND\]') | Select-Object -Last 1
 $onMonitor = $bound -and $bound.Line.Contains($want)
 $savedOk = $clipCount -ge 1 -and [bool]($lines -match 'SAVE OK')
 switch ($Scenario) {
+    'ToggleRace' {
+        $toggle = ($lines | Select-String 'Replay enabled toggled: 1 -> 0' | Select-Object -Last 1).LineNumber
+        $startedAfter = @($lines | Select-String 'BufferThread started' | Where-Object LineNumber -gt $toggle).Count
+        $pressed = [bool]($lines -match 'HOTKEY_REPLAY_SAVE matched')
+        "toggle         : seen=$([bool]$toggle); buffer starts after untick=$startedAfter; F5 reached app=$pressed"
+        $pass = $toggle -and $startedAfter -eq 0 -and -not $pressed -and $clipCount -eq 0
+    }
     'RecordingLeak' {
         "recording      : file $clipMb MB, private memory grew $growthMb MB over 15 s"
         $violations = @($lines | Select-String 'thread ownership violation').Count

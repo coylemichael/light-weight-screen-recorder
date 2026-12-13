@@ -750,7 +750,6 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
 
 /**
  * Create VIDEO tab controls:
- * - Output Format dropdown
  * - Quality dropdown
  * - Frame Rate dropdown
  * - Replay Buffer: Enable, Source, Aspect, Duration, RAM, Hotkey
@@ -758,28 +757,6 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
 static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
     s_videoControlCount = 0;
     HWND ctl;
-    
-    /* Format label */
-    ctl = CreateWindowW(L"STATIC", L"Output Format",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y + 3, layout->labelW, 20, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    /* Format dropdown */
-    ctl = CreateWindowW(L"COMBOBOX", L"",
-        WS_CHILD | CBS_DROPDOWNLIST,
-        layout->controlX, layout->y, layout->controlW, 120, hwnd, (HMENU)ID_CMB_FORMAT, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"MP4 (H.264) - Best compatibility");
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"MP4 (H.265) - Smaller files, less compatible");
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"AVI - Legacy format");
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"WMV - Windows Media");
-    SendMessage(ctl, CB_SETCURSEL, g_config.outputFormat, 0);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    layout->y += layout->rowH;
     
     /* Quality label */
     ctl = CreateWindowW(L"STATIC", L"Quality",
@@ -889,21 +866,11 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
         }
         SendMessageW(cmbSource, CB_ADDSTRING, 0, (LPARAM)buf);
     }
-    SendMessageW(cmbSource, CB_ADDSTRING, 0, (LPARAM)L"Window (click to select)");
-    SendMessageW(cmbSource, CB_ADDSTRING, 0, (LPARAM)L"Custom Area");
     
-    int srcIdx = 0;
-    if (g_config.replayCaptureSource == MODE_MONITOR) {
-        int resolved = Capture_ResolveMonitor(g_config.replayMonitorId, sizeof(g_config.replayMonitorId),
-                                              g_config.replayMonitorIndex);
-        if (resolved >= 0) g_config.replayMonitorIndex = resolved;
-    }
-    switch (g_config.replayCaptureSource) {
-        case MODE_MONITOR: srcIdx = g_config.replayMonitorIndex; break;
-        case MODE_WINDOW:  srcIdx = monCount; break;
-        case MODE_AREA:    srcIdx = monCount + 1; break;
-    }
-    SendMessage(cmbSource, CB_SETCURSEL, srcIdx, 0);
+    int resolved = Capture_ResolveMonitor(g_config.replayMonitorId, sizeof(g_config.replayMonitorId),
+                                          g_config.replayMonitorIndex);
+    if (resolved >= 0) g_config.replayMonitorIndex = resolved;
+    SendMessage(cmbSource, CB_SETCURSEL, g_config.replayMonitorIndex, 0);
     layout->y += layout->rowH;
     
     /* Aspect Ratio label */
@@ -938,8 +905,6 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
         }
     }
     SendMessage(cmbAspect, CB_SETCURSEL, selectedComboIdx, 0);
-    BOOL enableAspect = (g_config.replayCaptureSource == MODE_MONITOR);
-    EnableWindow(cmbAspect, enableAspect);
     AddToSection(cmbAspect, s_videoControls, &s_videoControlCount);
     layout->y += layout->rowH;
     
@@ -1205,7 +1170,8 @@ static void CreateAudioSection(HWND hwnd, SettingsLayout* layout) {
  * actual Stop/Start runs on a worker thread so the UI does not stall (Stop can
  * block up to 5s waiting for the buffer thread to drain). */
 static int s_replayDurationAtOpen = -1;
-static LONG s_replayReloadInFlight = 0;
+/* Reload requests since the worker last caught up; nonzero means a worker is running. */
+static LONG s_replayReloadRequests = 0;
 
 typedef enum ReplayReloadReason {
     REPLAY_RELOAD_QUALITY,
@@ -1216,7 +1182,8 @@ typedef enum ReplayReloadReason {
     REPLAY_RELOAD_AUDIO_SOURCE2,
     REPLAY_RELOAD_AUDIO_SOURCE3,
     REPLAY_RELOAD_MONITOR,
-    REPLAY_RELOAD_ASPECT
+    REPLAY_RELOAD_ASPECT,
+    REPLAY_RELOAD_ENABLED
 } ReplayReloadReason;
 
 static const char* ReplayReloadReasonText(ReplayReloadReason reason) {
@@ -1230,38 +1197,41 @@ static const char* ReplayReloadReasonText(ReplayReloadReason reason) {
         case REPLAY_RELOAD_AUDIO_SOURCE3:    return "audio source 3";
         case REPLAY_RELOAD_MONITOR:          return "replay monitor";
         case REPLAY_RELOAD_ASPECT:           return "aspect ratio";
+        case REPLAY_RELOAD_ENABLED:          return "replay enable toggle";
         default:                             return "?";
     }
 }
 
 static DWORD WINAPI ReplayReloadWorker(LPVOID param) {
     (void)param;
-    Logger_Log("Replay reload worker: starting Stop/Start for duration=%ds\n",
-               g_config.replayDuration);
-    Logger_ResetHeartbeat(THREAD_BUFFER);
-    if (!ReplayBuffer_Stop(&g_replayBuffer)) {
-        Logger_Log("Replay reload worker: Stop timed out; refusing restart to avoid overlapping buffer threads\n");
-        InterlockedExchange(&s_replayReloadInFlight, 0);
-        return 1;
-    }
-    if (!ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
-        Logger_Log("Replay reload worker: Start failed after successful Stop\n");
-    }
+    LONG seen;
+    do {
+        seen = InterlockedCompareExchange(&s_replayReloadRequests, 0, 0);
+        Logger_Log("Replay reload worker: Stop, then Start if enabled=%d\n", g_config.replayEnabled);
+        Logger_ResetHeartbeat(THREAD_BUFFER);
+        if (!ReplayBuffer_Stop(&g_replayBuffer)) {
+            Logger_Log("Replay reload worker: Stop timed out; refusing restart to avoid overlapping buffer threads\n");
+            InterlockedExchange(&s_replayReloadRequests, 0);
+            break;
+        }
+        if (g_config.replayEnabled && !ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
+            Logger_Log("Replay reload worker: Start failed after successful Stop\n");
+        }
+    } while (InterlockedCompareExchange(&s_replayReloadRequests, 0, seen) != seen);
+    PostMessage(g_controlWnd, WM_SYNC_REPLAY_HOTKEY, 0, 0);
     Logger_Log("Replay reload worker: done\n");
-    InterlockedExchange(&s_replayReloadInFlight, 0);
     return 0;
 }
 
-/* Schedule an async replay buffer Stop/Start.
- * Used by FPS, audio source 1/2/3, and duration-on-close handlers.
+/* Schedule an async replay buffer Stop/Start. Every start and stop of the
+ * buffer from settings goes through here, so the worker is the only owner.
  * In-place Stop/Start on the UI thread races the buffer thread and leaks
  * the NVENC encoder when Stop times out (crash 2026-05-27).
- * The in-flight guard collapses rapid edits into one reload; the worker
- * re-reads g_config when it runs, so the final values win. */
+ * Requests during a run make the worker loop again; it re-reads g_config
+ * each pass, so the final values win. */
 static void ScheduleReplayReload(const char* reason) {
-    if (!g_config.replayEnabled || !g_replayBuffer.isBuffering) return;
-    if (InterlockedCompareExchange(&s_replayReloadInFlight, 1, 0) != 0) {
-        Logger_Log("ScheduleReplayReload(%s): reload already in flight, skipping\n",
+    if (InterlockedIncrement(&s_replayReloadRequests) != 1) {
+        Logger_Log("ScheduleReplayReload(%s): reload in flight, worker will run again\n",
                    reason ? reason : "?");
         return;
     }
@@ -1284,6 +1254,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     switch (msg) {
         case WM_CREATE: {
             s_replayDurationAtOpen = g_config.replayDuration;
+            s_waitingForHotkey = FALSE;
+            s_waitingForMarkerHotkey = FALSE;
             /* Create fonts (NULL-checked: GDI failures yield NULL handles that
              * silently no-op on WM_SETFONT — log so failures aren't invisible). */
             s_settingsFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1364,12 +1336,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         
         case WM_COMMAND: {
             switch (LOWORD(wParam)) {
-                case ID_CMB_FORMAT:
-                    if (HIWORD(wParam) == CBN_SELCHANGE) {
-                        g_config.outputFormat = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_FORMAT), CB_GETCURSEL, 0, 0);
-                    }
-                    break;
-                    
                 case ID_CMB_QUALITY:
                     if (HIWORD(wParam) == CBN_SELCHANGE) {
                         int newQuality = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_QUALITY), CB_GETCURSEL, 0, 0);
@@ -1422,21 +1388,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     BOOL wasEnabled = g_config.replayEnabled;
                     g_config.replayEnabled = IsDlgButtonChecked(hwnd, ID_CHK_REPLAY_ENABLED) == BST_CHECKED;
                     Logger_Log("Replay enabled toggled: %d -> %d\n", wasEnabled, g_config.replayEnabled);
-                    
-                    if (g_config.replayEnabled && !wasEnabled) {
-                        Logger_Log("Starting replay buffer from settings\n");
-                        if (ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
-                            BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
-                            Logger_Log("RegisterHotKey from settings: %s (key=0x%02X)\n", ok ? "OK" : "FAILED", g_config.replaySaveKey);
-                        } else {
-                            Logger_Log("ReplayBuffer_Start from settings failed\n");
-                        }
-                    } else if (!g_config.replayEnabled && wasEnabled) {
-                        Logger_Log("Stopping replay buffer from settings\n");
-                        UnregisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE);
-                        if (!ReplayBuffer_Stop(&g_replayBuffer)) {
-                            Logger_Log("ReplayBuffer_Stop from settings timed out; buffer remains active\n");
-                        }
+                    if (g_config.replayEnabled != wasEnabled) {
+                        ScheduleReplayPipelineReload(REPLAY_RELOAD_ENABLED);
                     }
                     break;
                 }
@@ -1444,29 +1397,17 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 case ID_CMB_REPLAY_SOURCE:
                     if (HIWORD(wParam) == CBN_SELCHANGE) {
                         int sel = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_SOURCE), CB_GETCURSEL, 0, 0);
-                        int monCount = GetSystemMetrics(SM_CMONITORS);
                         int oldMonitor = g_config.replayMonitorIndex;
                         char oldMonitorId[sizeof(g_config.replayMonitorId)];
                         strcpy_s(oldMonitorId, sizeof(oldMonitorId), g_config.replayMonitorId);
                         
-                        if (sel < monCount) {
-                            g_config.replayCaptureSource = MODE_MONITOR;
-                            g_config.replayMonitorIndex = sel;
-                            g_config.replayMonitorId[0] = '\0';
-                            Capture_ResolveMonitor(g_config.replayMonitorId, sizeof(g_config.replayMonitorId), sel);
-                        } else if (sel == monCount) {
-                            g_config.replayCaptureSource = MODE_WINDOW;
-                        } else {
-                            g_config.replayCaptureSource = MODE_AREA;
-                        }
-                        
-                        BOOL enableAspect = (g_config.replayCaptureSource == MODE_MONITOR);
-                        EnableWindow(GetDlgItem(hwnd, ID_CMB_REPLAY_ASPECT), enableAspect);
+                        g_config.replayMonitorIndex = sel;
+                        g_config.replayMonitorId[0] = '\0';
+                        Capture_ResolveMonitor(g_config.replayMonitorId, sizeof(g_config.replayMonitorId), sel);
                         UpdateReplayPreview();
                         
-                        if (g_config.replayCaptureSource == MODE_MONITOR &&
-                            (g_config.replayMonitorIndex != oldMonitor ||
-                             strcmp(g_config.replayMonitorId, oldMonitorId) != 0)) {
+                        if (g_config.replayMonitorIndex != oldMonitor ||
+                            strcmp(g_config.replayMonitorId, oldMonitorId) != 0) {
                             ScheduleReplayPipelineReload(REPLAY_RELOAD_MONITOR);
                         }
                     }
@@ -1636,70 +1577,62 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     break;
                 
                 case ID_CMB_AUDIO_SOURCE1:
-                    if (HIWORD(wParam) == CBN_SELCHANGE) {
-                        int idx = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_AUDIO_SOURCE1), CB_GETCURSEL, 0, 0);
-                        char* deviceId = (char*)SendMessage(GetDlgItem(hwnd, ID_CMB_AUDIO_SOURCE1), CB_GETITEMDATA, idx, 0);
-                        if (deviceId && deviceId != (char*)CB_ERR) {
-                            strncpy(g_config.audioSource1, deviceId, sizeof(g_config.audioSource1) - 1);
-                            g_config.audioSource1[sizeof(g_config.audioSource1) - 1] = '\0';
-                        } else {
-                            g_config.audioSource1[0] = '\0';
-                        }
-                        ScheduleReplayPipelineReload(REPLAY_RELOAD_AUDIO_SOURCE1);
-                    }
-                    break;
-                    
                 case ID_CMB_AUDIO_SOURCE2:
-                    if (HIWORD(wParam) == CBN_SELCHANGE) {
-                        int idx = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_AUDIO_SOURCE2), CB_GETCURSEL, 0, 0);
-                        char* deviceId = (char*)SendMessage(GetDlgItem(hwnd, ID_CMB_AUDIO_SOURCE2), CB_GETITEMDATA, idx, 0);
-                        if (deviceId && deviceId != (char*)CB_ERR) {
-                            strncpy(g_config.audioSource2, deviceId, sizeof(g_config.audioSource2) - 1);
-                            g_config.audioSource2[sizeof(g_config.audioSource2) - 1] = '\0';
-                        } else {
-                            g_config.audioSource2[0] = '\0';
-                        }
-                        ScheduleReplayPipelineReload(REPLAY_RELOAD_AUDIO_SOURCE2);
-                    }
-                    break;
-                    
                 case ID_CMB_AUDIO_SOURCE3:
                     if (HIWORD(wParam) == CBN_SELCHANGE) {
-                        int idx = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_AUDIO_SOURCE3), CB_GETCURSEL, 0, 0);
-                        char* deviceId = (char*)SendMessage(GetDlgItem(hwnd, ID_CMB_AUDIO_SOURCE3), CB_GETITEMDATA, idx, 0);
-                        if (deviceId && deviceId != (char*)CB_ERR) {
-                            strncpy(g_config.audioSource3, deviceId, sizeof(g_config.audioSource3) - 1);
-                            g_config.audioSource3[sizeof(g_config.audioSource3) - 1] = '\0';
-                        } else {
-                            g_config.audioSource3[0] = '\0';
+                        int src = LOWORD(wParam) - ID_CMB_AUDIO_SOURCE1;
+                        char* const cfgIds[] = { g_config.audioSource1, g_config.audioSource2, g_config.audioSource3 };
+                        char* cfgId = cfgIds[src];
+                        HWND combo = (HWND)lParam;
+                        int idx = (int)SendMessage(combo, CB_GETCURSEL, 0, 0);
+                        char* deviceId = (char*)SendMessage(combo, CB_GETITEMDATA, idx, 0);
+                        if (deviceId == (char*)CB_ERR) deviceId = NULL;
+                        if (!deviceId && idx != 0) {
+                            /* Separator row: put back the row matching the current source. */
+                            int count = (int)SendMessage(combo, CB_GETCOUNT, 0, 0);
+                            int prev = 0;
+                            for (int i = 1; i < count; i++) {
+                                char* id = (char*)SendMessage(combo, CB_GETITEMDATA, i, 0);
+                                if (id && id != (char*)CB_ERR && strcmp(id, cfgId) == 0) { prev = i; break; }
+                            }
+                            SendMessage(combo, CB_SETCURSEL, prev, 0);
+                            break;
                         }
-                        ScheduleReplayPipelineReload(REPLAY_RELOAD_AUDIO_SOURCE3);
+                        strncpy(cfgId, deviceId ? deviceId : "", sizeof(g_config.audioSource1) - 1);
+                        cfgId[sizeof(g_config.audioSource1) - 1] = '\0';
+                        ScheduleReplayPipelineReload((ReplayReloadReason)(REPLAY_RELOAD_AUDIO_SOURCE1 + src));
                     }
                     break;
                 
-                /* Volume edit boxes - sync to slider on focus loss */
+                /* Value edit boxes - sync to slider on focus loss */
                 case ID_LBL_AUDIO_VOL1:
                 case ID_LBL_AUDIO_VOL2:
                 case ID_LBL_AUDIO_VOL3:
+                case ID_LBL_AUTOCLIP_COOLDOWN:
+                case ID_LBL_AUTOCLIP_DELAY:
                     if (HIWORD(wParam) == EN_KILLFOCUS) {
                         int ctrlId = LOWORD(wParam);
                         char buf[16];
                         GetWindowTextA(GetDlgItem(hwnd, ctrlId), buf, sizeof(buf));
                         int val = atoi(buf);
                         
-                        if (val < 0) val = 0;
-                        if (val > AUDIO_VOLUME_MAX) val = AUDIO_VOLUME_MAX;
-                        
-                        if (ctrlId == ID_LBL_AUDIO_VOL1) {
-                            g_config.audioVolume1 = val;
-                            SendMessage(GetDlgItem(hwnd, ID_SLD_AUDIO_VOLUME1), TBM_SETPOS, TRUE, val);
-                        } else if (ctrlId == ID_LBL_AUDIO_VOL2) {
-                            g_config.audioVolume2 = val;
-                            SendMessage(GetDlgItem(hwnd, ID_SLD_AUDIO_VOLUME2), TBM_SETPOS, TRUE, val);
-                        } else if (ctrlId == ID_LBL_AUDIO_VOL3) {
-                            g_config.audioVolume3 = val;
-                            SendMessage(GetDlgItem(hwnd, ID_SLD_AUDIO_VOLUME3), TBM_SETPOS, TRUE, val);
+                        int sliderId;
+                        int* target;
+                        switch (ctrlId) {
+                            case ID_LBL_AUDIO_VOL1:        sliderId = ID_SLD_AUDIO_VOLUME1;     target = &g_config.audioVolume1; break;
+                            case ID_LBL_AUDIO_VOL2:        sliderId = ID_SLD_AUDIO_VOLUME2;     target = &g_config.audioVolume2; break;
+                            case ID_LBL_AUDIO_VOL3:        sliderId = ID_SLD_AUDIO_VOLUME3;     target = &g_config.audioVolume3; break;
+                            case ID_LBL_AUTOCLIP_COOLDOWN: sliderId = ID_SLD_AUTOCLIP_COOLDOWN; target = &g_config.autoClipCooldownSec; break;
+                            default:                       sliderId = ID_SLD_AUTOCLIP_DELAY;    target = &g_config.autoClipDelaySec; break;
                         }
+                        HWND slider = GetDlgItem(hwnd, sliderId);
+                        int lo = (int)SendMessage(slider, TBM_GETRANGEMIN, 0, 0);
+                        int hi = (int)SendMessage(slider, TBM_GETRANGEMAX, 0, 0);
+                        if (val < lo) val = lo;
+                        if (val > hi) val = hi;
+                        
+                        *target = val;
+                        SendMessage(slider, TBM_SETPOS, TRUE, val);
                         
                         snprintf(buf, sizeof(buf), "%d", val);
                         SetWindowTextA(GetDlgItem(hwnd, ctrlId), buf);

@@ -11,7 +11,7 @@
  *
  * SETTINGS_HEIGHT budget (re-measured 2026-05-28):
  *   General tab content stack ends ~y=420 (tallest tab).
- *   Video tab content stack ends ~y=360.
+ *   Video tab content stack ends ~y=328 (one 32px row less since Output Format was removed).
  *   Add WS_BORDER non-client (~24) + safety (~10) → ~454.
  *   Current value of 600 leaves ~146px headroom.
  *   IF YOU ADD CONTROLS TO ANY TAB: re-measure layout->y after the last
@@ -24,12 +24,11 @@
 typedef enum {
     SETTINGS_TAB_GENERAL  = 0,   /* Capture options, time limit, save path, debug */
     SETTINGS_TAB_AUDIO    = 1,   /* Enable, 3 sources with volume sliders */
-    SETTINGS_TAB_VIDEO    = 2,   /* Format, Quality, FPS, Replay buffer settings */
+    SETTINGS_TAB_VIDEO    = 2,   /* Quality, FPS, Replay buffer settings */
     SETTINGS_TAB_AUTOCLIP = 3    /* Kill feed instant clipping */
 } SettingsTab;
 
-/* Settings window control IDs - Format/Quality */
-#define ID_CMB_FORMAT      1009
+/* Settings window control IDs - Quality */
 #define ID_CMB_QUALITY     1010
 
 /* Settings window control IDs - Capture options */

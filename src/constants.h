@@ -452,10 +452,17 @@ void Logger_Log(const char* fmt, ...);
  * wParam = ReplayFailure, lParam = 0. */
 #define WM_REPLAY_BUFFER_FAILED     (WM_USER + 10)
 
+/* Posted by the settings replay reload worker when it finishes. The control
+ * window registers HOTKEY_REPLAY_SAVE iff replay is enabled and buffering;
+ * RegisterHotKey must run on the thread that owns the window. */
+#define WM_SYNC_REPLAY_HOTKEY       (WM_USER + 11)
+
 /* System tray callback message. Posted to the control window by Shell_NotifyIconA. */
 #define WM_TRAYICON                 (WM_USER + 100)
 
-/* Async replay save completion notification. wParam = success (BOOL), lParam = 0. */
+/* Async replay save completion notification. wParam = success (BOOL),
+ * lParam = saved clip duration in ms (0 when the save failed). Also used for
+ * WM_AUTOCLIP_SAVE_COMPLETE. */
 #define WM_REPLAY_SAVE_COMPLETE     (WM_USER + 200)
 
 /* Legacy single-instance stop signal handled by overlay.c. */

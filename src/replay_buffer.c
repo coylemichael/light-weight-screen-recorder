@@ -1034,11 +1034,13 @@ static void AlignAudioToVideoWindow(MuxerAudioSample* audio, int* audioCount,
  * @param state      Replay buffer state with output path
  * @param video      Video state with sample buffer
  * @param audio      Audio state with samples
+ * @param clipMs     Receives the saved clip duration in ms (0 on failure)
  * @return TRUE if save succeeded
  */
 static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video, 
-                               ReplayAudioState* audio) {
+                               ReplayAudioState* audio, ULONGLONG* clipMs) {
     BOOL ok = FALSE;
+    *clipMs = 0;
     MuxerAudioSample* audioCopy = NULL;
     int audioCount = 0;
     
@@ -1129,6 +1131,7 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
     }
     
     ReplayLog("SAVE %s\n", ok ? "OK" : "FAILED");
+    if (ok) *clipMs = (ULONGLONG)(videoDuration / 10000);
     return ok;
 }
 
@@ -1510,7 +1513,7 @@ static void BufferThread_FeedAutoClipSampler(CaptureState* capture,
 
 /* Every accepted save request ends here. The UI clears its in-flight flag only
  * on the posted message, so a request that skips it blocks all later saves. */
-static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk) {
+static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULONGLONG clipMs) {
     InterlockedExchange(&state->saveSuccess, saveOk);
 
     /* Snapshot notification target before signaling/clearing so a fast
@@ -1524,7 +1527,7 @@ static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk) {
     SetEvent(state->hSaveCompleteEvent);
 
     if (notifyWnd && notifyMsg) {
-        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, 0);
+        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)clipMs);
         ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
                   (void*)notifyWnd, notifyMsg, saveOk);
     }
@@ -1545,7 +1548,7 @@ static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
     }
     if (stabilizeWait == WAIT_OBJECT_0 + 1) {
         ReplayLog("Save requested during reinit - rejecting (access lost)\n");
-        BufferThread_CompleteSave(state, FALSE);
+        BufferThread_CompleteSave(state, FALSE, 0);
     }
 
     if (Capture_ReinitDuplication(capture)) {
@@ -1760,7 +1763,9 @@ static BufferThreadEventResult BufferThread_HandleLoopEvents(ReplayBufferState* 
         ReplayLog("  Actual capture rate: %.2f fps (target: %d fps)\n", actualFPS, fps);
         ReplayLog("  Output path: %s\n", state->savePath);
 
-        BufferThread_CompleteSave(state, HandleSaveRequest(state, video, audio));
+        ULONGLONG clipMs;
+        BOOL saveOk = HandleSaveRequest(state, video, audio, &clipMs);
+        BufferThread_CompleteSave(state, saveOk, clipMs);
         return BUFFER_THREAD_EVENT_SAVE_HANDLED;
     }
 
