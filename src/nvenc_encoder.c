@@ -564,6 +564,10 @@ void NVENCEncoder_SetCallback(NVENCEncoder* enc, EncodedFrameCallback callback, 
     enc->callbackUserData = userData;
 }
 
+void NVENCEncoder_AdoptCurrentThread(NVENCEncoder* enc) {
+    if (enc) enc->ownerThreadId = GetCurrentThreadId();
+}
+
 // Copy frame to CUDA surface (from OBS copy_frame)
 static BOOL copy_frame(NVENCEncoder* enc, BYTE* data[2], int linesize[2], CudaSurface* surf) {
     size_t height = enc->height;
@@ -706,6 +710,13 @@ int NVENCEncoder_SubmitFrame(NVENCEncoder* enc, BYTE* data[2], int linesize[2], 
                 enc->maxFrameSize = lock.bitstreamSizeInBytes;
             
             enc->frameCallback(&frame, enc->callbackUserData);
+        } else {
+            NvLog("NVENC: frame buffer malloc failed (%lu bytes)\n",
+                  (unsigned long)lock.bitstreamSizeInBytes);
+            enc->fn.nvEncUnlockBitstream(enc->encoder, bs);
+            enc->fn.nvEncUnmapInputResource(enc->encoder, surf->mapped_res);
+            surf->mapped_res = NULL;
+            return 0;
         }
     }
     

@@ -11,10 +11,11 @@ Needs two monitors and NVENC.
   -Scenario AutoClipRegion  auto-clip sampler attaches on a non-primary monitor with the right scan region,
                             and warns only when the foreground window is on another monitor
   -Scenario AutoClipPrimary same on the primary monitor
+  -Scenario RecordingLeak   a 20 s manual recording writes a file and does not grow process memory
 The AutoClip scenarios bind a test profile to whatever process is in the foreground, so they do not take focus.
 #>
 param(
-    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary')]
+    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak')]
     [string]$Scenario = 'Startup',
     [string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe",
     [int]$WarmupSeconds = 8
@@ -43,7 +44,7 @@ public struct DISPLAY_DEVICE {
 }
 '@
 $WM_CLOSE = 0x10; $WM_COMMAND = 0x111; $CB_SETCURSEL = 0x14E; $CBN_SELCHANGE = 1
-$ID_BTN_SETTINGS = 1013; $ID_BTN_CLOSE = 1005; $ID_CMB_REPLAY_SOURCE = 4002
+$ID_BTN_SETTINGS = 1013; $ID_BTN_CLOSE = 1005; $ID_BTN_RECORD = 1015; $ID_CMB_REPLAY_SOURCE = 4002
 
 function Get-ProcessWindows([int]$processId) {
     $found = [System.Collections.Generic.List[IntPtr]]::new()
@@ -105,17 +106,18 @@ $null = New-Item -ItemType Directory -Force $saveDir
 $profileIni = Join-Path $bin 'games\verifytest.ini'
 $backup = "$ini.verify-backup"
 Copy-Item $ini $backup -Force
-$proc = $null; $foregroundScreen = -1; $dialogSeen = $false; $iniAfter = ''
+$proc = $null; $foregroundScreen = -1; $dialogSeen = $false; $iniAfter = ''; $growthMb = -1
 try {
     $text = Get-Content $ini -Raw
     $saveKey = [int](Get-IniValue $text 'SaveKey')
-    $text = Set-IniValue $text 'ReplayBuffer' 'Enabled' '1'
+    $text = Set-IniValue $text 'ReplayBuffer' 'Enabled' ([int]($Scenario -ne 'RecordingLeak'))
     $text = Set-IniValue $text 'ReplayBuffer' 'CaptureSource' '3'
     $text = Set-IniValue $text 'ReplayBuffer' 'MonitorIndex' $startIndex
     $text = Set-IniValue $text 'ReplayBuffer' 'MonitorId' $monitorId
     $text = Set-IniValue $text 'ReplayBuffer' 'Duration' '10'
     $text = Set-IniValue $text 'Recording' 'SavePath' $saveDir
     $text = Set-IniValue $text 'Debug' 'Logging' '1'
+    $text = Set-IniValue $text 'Recording' 'MaxSeconds' '0'
     $text = Set-IniValue $text 'AutoClip' 'Enabled' ([int]($Scenario -like 'AutoClip*'))
     if ($Scenario -like 'AutoClip*') {
         $fg = [Native.U32]::GetForegroundWindow()
@@ -137,6 +139,17 @@ try {
     }
 
     switch ($Scenario) {
+        'RecordingLeak' {
+            $control = Find-WindowWithControl $proc.Id $ID_BTN_RECORD
+            if (-not $control) { throw 'Control window not found.' }
+            $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_RECORD, [IntPtr]::Zero)
+            Start-Sleep -Seconds 5
+            $proc.Refresh(); $before = $proc.PrivateMemorySize64
+            Start-Sleep -Seconds 15
+            $proc.Refresh(); $growthMb = [int](($proc.PrivateMemorySize64 - $before) / 1MB)
+            $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_RECORD, [IntPtr]::Zero)
+            Start-Sleep -Seconds 4
+        }
         'SettingsSwitch' {
             $control = Find-WindowWithControl $proc.Id $ID_BTN_SETTINGS
             if (-not $control) { throw 'Control window not found.' }
@@ -150,8 +163,7 @@ try {
             Start-Sleep -Seconds $WarmupSeconds
         }
     }
-    Send-Key $saveKey
-    Start-Sleep -Seconds 6
+    if ($Scenario -ne 'RecordingLeak') { Send-Key $saveKey; Start-Sleep -Seconds 6 }
 } finally {
     if ($proc -and -not $proc.HasExited) {
         $control = Find-WindowWithControl $proc.Id $ID_BTN_CLOSE
@@ -168,7 +180,9 @@ $log = Get-ChildItem (Join-Path $bin 'Debug') -Filter 'lwsr_log_*.txt' |
     Where-Object LastWriteTime -ge $started | Sort-Object LastWriteTime | Select-Object -Last 1
 if (-not $log) { throw 'No log written by this run.' }
 $lines = Get-Content $log.FullName
-$clipCount = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4').Count
+$clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4')
+$clipCount = $clips.Count
+$clipMb = [int](($clips | Measure-Object Length -Sum).Sum / 1MB)
 Remove-Item $saveDir -Recurse -Force
 
 "scenario       : $Scenario (start index $startIndex, expected final index $finalIndex)"
@@ -184,6 +198,13 @@ $bound = @($lines | Select-String '\[BOUND\]') | Select-Object -Last 1
 $onMonitor = $bound -and $bound.Line.Contains($want)
 $savedOk = $clipCount -ge 1 -and [bool]($lines -match 'SAVE OK')
 switch ($Scenario) {
+    'RecordingLeak' {
+        "recording      : file $clipMb MB, private memory grew $growthMb MB over 15 s"
+        $violations = @($lines | Select-String 'thread ownership violation').Count
+        $stopTimedOut = [bool]($lines -match 'Thread did not exit')
+        "recording stop : timed out=$stopTimedOut; NVENC ownership violations=$violations"
+        $pass = $clipCount -eq 1 -and $clipMb -ge 1 -and $growthMb -lt 50 -and -not $stopTimedOut -and $violations -eq 0
+    }
     'MissingMonitor' {
         $pass = $dialogSeen -and $clipCount -eq 0
     }

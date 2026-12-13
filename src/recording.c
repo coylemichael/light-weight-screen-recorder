@@ -15,6 +15,7 @@
 #include "recording.h"
 #include "replay_buffer.h"
 #include "mem_utils.h"
+#include "leak_tracker.h"
 #include "logger.h"
 
 #pragma comment(lib, "winmm.lib")
@@ -214,7 +215,7 @@ cleanup:
     if (gpuConverterInit) {
         GPUConverter_Shutdown(&state->gpuConverter);
     }
-    InterlockedExchange(&state->state, RECORDING_STATE_ERROR);
+    InterlockedExchange(&state->state, RECORDING_STATE_IDLE);
     return success;
 }
 
@@ -238,7 +239,11 @@ void Recording_Stop(RecordingState* state) {
     if (state->thread) {
         DWORD waitResult = WaitForSingleObject(state->thread, 10000);
         if (waitResult == WAIT_TIMEOUT) {
-            RecLog("Recording_Stop: Thread did not exit in 10 seconds\n");
+            /* The thread still uses the encoder, converter and muxer, so leak
+             * them and stay in ERROR rather than free memory under it. */
+            RecLog("Recording_Stop: Thread did not exit in 10 seconds, leaving pipeline in place\n");
+            InterlockedExchange(&state->state, RECORDING_STATE_ERROR);
+            return;
         }
         SAFE_CLOSE_HANDLE(state->thread);
     }
@@ -246,6 +251,7 @@ void Recording_Stop(RecordingState* state) {
     // Destroy NVENC encoder (sync mode + frameIntervalP=1 has no queued
     // frames to drain; Destroy sends EOS internally).
     if (state->encoder) {
+        NVENCEncoder_AdoptCurrentThread(state->encoder);
         NVENCEncoder_Destroy(state->encoder);
         state->encoder = NULL;
     }
@@ -293,6 +299,8 @@ RecordingStateEnum Recording_GetState(RecordingState* state) {
 void Recording_Shutdown(RecordingState* state) {
     if (!state) return;
     Recording_Stop(state);
+    /* A hung recording thread still reads this state and its event. */
+    if (Recording_GetState(state) == RECORDING_STATE_ERROR) return;
     SAFE_CLOSE_HANDLE(state->hStopEvent);
     ZeroMemory(state, sizeof(RecordingState));
 }
@@ -303,19 +311,25 @@ void Recording_Shutdown(RecordingState* state) {
  */
 static void EncoderCallback(EncodedFrame* frame, void* userData) {
     RecordingEncoderContext* ctx = (RecordingEncoderContext*)userData;
-    if (!frame || !frame->data || !ctx || !ctx->muxer) return;
+    if (!frame || !frame->data) return;
 
-    MuxerSample sample = {
-        .data = frame->data,
-        .size = frame->size,
-        .timestamp = frame->timestamp,
-        .duration = ctx->frameDuration,
-        .isKeyframe = frame->isKeyframe
-    };
+    if (ctx && ctx->muxer) {
+        MuxerSample sample = {
+            .data = frame->data,
+            .size = frame->size,
+            .timestamp = frame->timestamp,
+            .duration = ctx->frameDuration,
+            .isKeyframe = frame->isKeyframe
+        };
 
-    if (StreamingMuxer_WriteVideo(ctx->muxer, &sample)) {
-        InterlockedIncrement(ctx->framesEncoded);
+        if (StreamingMuxer_WriteVideo(ctx->muxer, &sample)) {
+            InterlockedIncrement(ctx->framesEncoded);
+        }
     }
+
+    free(frame->data);
+    frame->data = NULL;
+    LEAK_TRACK_NVENC_FRAME_FREE();
 }
 
 /*
@@ -328,6 +342,8 @@ static void EncoderCallback(EncodedFrame* frame, void* userData) {
  */
 static DWORD WINAPI RecordingThread(LPVOID param) {
     RecordingState* state = (RecordingState*)param;
+
+    NVENCEncoder_AdoptCurrentThread(state->encoder);
 
     // Request high-resolution timer (1ms instead of 15.6ms)
     timeBeginPeriod(1);
@@ -345,6 +361,7 @@ static DWORD WINAPI RecordingThread(LPVOID param) {
     LONGLONG frameInterval = (LONGLONG)MF_UNITS_PER_SECOND / fps;
 
     UINT64 frameCount = 0;
+    int failedFrames = 0;
 
     RecLog("RecordingThread: Started (fps=%d, interval=%.2fms)\n", fps, frameIntervalMs);
 
@@ -358,25 +375,19 @@ static DWORD WINAPI RecordingThread(LPVOID param) {
             /* Synthetic CFR timestamp: monotonic by construction. */
             LONGLONG timestamp = (LONGLONG)frameCount * frameInterval;
 
-            // Capture frame as GPU texture (stays on GPU)
+            // Capture frame as GPU texture (stays on GPU), convert BGRA to
+            // NV12 on GPU, then submit to NVENC (callback writes to muxer)
             ID3D11Texture2D* bgraTexture = Capture_GetFrameTexture(state->capture, NULL);
+            ID3D11Texture2D* nv12Texture = bgraTexture
+                ? GPUConverter_Convert(&state->gpuConverter, bgraTexture) : NULL;
 
-            if (bgraTexture) {
-                // Convert BGRA to NV12 on GPU
-                ID3D11Texture2D* nv12Texture = GPUConverter_Convert(&state->gpuConverter, bgraTexture);
-
-                if (nv12Texture) {
-                    // Submit to NVENC (async - callback will write to muxer)
-                    int result = NVENCEncoder_SubmitTexture(state->encoder, nv12Texture, timestamp);
-
-                    if (result == 1) {
-                        InterlockedIncrement(&state->framesCaptured);
-                    } else if (result == -1) {
-                        // Device lost - exit
-                        RecLog("RecordingThread: NVENC device lost, exiting\n");
-                        break;
-                    }
-                }
+            if (nv12Texture &&
+                NVENCEncoder_SubmitTexture(state->encoder, nv12Texture, timestamp) == 1) {
+                InterlockedIncrement(&state->framesCaptured);
+                failedFrames = 0;
+            } else if (++failedFrames >= 300) {
+                RecLog("RecordingThread: %d consecutive frames failed, exiting\n", failedFrames);
+                break;
             }
 
             frameCount++;
