@@ -10,7 +10,7 @@ Lightweight screen recorder for Windows with instant replay and audio capture. B
 
 ## Quick Start
 
-1. Download the [latest release](https://github.com/coylemichael/light-weight-screen-recorder/releases/latest) and run `lwsr.exe`
+1. Download the [latest release](https://github.com/coylemichael/light-weight-screen-recorder/releases/latest) and run `lwsr.exe`. For auto-clip, download `lwsr.zip` instead and extract it; it adds the game profiles and templates.
 2. Configure settings via the gear icon
 
 **To record:** Select capture mode → hit record → stop when done

@@ -46,3 +46,6 @@ research/
 docs/reference/
 docs/rules/
 docs/tracking/
+
+# Graphify output (regenerate with /graphify)
+graphify-out/

@@ -686,26 +686,8 @@ int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, Qualit
     LWSR_ASSERT(h > 0);
     LWSR_ASSERT(fps > 0);
     
-    /* Get base bitrate from quality preset (same as encoder) */
-    float baseMbps;
-    switch (quality) {
-        case QUALITY_LOW:      baseMbps = BITRATE_LOW_MBPS;      break;
-        case QUALITY_MEDIUM:   baseMbps = BITRATE_MEDIUM_MBPS;   break;
-        case QUALITY_HIGH:     baseMbps = BITRATE_HIGH_MBPS;     break;
-        case QUALITY_LOSSLESS: baseMbps = BITRATE_LOSSLESS_MBPS; break;
-        default:               baseMbps = BITRATE_MEDIUM_MBPS;   break;
-    }
-    
-    float megapixels = (float)((size_t)w * (size_t)h) / 1000000.0f;
-    float resScale = megapixels / 3.7f;
-    if (resScale < 0.5f) resScale = 0.5f;
-    if (resScale > 2.5f) resScale = 2.5f;
-    float fpsScale = (float)fps / 60.0f;
-    if (fpsScale < 0.5f) fpsScale = 0.5f;
-    if (fpsScale > 4.0f) fpsScale = 4.0f;  // Support up to 240fps
-    
-    float mbps = baseMbps * resScale * fpsScale;
-    float totalMB = (mbps * durationSec) / 8.0f;
+    double mbps = Util_CalculateBitrate(w, h, fps, quality) / 1000000.0;
+    double totalMB = (mbps * durationSec) / 8.0;
     
     return (int)totalMB;
 }
