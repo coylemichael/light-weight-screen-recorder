@@ -830,11 +830,23 @@ static void MixAudioSamples(
 }
 
 /*
+ * Time of the byte at stream position pos in a wall-clock-paced output ring.
+ * Split divide: pos * 10000000 overflows LONGLONG after about 55 days.
+ */
+static LONGLONG RingPosToHns(LONGLONG anchorHns, LONGLONG pos) {
+    return anchorHns + (pos / AUDIO_BYTES_PER_SEC) * 10000000
+                     + (pos % AUDIO_BYTES_PER_SEC) * 10000000 / AUDIO_BYTES_PER_SEC;
+}
+
+/*
  * Write mixed audio chunk to the context's ring buffer.
  * Drops oldest data if buffer is full.
  */
 static void WriteMixedToBuffer(AudioCaptureContext* ctx, BYTE* mixChunk, int bytesToMix) {
     EnterCriticalSection(&ctx->mixLock);
+    
+    if (ctx->mixBytesWritten == 0) ctx->mixAnchorHns = AudioCapture_GetTimestamp(ctx);
+    ctx->mixBytesWritten += bytesToMix;
     
     int spaceAvailable = ctx->mixBufferSize - ctx->mixBufferAvailable;
     if (bytesToMix > spaceAvailable) {
@@ -883,6 +895,8 @@ static void WriteMixedToSourceBuffer(
     }
 
     EnterCriticalSection(&ctx->sourceOutLocks[sourceIndex]);
+    if (ctx->sourceOutBytesWritten[sourceIndex] == 0) ctx->sourceOutAnchorHns[sourceIndex] = AudioCapture_GetTimestamp(ctx);
+    ctx->sourceOutBytesWritten[sourceIndex] += processBytes;
     int space = ctx->sourceOutSize[sourceIndex] - ctx->sourceOutAvailable[sourceIndex];
     if (processBytes > space) {
         int drop = processBytes - space;
@@ -1258,6 +1272,17 @@ void AudioCapture_Stop(AudioCaptureContext* ctx) {
     // Thread-safe: use atomic write
     InterlockedExchange(&ctx->running, FALSE);
     
+    // Join the mix thread first: its recovery path can start a new source thread.
+    HANDLE mh = (HANDLE)InterlockedExchangePointer((PVOID*)&ctx->captureThread, NULL);
+    if (mh) {
+        DWORD waitResult = WaitForSingleObject(mh, 3000);
+        if (waitResult == WAIT_OBJECT_0) {
+            CloseHandle(mh);
+        } else {
+            Logger_Log("AudioCapture_Stop: mix thread did not exit (wr=%u) - leaking handle\n", waitResult);
+        }
+    }
+    
     // Stop sources and wait for their threads
     for (int i = 0; i < ctx->sourceCount; i++) {
         AudioCaptureSource* src = ctx->sources[i];
@@ -1290,17 +1315,6 @@ void AudioCapture_Stop(AudioCaptureContext* ctx) {
             }
         }
     }
-    
-    // Wait for mix thread
-    HANDLE mh = (HANDLE)InterlockedExchangePointer((PVOID*)&ctx->captureThread, NULL);
-    if (mh) {
-        DWORD waitResult = WaitForSingleObject(mh, 3000);
-        if (waitResult == WAIT_OBJECT_0) {
-            CloseHandle(mh);
-        } else {
-            Logger_Log("AudioCapture_Stop: mix thread did not exit (wr=%u) - leaking handle\n", waitResult);
-        }
-    }
 }
 
 int AudioCapture_Read(AudioCaptureContext* ctx, BYTE* buffer, int maxBytes, LONGLONG* timestamp) {
@@ -1313,6 +1327,7 @@ int AudioCapture_Read(AudioCaptureContext* ctx, BYTE* buffer, int maxBytes, LONG
     
     EnterCriticalSection(&ctx->mixLock);
     
+    LONGLONG pcmTs = RingPosToHns(ctx->mixAnchorHns, ctx->mixBytesWritten - ctx->mixBufferAvailable);
     int available = ctx->mixBufferAvailable;
     if (available > maxBytes) available = maxBytes;
     
@@ -1333,9 +1348,8 @@ int AudioCapture_Read(AudioCaptureContext* ctx, BYTE* buffer, int maxBytes, LONG
     
     LeaveCriticalSection(&ctx->mixLock);
     
-    // Calculate timestamp
     if (timestamp) {
-        *timestamp = AudioCapture_GetTimestamp(ctx);
+        *timestamp = available > 0 ? pcmTs : AudioCapture_GetTimestamp(ctx);
     }
     
     return available;
@@ -1364,6 +1378,8 @@ int AudioCapture_ReadSource(AudioCaptureContext* ctx, int sourceIndex, BYTE* buf
     
     EnterCriticalSection(&ctx->sourceOutLocks[sourceIndex]);
     
+    LONGLONG pcmTs = RingPosToHns(ctx->sourceOutAnchorHns[sourceIndex],
+                                  ctx->sourceOutBytesWritten[sourceIndex] - ctx->sourceOutAvailable[sourceIndex]);
     int available = ctx->sourceOutAvailable[sourceIndex];
     if (available > maxBytes) available = maxBytes;
     
@@ -1385,7 +1401,7 @@ int AudioCapture_ReadSource(AudioCaptureContext* ctx, int sourceIndex, BYTE* buf
     LeaveCriticalSection(&ctx->sourceOutLocks[sourceIndex]);
     
     if (timestamp) {
-        *timestamp = AudioCapture_GetTimestamp(ctx);
+        *timestamp = available > 0 ? pcmTs : AudioCapture_GetTimestamp(ctx);
     }
     
     return available;

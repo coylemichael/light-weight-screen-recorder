@@ -34,6 +34,8 @@ typedef struct {
     int mixBufferWritePos;
     int mixBufferReadPos;
     int mixBufferAvailable;
+    LONGLONG mixBytesWritten;
+    LONGLONG mixAnchorHns;
     CRITICAL_SECTION mixLock;
     
     // Per-source output buffers (for multi-track recording)
@@ -42,6 +44,8 @@ typedef struct {
     int sourceOutWritePos[MAX_AUDIO_SOURCES];
     int sourceOutReadPos[MAX_AUDIO_SOURCES];
     int sourceOutAvailable[MAX_AUDIO_SOURCES];
+    LONGLONG sourceOutBytesWritten[MAX_AUDIO_SOURCES];
+    LONGLONG sourceOutAnchorHns[MAX_AUDIO_SOURCES];
     CRITICAL_SECTION sourceOutLocks[MAX_AUDIO_SOURCES];
     BOOL sourceOutLocksInit[MAX_AUDIO_SOURCES];
     
@@ -84,7 +88,7 @@ BOOL AudioCapture_StartAt(AudioCaptureContext* ctx, LARGE_INTEGER t0);
 void AudioCapture_Stop(AudioCaptureContext* ctx);
 
 // Read mixed audio data (returns bytes read)
-// Timestamp is in 100ns units (same as video)
+// Timestamp is the capture time of the first byte returned, in 100ns units (same as video)
 int AudioCapture_Read(AudioCaptureContext* ctx, BYTE* buffer, int maxBytes, LONGLONG* timestamp);
 
 // Read per-source audio data (for multi-track recording)

@@ -447,6 +447,15 @@ BOOL AACEncoder_Feed(AACEncoder* encoder, const BYTE* pcmData, int pcmSize, LONG
     // Set initial timestamp if not set
     if (encoder->nextTimestamp == 0 && timestamp > 0) {
         encoder->nextTimestamp = timestamp;
+    } else if (encoder->nextTimestamp != 0) {
+        // Frames held inside the transform make small positive gaps normal.
+        LONGLONG expected = encoder->nextTimestamp +
+            (LONGLONG)encoder->inputBufferUsed * encoder->frameDuration / encoder->bytesPerFrame;
+        LONGLONG gap = timestamp - expected;
+        if (gap > 8 * encoder->frameDuration) {
+            encoder->nextTimestamp += gap / encoder->frameDuration * encoder->frameDuration;
+            Logger_Log("AACEncoder: PCM gap of %lld ms, PTS advanced\n", gap / 10000);
+        }
     }
     
     // Add to input buffer
@@ -455,6 +464,7 @@ BOOL AACEncoder_Feed(AACEncoder* encoder, const BYTE* pcmData, int pcmSize, LONG
         int toCopy = pcmSize - offset;
         int spaceAvailable = encoder->inputBufferSize - encoder->inputBufferUsed;
         if (toCopy > spaceAvailable) toCopy = spaceAvailable;
+        if (toCopy == 0) return FALSE;
         
         memcpy(encoder->inputBuffer + encoder->inputBufferUsed, pcmData + offset, toCopy);
         encoder->inputBufferUsed += toCopy;

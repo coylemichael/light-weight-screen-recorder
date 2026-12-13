@@ -113,7 +113,7 @@ BOOL FrameBuffer_Init(FrameBuffer* buf, int durationSeconds, int fps,
     if (rawCapacity < MIN_BUFFER_CAPACITY) {
         capacity = MIN_BUFFER_CAPACITY;
     } else if (rawCapacity > MAX_BUFFER_CAPACITY) {
-        capacity = MAX_BUFFER_CAPACITY;  // ~27 min at 60fps
+        capacity = MAX_BUFFER_CAPACITY;
     } else {
         capacity = (int)rawCapacity;
     }
@@ -362,7 +362,7 @@ BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, MuxerSample** outFrames, i
     memset(frames, 0, allocSize);
     
     // Deep copy under lock prevents use-after-free vs concurrent eviction.
-    // Bound: up to MAX_BUFFER_CAPACITY (~27 min @60fps) malloc+memcpy stalls the producer;
+    // Bound: up to MAX_BUFFER_CAPACITY (20 min @240fps) malloc+memcpy stalls the producer;
     // acceptable because save is a deliberate user action, not realtime.
     int copiedCount = 0;
     BOOL allocFailed = FALSE;
