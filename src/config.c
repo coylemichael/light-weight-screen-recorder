@@ -258,10 +258,8 @@ void Config_Load(AppConfig* config) {
         if (config->replayAspectRatio < 0 || config->replayAspectRatio > 8)
             config->replayAspectRatio = 0;
 
-        // CaptureMode enum bounds (MODE_NONE..MODE_MONITOR).
-        if ((int)config->replayCaptureSource < MODE_NONE ||
-            (int)config->replayCaptureSource > MODE_MONITOR)
-            config->replayCaptureSource = MODE_MONITOR;
+        // Replay always captures a monitor; older configs may hold MODE_WINDOW or MODE_AREA.
+        config->replayCaptureSource = MODE_MONITOR;
         if ((int)config->lastMode < MODE_NONE || (int)config->lastMode > MODE_MONITOR)
             config->lastMode = MODE_AREA;
 
