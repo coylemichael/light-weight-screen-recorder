@@ -1472,15 +1472,12 @@ static void BufferThread_UpdateAutoClipSampler(ReplayBufferState* state,
                                 if (GetWindowRect(fgWnd, &wr) && !IsRectEmpty(&wr)) {
                                     POINT center = { (wr.left + wr.right) / 2,
                                                       (wr.top + wr.bottom) / 2 };
-                                    int gameMon = -1;
-                                    RECT gameMonRect;
-                                    if (Capture_GetMonitorFromPoint(center, &gameMonRect, &gameMon)) {
-                                        if (gameMon != state->monitorIndex) {
-                                            ReplayLog("WARNING: '%s' is on monitor %d but replay buffer "
-                                                      "is capturing monitor %d -- detection AND saved clips "
-                                                      "will be WRONG. Update Settings > Video > Replay monitor.\n",
-                                                      matched->id, gameMon, state->monitorIndex);
-                                        }
+                                    if (!PtInRect(&capture->outputDesc.DesktopCoordinates, center)) {
+                                        ReplayLog("WARNING: '%s' is on monitor at (%ld,%ld) but replay buffer "
+                                                  "is capturing %ls -- detection AND saved clips "
+                                                  "will be WRONG. Update Settings > Video > Replay monitor.\n",
+                                                  matched->id, center.x, center.y,
+                                                  capture->outputDesc.DeviceName);
                                     }
                                 }
                             }
@@ -1511,6 +1508,30 @@ static void BufferThread_FeedAutoClipSampler(CaptureState* capture,
     }
 }
 
+/* Every accepted save request ends here. The UI clears its in-flight flag only
+ * on the posted message, so a request that skips it blocks all later saves. */
+static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk) {
+    InterlockedExchange(&state->saveSuccess, saveOk);
+
+    /* Snapshot notification target before signaling/clearing so a fast
+     * second SaveAsync cannot race the read against its own write.
+     * SaveAsync gates new requests on savePending until we clear it below. */
+    HWND notifyWnd = state->notifyWindow;
+    UINT notifyMsg = state->notifyMessage;
+    state->notifyWindow = NULL;
+    state->notifyMessage = 0;
+
+    SetEvent(state->hSaveCompleteEvent);
+
+    if (notifyWnd && notifyMsg) {
+        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, 0);
+        ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
+                  (void*)notifyWnd, notifyMsg, saveOk);
+    }
+
+    InterlockedExchange(&state->savePending, 0);
+}
+
 static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
                                           CaptureState* capture,
                                           HANDLE* waitHandles,
@@ -1524,9 +1545,7 @@ static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
     }
     if (stabilizeWait == WAIT_OBJECT_0 + 1) {
         ReplayLog("Save requested during reinit - rejecting (access lost)\n");
-        InterlockedExchange(&state->saveSuccess, FALSE);
-        SetEvent(state->hSaveCompleteEvent);
-        InterlockedExchange(&state->savePending, 0);
+        BufferThread_CompleteSave(state, FALSE);
     }
 
     if (Capture_ReinitDuplication(capture)) {
@@ -1742,26 +1761,7 @@ static BufferThreadEventResult BufferThread_HandleLoopEvents(ReplayBufferState* 
         ReplayLog("  Actual capture rate: %.2f fps (target: %d fps)\n", actualFPS, fps);
         ReplayLog("  Output path: %s\n", state->savePath);
 
-        BOOL saveOk = HandleSaveRequest(state, video, audio);
-        InterlockedExchange(&state->saveSuccess, saveOk);
-
-        /* Snapshot notification target before signaling/clearing so a fast
-         * second SaveAsync cannot race the read against its own write.
-         * SaveAsync gates new requests on savePending until we clear it below. */
-        HWND notifyWnd = state->notifyWindow;
-        UINT notifyMsg = state->notifyMessage;
-        state->notifyWindow = NULL;
-        state->notifyMessage = 0;
-
-        SetEvent(state->hSaveCompleteEvent);
-
-        if (notifyWnd && notifyMsg) {
-            PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, 0);
-            ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
-                      (void*)notifyWnd, notifyMsg, saveOk);
-        }
-
-        InterlockedExchange(&state->savePending, 0);
+        BufferThread_CompleteSave(state, HandleSaveRequest(state, video, audio));
         return BUFFER_THREAD_EVENT_SAVE_HANDLED;
     }
 
