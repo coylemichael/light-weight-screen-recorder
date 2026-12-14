@@ -45,6 +45,7 @@ UINT32 Util_VideoBitrateCeiling(int width, int height, int fps, QualityPreset qu
 
     double bps = (double)width * (double)height * (double)fps
                * QUALITY_PRESET_TABLE[ValidPreset(quality)].bitsPerPixel;
+    if (bps < MIN_BITRATE_BPS) bps = MIN_BITRATE_BPS;
     if (bps > MAX_BITRATE_BPS) bps = MAX_BITRATE_BPS;
     return (UINT32)bps;
 }

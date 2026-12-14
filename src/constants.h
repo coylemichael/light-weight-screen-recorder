@@ -336,7 +336,9 @@ void Logger_Log(const char* fmt, ...);
  *
  * Per-preset ceilings live in Util_VideoBitrateCeiling (util.c).
  * MAX_BITRATE_BPS bounds them at the HEVC High tier limit for level 6.2.
+ * MIN_BITRATE_BPS keeps a very small capture area from getting a ceiling near zero.
  */
+#define MIN_BITRATE_BPS             4000000.0
 #define MAX_BITRATE_BPS             800000000.0
 
 /* ============================================================================
