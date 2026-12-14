@@ -81,7 +81,7 @@ static int setup_sandbox(char* exeDir, size_t exeDirSize, char* iniPath, size_t 
 }
 
 static void expect_bitrate_bounds(int width, int height, int fps, QualityPreset quality) {
-    UINT32 bps = Util_CalculateBitrate(width, height, fps, quality);
+    UINT32 bps = Util_VideoBitrateCeiling(width, height, fps, quality);
     EXPECT(bps >= (UINT32)MIN_BITRATE_BPS);
     EXPECT(bps <= (UINT32)MAX_BITRATE_BPS);
 }
@@ -109,18 +109,23 @@ static void test_util(void) {
         expect_bitrate_bounds(widths[i], heights[i], 60, QUALITY_LOW);
         expect_bitrate_bounds(widths[i], heights[i], 60, QUALITY_MEDIUM);
         if (i > 0) {
-            UINT32 prev = Util_CalculateBitrate(widths[i - 1], heights[i - 1], 60, QUALITY_MEDIUM);
-            UINT32 cur = Util_CalculateBitrate(widths[i], heights[i], 60, QUALITY_MEDIUM);
+            UINT32 prev = Util_VideoBitrateCeiling(widths[i - 1], heights[i - 1], 60, QUALITY_MEDIUM);
+            UINT32 cur = Util_VideoBitrateCeiling(widths[i], heights[i], 60, QUALITY_MEDIUM);
             EXPECT(cur >= prev);
         }
     }
     for (i = 0; i < 4; i++) {
         expect_bitrate_bounds(1920, 1080, fpsSteps[i], QUALITY_MEDIUM);
         if (i > 0) {
-            UINT32 prev = Util_CalculateBitrate(1920, 1080, fpsSteps[i - 1], QUALITY_MEDIUM);
-            UINT32 cur = Util_CalculateBitrate(1920, 1080, fpsSteps[i], QUALITY_MEDIUM);
+            UINT32 prev = Util_VideoBitrateCeiling(1920, 1080, fpsSteps[i - 1], QUALITY_MEDIUM);
+            UINT32 cur = Util_VideoBitrateCeiling(1920, 1080, fpsSteps[i], QUALITY_MEDIUM);
             EXPECT(cur >= prev);
         }
+    }
+    for (i = QUALITY_LOW + 1; i <= QUALITY_LOSSLESS; i++) {
+        EXPECT(Util_VideoBitrateCeiling(3360, 1440, 60, (QualityPreset)i) >
+               Util_VideoBitrateCeiling(3360, 1440, 60, (QualityPreset)(i - 1)));
+        EXPECT(Util_QualityPresetQP((QualityPreset)i) < Util_QualityPresetQP((QualityPreset)(i - 1)));
     }
     expect_bitrate_bounds(1, 1, 1, QUALITY_LOW);
     expect_bitrate_bounds(7680, 4320, 240, QUALITY_LOSSLESS);
@@ -178,7 +183,7 @@ static void test_config(const char* iniPath) {
     Config_Load(&cfg);
     EXPECT(cfg.replayFPS == DEFAULT_FPS);
     EXPECT(cfg.replayDuration == REPLAY_DURATION_MIN_SECS);
-    EXPECT(cfg.quality == QUALITY_HIGH);
+    EXPECT(cfg.quality == QUALITY_MEDIUM);
     EXPECT(cfg.replayAspectRatio == 0);
     EXPECT(cfg.audioVolume1 == 0);
     EXPECT(cfg.audioVolume2 == AUDIO_VOLUME_MAX);
