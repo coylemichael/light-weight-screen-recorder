@@ -17,7 +17,6 @@ typedef enum {
     NOTICE_FAILURE = 1
 } NoticeKind;
 
-#define NOTICE_TEXT_BUFFER_OFF       "Replay is off"
 #define NOTICE_TEXT_NOT_READY        "Replay is not ready yet"
 #define NOTICE_TEXT_SAVE_IN_PROGRESS "A save is already in progress"
 #define NOTICE_TEXT_STALE            "Capture is stale. Switch the game to borderless"

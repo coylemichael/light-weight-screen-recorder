@@ -1780,23 +1780,12 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (g_config.replayEnabled) {
                 Logger_Log("Starting replay buffer (enabled in config)\n");
                 if (!ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
-                    Logger_Log("ReplayBuffer_Start failed during deferred init\n");
+                    Logger_Log("ReplayBuffer_Start failed during deferred init; replay hotkey not registered\n");
                 }
                 /* There is a brief gap between window-show and this call
                  * where F5 is unbound; acceptable tradeoff for not blocking
                  * the UI thread on NVENC warmup. */
                 SendMessage(hwnd, WM_SYNC_REPLAY_HOTKEY, 0, 0);
-            }
-            /* Register when the buffer is not running so a save-key press can
-             * say why, instead of falling through to the game. WM_SYNC_REPLAY_HOTKEY
-             * still drops the key when Settings turns replay off. */
-            if (!g_replayBuffer.isBuffering) {
-                BOOL ok = RegisterHotKey(hwnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
-                Logger_Log("RegisterHotKey(HOTKEY_REPLAY_SAVE, buffer off, key=0x%02X): %s\n",
-                           g_config.replaySaveKey, ok ? "SUCCESS" : "FAILED");
-                if (!ok) {
-                    Logger_Log("  GetLastError: %lu\n", GetLastError());
-                }
             }
 
             Logger_Log("WM_DEFERRED_INIT: complete\n");
@@ -1804,6 +1793,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_SYNC_REPLAY_HOTKEY: {
+            /* Only owner of HOTKEY_REPLAY_SAVE. Registered while replay is
+             * enabled and buffering, released otherwise, including a rebind. */
             UnregisterHotKey(hwnd, HOTKEY_REPLAY_SAVE);
             if (g_config.replayEnabled && g_replayBuffer.isBuffering) {
                 BOOL ok = RegisterHotKey(hwnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
@@ -1811,9 +1802,10 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                            g_config.replaySaveKey, ok ? "SUCCESS" : "FAILED");
                 if (!ok) {
                     Logger_Log("  GetLastError: %lu\n", GetLastError());
+                    return 0;
                 }
             }
-            return 0;
+            return 1;
         }
 
         case WM_AUDIO_INIT_COMPLETE: {
@@ -2219,11 +2211,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (wParam == HOTKEY_REPLAY_SAVE) {
                 Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n", 
                            g_replayBuffer.isBuffering, g_replayBuffer.bufferReady);
-                if (!g_config.replayEnabled) {
-                    Logger_Log("Replay buffer off, aborting save\n");
-                    RefuseSaveKey(NOTICE_TEXT_BUFFER_OFF);
-                    return 0;
-                }
                 if (!g_replayBuffer.isBuffering || !g_replayBuffer.bufferReady) {
                     Logger_Log("Buffer not ready yet, aborting save\n");
                     RefuseSaveKey(NOTICE_TEXT_NOT_READY);
