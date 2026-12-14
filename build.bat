@@ -189,7 +189,8 @@ if errorlevel 1 (
     endlocal
     exit /b 1
 )
-copy /Y "tests\fixtures\lwsr_config.ini" "bin\lwsr_tests_sandbox\lwsr_config.ini" >nul
+REM Source name is config.ini. The basename lwsr_config.ini is gitignored.
+copy /Y "tests\fixtures\config.ini" "bin\lwsr_tests_sandbox\lwsr_config.ini" >nul
 if errorlevel 1 (
     echo Failed to stage the config fixture.
     endlocal
