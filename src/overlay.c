@@ -16,6 +16,7 @@
 #include <dwmapi.h>
 #include <mmsystem.h>  /* For PlaySound */
 #include <stdio.h>
+#include <string.h>
 
 #include "action_toolbar.h"
 #include "border.h"
@@ -43,6 +44,7 @@
 #include "debug_console.h"
 #include "kill_feed_sampler.h"
 #include "game_profile.h"
+#include "notice.h"
 
 
 #pragma comment(lib, "comctl32.lib")
@@ -645,6 +647,89 @@ static void BuildGameSavePath(char* outPath, int outSize, const char* prefix,
     }
 }
 
+static void RefuseSaveKey(const char* text) {
+    MessageBeep(MB_ICONWARNING);
+    Notice_Show(NOTICE_FAILURE, text);
+}
+
+static void NoticeAutoClipDropped(const char* reason) {
+    char line[192];
+    snprintf(line, sizeof(line), "%s %s",
+             NOTICE_TEXT_AUTOCLIP_DROPPED,
+             reason ? reason : NOTICE_TEXT_SAVE_REFUSED);
+    Notice_Show(NOTICE_FAILURE, line);
+}
+
+static void ShowClipSavedNotice(const char* fmt, const char* path, LPARAM clipMsParam) {
+    const char* name = "clip";
+    char line[192];
+    int secs;
+    if (path && path[0]) {
+        const char* slash = strrchr(path, '\\');
+        name = (slash && slash[1]) ? slash + 1 : path;
+    }
+    secs = (int)(((ULONGLONG)clipMsParam + 500) / 1000);
+    snprintf(line, sizeof(line), fmt, name, secs);
+    Notice_Show(NOTICE_SUCCESS, line);
+}
+
+/* SaveAsync keeps this test private. Match it so a refusal can name stale
+ * capture without changing that signature. */
+static BOOL NoticeForegroundCoversCapture(void) {
+    HWND fg = GetForegroundWindow();
+    char cls[16];
+    RECT wr;
+    RECT out;
+    if (!fg || fg == GetShellWindow()) return FALSE;
+    if (GetClassNameA(fg, cls, (int)sizeof(cls)) && strcmp(cls, "WorkerW") == 0) return FALSE;
+    if (!GetWindowRect(fg, &wr)) return FALSE;
+    out = g_capture.outputDesc.DesktopCoordinates;
+    return wr.left <= out.left && wr.top <= out.top &&
+           wr.right >= out.right && wr.bottom >= out.bottom;
+}
+
+static const char* SaveRefusalText(void) {
+    LONG st = InterlockedCompareExchange(&g_replayBuffer.state, 0, 0);
+    LONG frames = InterlockedCompareExchange(&g_replayBuffer.framesCaptured, 0, 0);
+    if (st != REPLAY_STATE_CAPTURING || frames < MIN_FRAMES_FOR_SAVE) {
+        return NOTICE_TEXT_NOT_READY;
+    }
+    if (Capture_GetMsSinceLastFreshFrame(&g_capture) > CAPTURE_STALENESS_THRESHOLD_MS &&
+        NoticeForegroundCoversCapture()) {
+        return NOTICE_TEXT_STALE;
+    }
+    if (InterlockedCompareExchange(&g_replayBuffer.savePending, 0, 0) != 0) {
+        return NOTICE_TEXT_SAVE_IN_PROGRESS;
+    }
+    return NOTICE_TEXT_SAVE_REFUSED;
+}
+
+static BOOL DirectoryAcceptsWrites(const char* dir) {
+    char probe[MAX_PATH];
+    HANDLE h;
+    DWORD attr;
+    if (!dir || !dir[0]) return FALSE;
+    attr = GetFileAttributesA(dir);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return FALSE;
+    if (snprintf(probe, sizeof(probe), "%s\\.~lwsr-write", dir) >= (int)sizeof(probe)) return FALSE;
+    h = CreateFileA(probe, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    CloseHandle(h);
+    return TRUE;
+}
+
+static BOOL SaveFileDirectoryWritable(const char* filePath) {
+    char dir[MAX_PATH];
+    char* slash;
+    if (!filePath || !filePath[0]) return FALSE;
+    strncpy(dir, filePath, MAX_PATH - 1);
+    dir[MAX_PATH - 1] = '\0';
+    slash = strrchr(dir, '\\');
+    if (!slash) return FALSE;
+    *slash = '\0';
+    return DirectoryAcceptsWrites(dir);
+}
 
 // Update timer display text
 static void UpdateTimerDisplay(void) {
@@ -850,6 +935,7 @@ void Overlay_Destroy(void) {
     
     // Shutdown border module
     Border_Shutdown();
+    Notice_Shutdown();
     
     if (g_controlWnd) {
         DestroyWindow(g_controlWnd);
@@ -1694,12 +1780,23 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (g_config.replayEnabled) {
                 Logger_Log("Starting replay buffer (enabled in config)\n");
                 if (!ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
-                    Logger_Log("ReplayBuffer_Start failed during deferred init; replay hotkey not registered\n");
+                    Logger_Log("ReplayBuffer_Start failed during deferred init\n");
                 }
                 /* There is a brief gap between window-show and this call
                  * where F5 is unbound; acceptable tradeoff for not blocking
                  * the UI thread on NVENC warmup. */
                 SendMessage(hwnd, WM_SYNC_REPLAY_HOTKEY, 0, 0);
+            }
+            /* Register when the buffer is not running so a save-key press can
+             * say why, instead of falling through to the game. WM_SYNC_REPLAY_HOTKEY
+             * still drops the key when Settings turns replay off. */
+            if (!g_replayBuffer.isBuffering) {
+                BOOL ok = RegisterHotKey(hwnd, HOTKEY_REPLAY_SAVE, 0, g_config.replaySaveKey);
+                Logger_Log("RegisterHotKey(HOTKEY_REPLAY_SAVE, buffer off, key=0x%02X): %s\n",
+                           g_config.replaySaveKey, ok ? "SUCCESS" : "FAILED");
+                if (!ok) {
+                    Logger_Log("  GetLastError: %lu\n", GetLastError());
+                }
             }
 
             Logger_Log("WM_DEFERRED_INIT: complete\n");
@@ -2111,6 +2208,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 
                 if (added) {
                     Border_Flash();
+                    Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_MARKER);
                     /* Repaint recording panel to update marker count */
                     if (g_windows.recordingPanel) {
                         InvalidateRect(g_windows.recordingPanel, NULL, FALSE);
@@ -2121,51 +2219,49 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (wParam == HOTKEY_REPLAY_SAVE) {
                 Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n", 
                            g_replayBuffer.isBuffering, g_replayBuffer.bufferReady);
-                // Check if replay buffer is actually running with frames
-                if (!g_replayBuffer.isBuffering) {
-                    Logger_Log("Not buffering, aborting save\n");
-                    MessageBeep(MB_ICONWARNING);
+                if (!g_config.replayEnabled) {
+                    Logger_Log("Replay buffer off, aborting save\n");
+                    RefuseSaveKey(NOTICE_TEXT_BUFFER_OFF);
                     return 0;
                 }
-                if (!g_replayBuffer.bufferReady) {
+                if (!g_replayBuffer.isBuffering || !g_replayBuffer.bufferReady) {
                     Logger_Log("Buffer not ready yet, aborting save\n");
-                    MessageBeep(MB_ICONWARNING);
+                    RefuseSaveKey(NOTICE_TEXT_NOT_READY);
                     return 0;
                 }
-                // Debounce: ignore F5 while a save is already in flight (manual or auto-clip).
                 if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
                     Logger_Log("F5 ignored: replay save already in flight (source=F5)\n");
-                    MessageBeep(MB_ICONWARNING);
+                    RefuseSaveKey(NOTICE_TEXT_SAVE_IN_PROGRESS);
                     return 0;
                 }
-                
-                // Generate filename with game subfolder, biased toward
-                // catalog profiles so a launcher stealing focus over the
-                // configured game doesn't misfile the clip.
+
                 char gameName[64];
                 ResolveClipGameName(gameName, sizeof(gameName));
                 char filename[MAX_PATH];
                 BuildGameSavePath(filename, sizeof(filename), "Replay", gameName);
-                
+                if (!SaveFileDirectoryWritable(filename)) {
+                    Logger_Log("Save folder missing or not writable: %s\n", g_config.savePath);
+                    InterlockedExchange(&g_replaySaveInFlight, 0);
+                    RefuseSaveKey(NOTICE_TEXT_FOLDER);
+                    return 0;
+                }
+
                 Logger_Log("Generated filename: %s\n", filename);
                 Logger_Log("Calling ReplayBuffer_SaveAsync...\n");
-                
-                // Capture save context for sidecar writing
+
                 g_replaySaveRequestMs = GetTickCount64();
                 strncpy(g_replaySavePath, filename, MAX_PATH - 1);
                 g_replaySavePath[MAX_PATH - 1] = '\0';
-                
-                // Request async save - will post WM_REPLAY_SAVE_COMPLETE when done
+
                 BOOL started = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
                                                       hwnd, WM_REPLAY_SAVE_COMPLETE);
-                
                 if (started) {
                     Logger_Log("Async save started (source=F5)\n");
-                    // Could show a "saving..." indicator here
+                    Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_SAVING);
                 } else {
                     Logger_Log("Failed to start async save (source=F5)\n");
                     InterlockedExchange(&g_replaySaveInFlight, 0);
-                    MessageBeep(MB_ICONWARNING);
+                    RefuseSaveKey(SaveRefusalText());
                 }
             }
             return 0;
@@ -2194,8 +2290,10 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     played = PlaySound(TEXT("C:\\Windows\\Media\\Windows Notify System Generic.wav"), NULL, SND_FILENAME | SND_ASYNC);
                 }
                 Logger_Log("PlaySound result: %d\n", played);
+                ShowClipSavedNotice(NOTICE_SAVED_FMT, g_replaySavePath, lParam);
             } else {
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
+                Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_SAVE_FAILED);
             }
             return 0;
         }
@@ -2216,6 +2314,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             
             if (!g_replayBuffer.isBuffering || !g_replayBuffer.bufferReady) {
                 Logger_Log("Auto-clip: buffer not ready, ignoring\n");
+                NoticeAutoClipDropped(NOTICE_TEXT_NOT_READY);
                 return 0;
             }
             Markers_Add(&g_replayBuffer.markers, GetTickCount64());
@@ -2236,32 +2335,40 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             /* Deferred auto-clip save (from timer or immediate) */
             if (!g_replayBuffer.isBuffering || !g_replayBuffer.bufferReady) {
                 Logger_Log("Auto-clip: buffer not ready at save time, ignoring\n");
+                NoticeAutoClipDropped(NOTICE_TEXT_NOT_READY);
                 return 0;
             }
-            // Debounce: skip auto-clip if a save (manual or auto-clip) is already in flight.
             if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
                 Logger_Log("Auto-clip skipped: replay save already in flight (source=auto-clip)\n");
                 DebugConsole_Print("AUTO-CLIP SKIPPED: save already in flight\n");
+                NoticeAutoClipDropped(NOTICE_TEXT_SAVE_IN_PROGRESS);
                 return 0;
             }
-            
+
             char filename[MAX_PATH];
             BuildGameSavePath(filename, sizeof(filename), "AutoClip", g_autoClipGameName);
-            
+            if (!SaveFileDirectoryWritable(filename)) {
+                Logger_Log("Auto-clip: save folder missing or not writable\n");
+                InterlockedExchange(&g_replaySaveInFlight, 0);
+                NoticeAutoClipDropped(NOTICE_TEXT_FOLDER);
+                return 0;
+            }
+
             g_autoClipSaveRequestMs = GetTickCount64();
             strncpy(g_autoClipSavePath, filename, MAX_PATH - 1);
             g_autoClipSavePath[MAX_PATH - 1] = '\0';
-            
+
             BOOL started = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
                                                   hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
             if (started) {
                 Logger_Log("Auto-clip save started (source=auto-clip): %s\n", filename);
                 DebugConsole_Print("SAVING: %s\n", filename);
-                // Green border flash for auto-clip
                 Border_FlashColor(0, 255, 100);
+                Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_AUTOCLIP_SAVING);
             } else {
                 Logger_Log("Auto-clip save failed to start (source=auto-clip)\n");
                 InterlockedExchange(&g_replaySaveInFlight, 0);
+                NoticeAutoClipDropped(SaveRefusalText());
             }
             return 0;
         }
@@ -2280,8 +2387,10 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     }
                 }
                 PlaySound(TEXT("SystemNotification"), NULL, SND_ALIAS | SND_ASYNC);
+                ShowClipSavedNotice(NOTICE_AUTOCLIP_SAVED_FMT, g_autoClipSavePath, lParam);
             } else {
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
+                Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_AUTOCLIP_FAILED);
             }
             return 0;
         }
