@@ -25,6 +25,7 @@ typedef enum {
 #define NOTICE_TEXT_AUTOCLIP_FAILED  "Auto-clip save failed"
 #define NOTICE_TEXT_AUTOCLIP_DROPPED "Auto-clip dropped."
 #define NOTICE_TEXT_MARKER           "Marker added"
+#define NOTICE_TEXT_MARKER_IDLE      "Nothing is recording or buffering"
 #define NOTICE_SAVED_FMT             "Saved %d s  %s"
 #define NOTICE_AUTOCLIP_SAVED_FMT    "Auto-clip saved %d s  %s"
 

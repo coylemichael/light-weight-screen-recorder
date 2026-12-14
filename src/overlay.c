@@ -2153,6 +2153,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                                Markers_GetCount(&g_replayBuffer.markers));
                 } else {
                     Logger_Log("Marker hotkey: nothing active, ignoring\n");
+                    Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_MARKER_IDLE);
                 }
                 
                 if (added) {
