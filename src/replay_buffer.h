@@ -101,8 +101,7 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state);
  * avoid the documented deadlock on shared NVENC state. Thread-safe. */
 BOOL ReplayBuffer_IsActive(const ReplayBufferState* state);
 
-/* Why ReplayBuffer_SaveAsync did not start a save, or STARTED when it did.
- * The completion message is unchanged: wParam = success, lParam = clip ms. */
+/* Why ReplayBuffer_SaveAsync did not start a save, or STARTED when it did. */
 typedef enum {
     REPLAY_SAVE_STARTED = 0,
     REPLAY_SAVE_NOT_BUFFERING,
@@ -113,8 +112,7 @@ typedef enum {
 } ReplaySaveResult;
 
 /* Returns immediately. Posts notifyMessage when a started save finishes. */
-ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
-                                        HWND notifyWindow, UINT notifyMessage);
+ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage);
 
 int ReplayBuffer_EstimateRAMUsage(int durationSeconds, int width, int height, int fps, QualityPreset quality);
 #endif

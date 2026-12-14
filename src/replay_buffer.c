@@ -621,20 +621,19 @@ static void CreateAcceptedSaveDirectory(const char* filePath) {
     ReplayLog("SaveAsync: directory not created: %s (%lu)\n", dir, err);
 }
 
-ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
-                                        HWND notifyWindow, UINT notifyMessage) {
+ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage) {
     LONG currentState;
     LONG frames;
 
     LWSR_ASSERT(state != NULL);
     LWSR_ASSERT(outputPath != NULL);
-
+    
     if (!state || !outputPath) {
         ReplayLog("SaveAsync rejected: state=%p, path=%s\n",
                   state, outputPath ? outputPath : "NULL");
         return state ? REPLAY_SAVE_NOT_READY : REPLAY_SAVE_NOT_BUFFERING;
     }
-
+    
     currentState = InterlockedCompareExchange(&state->state, 0, 0);
     if (currentState == REPLAY_STATE_ERROR) {
         ReplayLog("SaveAsync rejected: buffer is in ERROR\n");
@@ -645,11 +644,11 @@ ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
         return REPLAY_SAVE_NOT_BUFFERING;
     }
     if (currentState != REPLAY_STATE_CAPTURING) {
-        ReplayLog("SaveAsync rejected: state=%d (expected CAPTURING=%d)\n",
+        ReplayLog("SaveAsync rejected: state=%d (expected CAPTURING=%d)\n", 
                   currentState, REPLAY_STATE_CAPTURING);
         return REPLAY_SAVE_NOT_READY;
     }
-
+    
     frames = InterlockedCompareExchange(&state->framesCaptured, 0, 0);
     if (frames < MIN_FRAMES_FOR_SAVE) {
         ReplayLog("SaveAsync rejected: only %d frames captured (need %d)\n", frames, MIN_FRAMES_FOR_SAVE);
@@ -666,7 +665,7 @@ ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
                   msSinceFresh, CAPTURE_STALENESS_THRESHOLD_MS);
         return REPLAY_SAVE_STALE;
     }
-
+    
     /* CAS guard: reject if a save is already pending/in-flight. This closes
      * the producer/consumer race on savePath / notifyWindow / notifyMessage.
      * The buffer thread clears savePending after PostMessage completes. */
@@ -682,11 +681,11 @@ ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
     state->notifyWindow = notifyWindow;
     state->notifyMessage = notifyMessage;
     CreateAcceptedSaveDirectory(state->savePath);
-
+    
     // Signal save request - buffer thread will handle it and post notification when done
     SetEvent(state->hSaveRequestEvent);
     
-    ReplayLog("SaveAsync: Save requested, will notify hwnd=%p msg=%u\n",
+    ReplayLog("SaveAsync: Save requested, will notify hwnd=%p msg=%u\n", 
               (void*)notifyWindow, notifyMessage);
     return REPLAY_SAVE_STARTED;
 }

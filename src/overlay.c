@@ -2170,7 +2170,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (wParam == HOTKEY_REPLAY_SAVE) {
                 ReplaySaveResult result;
-                Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n",
+                Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n", 
                            g_replayBuffer.isBuffering, g_replayBuffer.bufferReady);
                 // Debounce: ignore F5 while a save is already in flight (manual or auto-clip).
                 if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
@@ -2178,7 +2178,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     ShowSaveRefusal(REPLAY_SAVE_ALREADY_WRITING, FALSE);
                     return 0;
                 }
-
+                
                 // Generate filename with game subfolder, biased toward
                 // catalog profiles so a launcher stealing focus over the
                 // configured game doesn't misfile the clip.
@@ -2192,17 +2192,16 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     RefuseSaveKey(NOTICE_TEXT_FOLDER);
                     return 0;
                 }
-
+                
                 Logger_Log("Generated filename: %s\n", filename);
                 Logger_Log("Calling ReplayBuffer_SaveAsync...\n");
-
+                
                 // Capture save context for sidecar writing
                 g_replaySaveRequestMs = GetTickCount64();
                 strncpy(g_replaySavePath, filename, MAX_PATH - 1);
                 g_replaySavePath[MAX_PATH - 1] = '\0';
-
-                result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
-                                                hwnd, WM_REPLAY_SAVE_COMPLETE);
+                
+                result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename, hwnd, WM_REPLAY_SAVE_COMPLETE);
                 if (result == REPLAY_SAVE_STARTED) {
                     Logger_Log("Async save started (source=F5)\n");
                     Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_SAVING);
@@ -2284,7 +2283,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ShowSaveRefusal(REPLAY_SAVE_ALREADY_WRITING, TRUE);
                 return 0;
             }
-
+            
             char filename[MAX_PATH];
             BuildGameSavePath(filename, sizeof(filename), "AutoClip", g_autoClipGameName);
             if (!SaveFolderExists()) {
@@ -2293,13 +2292,12 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 NoticeAutoClipDropped(NOTICE_TEXT_FOLDER);
                 return 0;
             }
-
+            
             g_autoClipSaveRequestMs = GetTickCount64();
             strncpy(g_autoClipSavePath, filename, MAX_PATH - 1);
             g_autoClipSavePath[MAX_PATH - 1] = '\0';
-
-            result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
-                                            hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
+            
+            result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename, hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
             if (result == REPLAY_SAVE_STARTED) {
                 Logger_Log("Auto-clip save started (source=auto-clip): %s\n", filename);
                 DebugConsole_Print("SAVING: %s\n", filename);
