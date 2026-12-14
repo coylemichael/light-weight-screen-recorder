@@ -487,9 +487,8 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
     SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
     AddToSection(ctl, s_generalControls, &s_generalControlCount);
     
-    /* Calculate time from seconds */
     int totalSecs = g_config.maxRecordingSeconds;
-    if (totalSecs < 1) totalSecs = 60;
+    if (totalSecs < 0) totalSecs = 0;
     int hours = totalSecs / 3600;
     int mins = (totalSecs % 3600) / 60;
     int secs = totalSecs % 60;
@@ -553,6 +552,13 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
     ctl = CreateWindowW(L"STATIC", L"s",
         WS_CHILD | SS_CENTERIMAGE,
         layout->controlX + 216, layout->y, 15, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+
+    ctl = CreateWindowW(L"STATIC", L"0 = no limit",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 236, layout->y, 110, 26, hwnd, NULL, s_hInstance, NULL);
     CHECK_CTL(ctl);
     SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
     AddToSection(ctl, s_generalControls, &s_generalControlCount);
@@ -1803,9 +1809,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             int hours = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_HOURS), CB_GETCURSEL, 0, 0);
             int mins = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_MINUTES), CB_GETCURSEL, 0, 0);
             int secs = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_SECONDS), CB_GETCURSEL, 0, 0);
-            int total = hours * 3600 + mins * 60 + secs;
-            if (total < 1) total = 1;
-            g_config.maxRecordingSeconds = total;
+            if (hours < 0) hours = 0;
+            if (mins < 0) mins = 0;
+            if (secs < 0) secs = 0;
+            g_config.maxRecordingSeconds = hours * 3600 + mins * 60 + secs;
             
             /* Save replay duration */
             int rh = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_HOURS), CB_GETCURSEL, 0, 0);
