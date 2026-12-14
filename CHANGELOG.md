@@ -13,6 +13,8 @@ Each entry: `**Title** — short description.`
 - **Producer-side kill-feed diagnostic counters** — `KillFeedSampler_FeedFrame` now tallies `feed_calls` (how many frames the capture loop offered) and `feed_queued` (how many actually replaced the worker's pending slot) per heartbeat window. Surfaces the producer/consumer gap when the worker is bottlenecked (`feed_queued` ≪ `feed_calls`) versus the calibration / template-cost path. Heartbeat line in `src/kill_feed_sampler.c` extended accordingly.
 
 ### Changed
+- **Settings window fits the active tab** — The window was a fixed 600 px tall, which left the Audio and Video tabs mostly empty. `FitWindowToSection` in `src/settings_dialog.c` sizes it to the controls of the tab on show.
+- **Replay region preview no longer appears when Settings opens** — The red outline now shows only after the replay Source or Aspect Ratio is changed.
 - **Custom window message IDs centralized** — Moved `WM_TRAYICON`, `WM_REPLAY_SAVE_COMPLETE`, and the legacy stop-recording signal into `src/constants.h` alongside the existing auto-clip/deferred-init messages, replacing scattered `WM_USER + N` definitions in UI modules.
 - **NVENC encoder thread ownership is now asserted** — `NVENCEncoder` records its creating thread and validates all public instance operations against that owner, logging and asserting on cross-thread misuse of the CUDA/NVENC context contract.
 - **Memory cleanup helpers no longer include logger transitively** — `src/mem_utils.h` no longer includes `logger.h` just for `CHECK_HR_LOG`; callers that use the logging macro include `logger.h` explicitly.
