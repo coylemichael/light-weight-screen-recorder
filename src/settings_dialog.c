@@ -1296,7 +1296,7 @@ static void CommitSelectedCooldown(HWND hwnd, int sec) {
     if (sec < AUTOCLIP_COOLDOWN_MIN_SEC) sec = AUTOCLIP_COOLDOWN_MIN_SEC;
     if (sec > AUTOCLIP_COOLDOWN_MAX_SEC) sec = AUTOCLIP_COOLDOWN_MAX_SEC;
     ShowSelectedCooldown(hwnd, sec);
-    if (s_selectedProfile->userHasCooldown && s_selectedProfile->userCooldownSec == sec) return;
+    if (GameProfile_GetActiveCooldownSec(s_selectedProfile) == sec) return;
     s_selectedProfile->userCooldownSec = sec;
     s_selectedProfile->userHasCooldown = TRUE;
     GameProfile_SaveUserOverrides(s_selectedProfile);
