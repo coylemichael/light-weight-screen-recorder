@@ -592,7 +592,7 @@ finally {
     if ($hadIni) { Copy-Item $backup $ini -Force; Remove-Item $backup -ErrorAction SilentlyContinue }
     elseif (Test-Path $ini) { Remove-Item $ini -Force }
     Remove-Item $saveDir, $refuseDir -Recurse -Force -ErrorAction SilentlyContinue
-    if ($gate) { $gate.ReleaseMutex(); $gate.Dispose() }
+    if ($global:AppDriverGate) { $global:AppDriverGate.ReleaseMutex(); $global:AppDriverGate.Dispose() }
 }
 
 if ($ok) { Write-Output 'RESULT: PASS'; exit 0 }
