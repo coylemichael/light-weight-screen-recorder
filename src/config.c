@@ -59,6 +59,9 @@ void Config_Load(AppConfig* config) {
     config->showRecordingBorder = TRUE;
     config->maxRecordingSeconds = 0;
     config->cancelKey = VK_ESCAPE;  // Default cancel key
+    config->barPlaced = FALSE;
+    config->barX = 0;
+    config->barY = 0;
     
     // Replay buffer defaults
     config->replayEnabled = FALSE;
@@ -128,6 +131,9 @@ void Config_Load(AppConfig* config) {
             "Recording", "MaxSeconds", 0, configPath);
         config->cancelKey = GetPrivateProfileIntA(
             "UI", "CancelKey", VK_ESCAPE, configPath);
+        config->barPlaced = GetPrivateProfileIntA("UI", "BarPlaced", FALSE, configPath) != 0;
+        config->barX = (int)GetPrivateProfileIntA("UI", "BarX", 0, configPath);
+        config->barY = (int)GetPrivateProfileIntA("UI", "BarY", 0, configPath);
         
         // Replay buffer settings
         config->replayEnabled = GetPrivateProfileIntA(
@@ -306,6 +312,11 @@ void Config_Save(const AppConfig* config) {
     
     snprintf(buffer, sizeof(buffer), "%d", config->cancelKey);
     WritePrivateProfileStringA("UI", "CancelKey", buffer, configPath);
+    WritePrivateProfileStringA("UI", "BarPlaced", config->barPlaced ? "1" : "0", configPath);
+    snprintf(buffer, sizeof(buffer), "%d", config->barX);
+    WritePrivateProfileStringA("UI", "BarX", buffer, configPath);
+    snprintf(buffer, sizeof(buffer), "%d", config->barY);
+    WritePrivateProfileStringA("UI", "BarY", buffer, configPath);
     
     // Replay buffer settings
     snprintf(buffer, sizeof(buffer), "%d", config->replayEnabled);

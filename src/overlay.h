@@ -14,6 +14,16 @@ BOOL Overlay_Create(HINSTANCE hInstance);
 // Destroy overlay windows
 void Overlay_Destroy(void);
 
+// Starts a drag of the control bar for a Ctrl+left-click on it. TRUE when the
+// message was used and must not be dispatched.
+BOOL Overlay_BeginBarDrag(const MSG* msg);
+
+// Puts the control bar back at its default position and forgets the saved one.
+void Overlay_ResetBarPosition(void);
+
+// Keeps the Settings window beside the control bar.
+void Overlay_PlaceSettings(HWND settings);
+
 // Helper function to calculate aspect ratio dimensions
 // Used by settings dialog for replay preview
 void GetAspectRatioDimensions(int aspectIndex, int* ratioW, int* ratioH);

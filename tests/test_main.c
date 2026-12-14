@@ -217,6 +217,19 @@ static void test_config(const char* iniPath) {
         GetPrivateProfileStringA("AutoClip", "CooldownSec", "ABSENT", left, sizeof(left), iniPath);
         EXPECT(strcmp(left, "ABSENT") == 0);
     }
+
+    EXPECT(cfg.barPlaced == FALSE);
+    cfg.barPlaced = TRUE;
+    cfg.barX = -1200;
+    cfg.barY = -92;
+    Config_Save(&cfg);
+    cfg.barPlaced = FALSE;
+    cfg.barX = 0;
+    cfg.barY = 0;
+    Config_Load(&cfg);
+    EXPECT(cfg.barPlaced == TRUE);
+    EXPECT(cfg.barX == -1200);
+    EXPECT(cfg.barY == -92);
 }
 
 static int read_one_line(const char* path, char* buf, size_t bufSize, int* lineCount) {
@@ -545,6 +558,34 @@ static void test_clip_publish_with_reader(void) {
     RemoveDirectoryA(root);
 }
 
+static void test_place_by_anchor(void) {
+    /* The owner's ultrawide work area and the 596x44 control bar. */
+    const RECT work = { 0, 0, 5120, 1392 };
+    const RECT top = { 2262, 80, 2858, 124 };
+    const RECT bottom = { 2262, 1300, 2858, 1344 };
+    const RECT leftEdge = { 0, 80, 596, 124 };
+    const RECT rightEdge = { 4524, 80, 5120, 124 };
+    const RECT middle = { 2262, 400, 2858, 444 };
+    const RECT above = { 0, -1080, 1920, -40 };
+    const RECT barAbove = { 100, -200, 696, -156 };
+    POINT at;
+
+    at = Util_PlaceByAnchor(top, 620, 400, work, 5);
+    EXPECT(at.x == 2250 && at.y == 129);
+    at = Util_PlaceByAnchor(bottom, 620, 400, work, 5);
+    EXPECT(at.x == 2250 && at.y == 1300 - 5 - 400);
+    at = Util_PlaceByAnchor(leftEdge, 620, 400, work, 5);
+    EXPECT(at.x == 0 && at.y == 129);
+    at = Util_PlaceByAnchor(rightEdge, 620, 400, work, 5);
+    EXPECT(at.x == 5120 - 620 && at.y == 129);
+    /* Fits neither below nor above: stays below, where it opened before. */
+    at = Util_PlaceByAnchor(middle, 620, 1000, work, 5);
+    EXPECT(at.y == 449);
+    /* A monitor above the primary has negative coordinates. */
+    at = Util_PlaceByAnchor(barAbove, 620, 400, above, 5);
+    EXPECT(at.x == 88 && at.y == -200 - 5 - 400);
+}
+
 static void test_create_directory_tree(void) {
     char root[MAX_PATH];
     char deep[MAX_PATH];
@@ -658,6 +699,7 @@ int main(void) {
     test_profiles(exeDir);
     test_clip_pick();
     test_create_directory_tree();
+    test_place_by_anchor();
     printf("ran %d, failed %d\n", g_ran, g_failed);
     return g_failed ? 1 : 0;
 }

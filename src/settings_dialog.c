@@ -396,6 +396,7 @@ static void FitWindowToSection(HWND* controls, int count) {
                        (DWORD)GetWindowLongPtr(s_settingsWnd, GWL_EXSTYLE));
     SetWindowPos(s_settingsWnd, NULL, 0, 0, SETTINGS_WIDTH, wr.bottom - wr.top,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    Overlay_PlaceSettings(s_settingsWnd);
 }
 
 static void SwitchToTab(SettingsTab tab) {
@@ -613,6 +614,29 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
         SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
         AddToSection(ctl, s_generalControls, &s_generalControlCount);
     }
+    layout->y += layout->rowH;
+    
+    /* Control bar position */
+    ctl = CreateWindowW(L"STATIC", L"Control Bar",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    
+    ctl = CreateWindowW(L"BUTTON", L"Reset position",
+        WS_CHILD | BS_PUSHBUTTON,
+        layout->controlX, layout->y, 100, 24, hwnd, (HMENU)ID_BTN_RESET_BAR, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    
+    ctl = CreateWindowW(L"STATIC", L"Hold Ctrl and drag the bar to move it",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 110, layout->y, 300, 24, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_generalControls, &s_generalControlCount);
     layout->y += layout->rowH;
     
     /* Debug logging checkbox */
@@ -1523,6 +1547,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     SetFocus(hwnd);
                     break;
                 
+                case ID_BTN_RESET_BAR:
+                    Overlay_ResetBarPosition();
+                    break;
+
                 case ID_BTN_MARKER_HOTKEY:
                     s_waitingForMarkerHotkey = TRUE;
                     SetWindowTextA(GetDlgItem(hwnd, ID_BTN_MARKER_HOTKEY), "Press a key...");
