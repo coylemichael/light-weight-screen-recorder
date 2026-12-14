@@ -399,7 +399,7 @@ HPct=0.0757
     if ($proc) { Stop-App $proc }
     if (Test-Path $backup) { Copy-Item $backup $ini -Force; Remove-Item $backup }
     Remove-Item $profileIni -ErrorAction SilentlyContinue
-    $gate.ReleaseMutex()
+    $global:AppDriverGate.ReleaseMutex()
 }
 
 $restored = (Get-FileHash $ini -Algorithm SHA256).Hash -eq $originalHash
