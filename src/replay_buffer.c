@@ -531,32 +531,33 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config) {
     return state->isBuffering;
 }
 
+/* Seqlock: the sequence is odd while the buffer thread writes the rectangle. */
 void ReplayBuffer_SetRecordedRect(ReplayBufferState* state, RECT rect) {
     if (!state) return;
-    InterlockedExchange(&state->recordedRectValid, 0);
+    InterlockedIncrement(&state->recordedRectSeq);
     InterlockedExchange(&state->recordedLeft, rect.left);
     InterlockedExchange(&state->recordedTop, rect.top);
     InterlockedExchange(&state->recordedRight, rect.right);
     InterlockedExchange(&state->recordedBottom, rect.bottom);
-    if (rect.right > rect.left && rect.bottom > rect.top) {
-        InterlockedExchange(&state->recordedRectValid, 1);
-    }
+    InterlockedIncrement(&state->recordedRectSeq);
 }
 
 void ReplayBuffer_ClearRecordedRect(ReplayBufferState* state) {
-    if (!state) return;
-    InterlockedExchange(&state->recordedRectValid, 0);
+    RECT none = {0};
+    ReplayBuffer_SetRecordedRect(state, none);
 }
 
 BOOL ReplayBuffer_CopyRecordedRect(ReplayBufferState* state, RECT* out) {
     RECT rect;
+    LONG seq;
     if (!state || !out) return FALSE;
-    if (!InterlockedCompareExchange(&state->recordedRectValid, 0, 0)) return FALSE;
+    seq = InterlockedCompareExchange(&state->recordedRectSeq, 0, 0);
+    if (seq & 1) return FALSE;
     rect.left = InterlockedCompareExchange(&state->recordedLeft, 0, 0);
     rect.top = InterlockedCompareExchange(&state->recordedTop, 0, 0);
     rect.right = InterlockedCompareExchange(&state->recordedRight, 0, 0);
     rect.bottom = InterlockedCompareExchange(&state->recordedBottom, 0, 0);
-    if (!InterlockedCompareExchange(&state->recordedRectValid, 0, 0)) return FALSE;
+    if (InterlockedCompareExchange(&state->recordedRectSeq, 0, 0) != seq) return FALSE;
     if (rect.right <= rect.left || rect.bottom <= rect.top) return FALSE;
     *out = rect;
     return TRUE;

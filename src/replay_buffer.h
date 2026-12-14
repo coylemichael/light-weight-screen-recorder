@@ -93,7 +93,7 @@ typedef struct {
     volatile LONG recordedTop;
     volatile LONG recordedRight;
     volatile LONG recordedBottom;
-    volatile LONG recordedRectValid;
+    volatile LONG recordedRectSeq;
 } ReplayBufferState;
 
 BOOL ReplayBuffer_Init(ReplayBufferState* state);
