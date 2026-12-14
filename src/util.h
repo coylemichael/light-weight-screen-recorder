@@ -28,6 +28,31 @@ void Util_GetAspectRatioDimensions(int aspectIndex, int* ratioW, int* ratioH);
 void Util_GenerateRecordingFilename(char* buffer, size_t size, 
                                      const char* basePath, OutputFormat format);
 
+/* MFCreateSinkWriterFromURL picks MPEG-4 from a .mp4 extension. */
+#define UTIL_CLIP_PARTIAL_SUFFIX ".lwsr-partial.mp4"
+#define UTIL_CLIP_RECORDING_SUFFIX ".lwsr-recording.mp4"
+
+// Build the in-progress name for finalPath. suffix must itself end in .mp4.
+// Returns FALSE if the name does not fit; out is then empty.
+BOOL Util_ClipInProgressPath(const char* finalPath, const char* suffix,
+                             char* out, size_t outSize);
+
+// TRUE when path ends with suffix, compared case-insensitively.
+BOOL Util_ClipHasSuffix(const char* path, const char* suffix);
+
+// Rename an in-progress clip onto preferredFinal, or the next free name in
+// that folder. Never replaces an existing file. Writes the name used.
+BOOL Util_ClipPublish(const char* inProgressPath, const char* preferredFinal,
+                      char* usedFinal, size_t usedSize);
+
+// Delete one in-progress clip. A missing file is success. A path without this
+// app's marker is left alone and the call fails.
+BOOL Util_ClipDiscardPartial(const char* inProgressPath);
+
+// Delete replay partials in folder and its immediate subfolders. Skips
+// reparse points and any name that does not carry the replay marker.
+void Util_ClipSweepReplayPartials(const char* folder);
+
 // ============================================================================
 // String Conversion Utilities
 // ============================================================================

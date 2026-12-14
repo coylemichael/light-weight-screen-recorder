@@ -313,6 +313,143 @@ static void test_profiles(const char* exeDir) {
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
 }
 
+static int write_text(const char* path, const char* text) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    fputs(text, f);
+    fclose(f);
+    return 1;
+}
+
+static int read_text(const char* path, char* buf, size_t bufSize) {
+    FILE* f;
+    size_t n;
+    if (!buf || bufSize == 0) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    n = fread(buf, 1, bufSize - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return 1;
+}
+
+static int file_exists(const char* path) {
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void test_clip_names(void) {
+    char partial[MAX_PATH];
+    char tiny[8];
+    char longPath[MAX_PATH];
+
+    EXPECT(Util_ClipInProgressPath("C:\\clips\\Game_20261214_153140.mp4",
+                                   UTIL_CLIP_PARTIAL_SUFFIX, partial, sizeof(partial)));
+    EXPECT(strcmp(partial, "C:\\clips\\Game_20261214_153140.lwsr-partial.mp4") == 0);
+    EXPECT(Util_ClipHasSuffix(partial, UTIL_CLIP_PARTIAL_SUFFIX));
+    EXPECT(Util_ClipHasSuffix(partial, ".mp4"));
+    EXPECT(!Util_ClipHasSuffix("C:\\clips\\Game_20261214_153140.mp4", UTIL_CLIP_PARTIAL_SUFFIX));
+    EXPECT(!Util_ClipHasSuffix("C:\\clips\\notes.lwsr-partial.mp4.txt", UTIL_CLIP_PARTIAL_SUFFIX));
+    EXPECT(!Util_ClipHasSuffix("C:\\clips\\xlwsr-partial.mp4", UTIL_CLIP_PARTIAL_SUFFIX));
+
+    EXPECT(Util_ClipInProgressPath("D:\\v\\Clip.MP4", UTIL_CLIP_PARTIAL_SUFFIX,
+                                   partial, sizeof(partial)));
+    EXPECT(strcmp(partial, "D:\\v\\Clip.lwsr-partial.mp4") == 0);
+
+    EXPECT(Util_ClipInProgressPath("D:\\v\\Clip", UTIL_CLIP_RECORDING_SUFFIX,
+                                   partial, sizeof(partial)));
+    EXPECT(strcmp(partial, "D:\\v\\Clip.lwsr-recording.mp4") == 0);
+    EXPECT(!Util_ClipInProgressPath("D:\\v\\Clip.mp4", ".tmp", partial, sizeof(partial)));
+    EXPECT(partial[0] == '\0');
+
+    tiny[0] = 'x';
+    EXPECT(!Util_ClipInProgressPath("C:\\clips\\Game.mp4", UTIL_CLIP_PARTIAL_SUFFIX,
+                                    tiny, sizeof(tiny)));
+    EXPECT(tiny[0] == '\0');
+
+    memset(longPath, 'a', sizeof(longPath) - 1);
+    memcpy(longPath, "C:\\", 3);
+    memcpy(longPath + MAX_PATH - 5, ".mp4", 4);
+    longPath[MAX_PATH - 1] = '\0';
+    EXPECT(!Util_ClipInProgressPath(longPath, UTIL_CLIP_PARTIAL_SUFFIX,
+                                    partial, sizeof(partial)));
+    EXPECT(partial[0] == '\0');
+}
+
+static void test_clip_publish(void) {
+    char root[MAX_PATH];
+    char game[MAX_PATH];
+    char preferred[MAX_PATH];
+    char partial[MAX_PATH];
+    char taken[MAX_PATH];
+    char used[MAX_PATH];
+    char decoy[MAX_PATH];
+    char recording[MAX_PATH];
+    char nested[MAX_PATH];
+    char body[16];
+    DWORD n;
+
+    n = GetTempPathA(MAX_PATH, root);
+    EXPECT(n > 0 && n < MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    if (root[strlen(root) - 1] != '\\') {
+        EXPECT(0);
+        return;
+    }
+    n = (DWORD)strlen(root);
+    EXPECT(snprintf(root + n, sizeof(root) - n, "lwsr-atomic-%lu", GetCurrentProcessId()) > 0);
+    CreateDirectoryA(root, NULL);
+    EXPECT(join_path(game, sizeof(game), root, "Game"));
+    CreateDirectoryA(game, NULL);
+    EXPECT(join_path(preferred, sizeof(preferred), game, "clip.mp4"));
+    EXPECT(join_path(partial, sizeof(partial), game, "clip.lwsr-partial.mp4"));
+    EXPECT(join_path(decoy, sizeof(decoy), game, "notes.lwsr-partial.mp4.txt"));
+    EXPECT(join_path(recording, sizeof(recording), root, "take.lwsr-recording.mp4"));
+    EXPECT(join_path(nested, sizeof(nested), game, "old.lwsr-partial.mp4"));
+
+    EXPECT(write_text(partial, "new"));
+    EXPECT(write_text(preferred, "old"));
+    EXPECT(write_text(decoy, "keep"));
+    EXPECT(write_text(recording, "recover"));
+    EXPECT(write_text(nested, "stale"));
+    EXPECT(!Util_ClipPublish(preferred, partial, used, sizeof(used)));
+    EXPECT(file_exists(preferred));
+    EXPECT(!Util_ClipDiscardPartial(preferred));
+    EXPECT(file_exists(preferred));
+
+    EXPECT(Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(strstr(used, "clip_2.mp4") != NULL);
+    EXPECT(file_exists(preferred));
+    EXPECT(file_exists(used));
+    EXPECT(!file_exists(partial));
+    EXPECT(read_text(preferred, body, sizeof(body)));
+    EXPECT(strcmp(body, "old") == 0);
+    EXPECT(read_text(used, body, sizeof(body)));
+    EXPECT(strcmp(body, "new") == 0);
+
+    EXPECT(write_text(partial, "third"));
+    EXPECT(Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(strstr(used, "clip_3.mp4") != NULL);
+    EXPECT(join_path(taken, sizeof(taken), game, "clip_2.mp4"));
+    EXPECT(file_exists(taken));
+    EXPECT(file_exists(used));
+
+    Util_ClipSweepReplayPartials(root);
+    EXPECT(!file_exists(nested));
+    EXPECT(file_exists(preferred));
+    EXPECT(file_exists(decoy));
+    EXPECT(file_exists(recording));
+    EXPECT(file_exists(taken));
+
+    DeleteFileA(preferred);
+    DeleteFileA(taken);
+    DeleteFileA(used);
+    DeleteFileA(decoy);
+    DeleteFileA(recording);
+    DeleteFileA(partial);
+    RemoveDirectoryA(game);
+    RemoveDirectoryA(root);
+}
+
 int main(void) {
     char exeDir[MAX_PATH];
     char iniPath[MAX_PATH];
@@ -323,6 +460,8 @@ int main(void) {
 
     printf("config ini: %s\n", iniPath);
     test_util();
+    test_clip_names();
+    test_clip_publish();
     test_config(iniPath);
     test_markers();
     test_profiles(exeDir);
