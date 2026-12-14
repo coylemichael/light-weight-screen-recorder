@@ -53,9 +53,8 @@ void Config_Load(AppConfig* config) {
     char configPath[MAX_PATH];
     Config_GetPath(configPath, MAX_PATH);
     
-    // Set defaults - LOSSLESS quality for crystal-clear screen recordings
     config->outputFormat = FORMAT_MP4;
-    config->quality = QUALITY_LOSSLESS;
+    config->quality = QUALITY_MEDIUM;
     config->captureMouse = TRUE;
     config->showRecordingBorder = TRUE;
     config->maxRecordingSeconds = 0;
@@ -121,7 +120,7 @@ void Config_Load(AppConfig* config) {
         // Note: Format INI key intentionally not read/written. Only FORMAT_MP4 is
         // implemented; outputFormat stays at its default.
         config->quality = (QualityPreset)GetPrivateProfileIntA(
-            "Recording", "Quality", QUALITY_LOSSLESS, configPath);
+            "Recording", "Quality", QUALITY_MEDIUM, configPath);
         config->captureMouse = GetPrivateProfileIntA(
             "Recording", "CaptureMouse", TRUE, configPath);
         config->showRecordingBorder = GetPrivateProfileIntA(
@@ -217,7 +216,7 @@ void Config_Load(AppConfig* config) {
         if (config->outputFormat < 0 || config->outputFormat >= FORMAT_COUNT)
             config->outputFormat = FORMAT_MP4;
         if (config->quality < QUALITY_LOW || config->quality > QUALITY_LOSSLESS)
-            config->quality = QUALITY_HIGH;
+            config->quality = QUALITY_MEDIUM;
         if (config->replayDuration < REPLAY_DURATION_MIN_SECS)
             config->replayDuration = REPLAY_DURATION_MIN_SECS;
         if (config->replayDuration > REPLAY_DURATION_MAX_SECS)

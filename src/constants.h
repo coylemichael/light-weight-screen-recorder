@@ -175,30 +175,6 @@ void Logger_Log(const char* fmt, ...);
 #define DWMWA_EXTENDED_FRAME_BOUNDS_CONST 9
 
 /* ============================================================================
- * NVENC QUALITY PRESETS - Quantization Parameter (QP) Values
- * ============================================================================
- * 
- * NVENC (NVIDIA's hardware encoder) uses "Constant QP" mode where you specify
- * a fixed quality level rather than a target bitrate. The Quantization
- * Parameter (QP) controls how aggressively the encoder compresses the image:
- * 
- *   QP 0  = Mathematically lossless (huge files, ~500+ Mbps)
- *   QP 15-20 = Visually lossless (can't see compression artifacts)
- *   QP 20-25 = High quality (minor artifacts visible on close inspection)
- *   QP 25-30 = Medium quality (noticeable on detailed scenes)
- *   QP 30-40 = Low quality (obvious compression, small files)
- *   QP 51 = Maximum compression (terrible quality)
- * 
- * Our presets are tuned for screen recording where sharp text and UI elements
- * are important. We use lower QP values (higher quality) than typical video
- * because compression artifacts on text are very noticeable.
- */
-#define QP_LOW                      28      // Smaller files, some artifacts
-#define QP_MEDIUM                   24      // Good balance
-#define QP_HIGH                     20      // High quality, larger files
-#define QP_LOSSLESS                 16      // Near-lossless, very large files
-
-/* ============================================================================
  * BUFFER MANAGEMENT - Sample Storage and Memory
  * ============================================================================
  * 
@@ -299,9 +275,9 @@ void Logger_Log(const char* fmt, ...);
  *   - Maximum 1200 seconds (20 minutes) prevents excessive RAM usage
  *   - Default 15 seconds provides quick saves with minimal RAM usage
  * 
- * Memory usage depends heavily on video settings. At 1080p60 high quality,
- * expect roughly 100-150 MB per minute of buffer. A 20-minute buffer could
- * use 2-3 GB of RAM.
+ * Memory is bounded by Util_VideoBitrateCeiling times the duration. At the
+ * High preset (QUALITY_MEDIUM), 1080p60 is at most about 310 MB per minute,
+ * so a 20-minute buffer can reach about 6 GB.
  */
 #define REPLAY_DURATION_MIN_SECS    1
 #define REPLAY_DURATION_MAX_SECS    1200
@@ -355,45 +331,15 @@ void Logger_Log(const char* fmt, ...);
 #define LOG_RETENTION_DAYS          14      // Debug logs older than this are deleted at startup
 
 /* ============================================================================
- * BITRATE CALCULATION - Adaptive Quality Scaling
+ * BITRATE CEILING
  * ============================================================================
- * 
- * Rather than hardcoding bitrates, we calculate them based on resolution
- * and framerate, similar to NVIDIA ShadowPlay. This ensures appropriate
- * quality across different capture scenarios.
- * 
- * BASE BITRATES: Target Mbps for each quality level at 1440p60.
- *   These values are calibrated for screen recording where sharp text
- *   and UI elements matter. They're higher than typical video bitrates
- *   because screen content has more fine detail than camera footage.
- * 
- * BASE_RESOLUTION_MEGAPIXELS: Reference point for scaling (2560×1440).
- *   2560 * 1440 = 3,686,400 pixels ≈ 3.7 megapixels
- * 
- * BASE_FPS: Reference framerate for scaling calculations.
- * 
- * SCALE BOUNDS: Limits on how much resolution/fps affect bitrate.
- *   - MIN/MAX_RESOLUTION_SCALE: Prevents extreme bitrates for unusual
- *     resolutions. A 4K capture doesn't need 4x the bitrate of 1080p.
- *   - MIN/MAX_FPS_SCALE: Similar bounds for framerate. 120fps doesn't
- *     need double the bitrate of 60fps.
- * 
- * BITRATE_BPS BOUNDS: Absolute limits regardless of calculation.
- *   - Minimum 10 Mbps ensures usable quality even for tiny captures
- *   - Maximum 150 Mbps prevents unreasonable file sizes
+ *
+ * Per-preset ceilings live in Util_VideoBitrateCeiling (util.c).
+ * MAX_BITRATE_BPS bounds them at the HEVC High tier limit for level 6.2.
+ * MIN_BITRATE_BPS keeps a very small capture area from getting a ceiling near zero.
  */
-#define BITRATE_LOW_MBPS            60.0f
-#define BITRATE_MEDIUM_MBPS         75.0f
-#define BITRATE_HIGH_MBPS           90.0f
-#define BITRATE_LOSSLESS_MBPS       130.0f
-#define BASE_RESOLUTION_MEGAPIXELS  3.7f
-#define BASE_FPS                    60.0f
-#define MIN_RESOLUTION_SCALE        0.5f
-#define MAX_RESOLUTION_SCALE        2.5f
-#define MIN_FPS_SCALE               0.5f
-#define MAX_FPS_SCALE               4.0f   // Support up to 240fps (240/60 = 4.0)
-#define MIN_BITRATE_BPS             10000000.0
-#define MAX_BITRATE_BPS             150000000.0
+#define MIN_BITRATE_BPS             4000000.0
+#define MAX_BITRATE_BPS             800000000.0
 
 /* ============================================================================
  * WASAPI AUDIO CAPTURE
