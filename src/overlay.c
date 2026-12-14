@@ -654,10 +654,18 @@ static void RefuseSaveKey(const char* text) {
 
 static void NoticeAutoClipDropped(const char* reason) {
     char line[192];
-    snprintf(line, sizeof(line), "%s %s",
-             NOTICE_TEXT_AUTOCLIP_DROPPED,
-             reason ? reason : NOTICE_TEXT_SAVE_REFUSED);
+    LWSR_ASSERT(reason != NULL);
+    if (!reason) return;
+    snprintf(line, sizeof(line), "%s %s", NOTICE_TEXT_AUTOCLIP_DROPPED, reason);
     Notice_Show(NOTICE_FAILURE, line);
+}
+
+static void ShowSaveRefusal(ReplaySaveResult result, BOOL autoClip) {
+    const char* text = Notice_SaveResultText(result);
+    LWSR_ASSERT(text != NULL);
+    if (!text) return;
+    if (autoClip) NoticeAutoClipDropped(text);
+    else RefuseSaveKey(text);
 }
 
 static void ShowClipSavedNotice(const char* fmt, const char* path, LPARAM clipMsParam) {
@@ -671,37 +679,6 @@ static void ShowClipSavedNotice(const char* fmt, const char* path, LPARAM clipMs
     secs = (int)(((ULONGLONG)clipMsParam + 500) / 1000);
     snprintf(line, sizeof(line), fmt, name, secs);
     Notice_Show(NOTICE_SUCCESS, line);
-}
-
-/* SaveAsync keeps this test private. Match it so a refusal can name stale
- * capture without changing that signature. */
-static BOOL NoticeForegroundCoversCapture(void) {
-    HWND fg = GetForegroundWindow();
-    char cls[16];
-    RECT wr;
-    RECT out;
-    if (!fg || fg == GetShellWindow()) return FALSE;
-    if (GetClassNameA(fg, cls, (int)sizeof(cls)) && strcmp(cls, "WorkerW") == 0) return FALSE;
-    if (!GetWindowRect(fg, &wr)) return FALSE;
-    out = g_capture.outputDesc.DesktopCoordinates;
-    return wr.left <= out.left && wr.top <= out.top &&
-           wr.right >= out.right && wr.bottom >= out.bottom;
-}
-
-static const char* SaveRefusalText(void) {
-    LONG st = InterlockedCompareExchange(&g_replayBuffer.state, 0, 0);
-    LONG frames = InterlockedCompareExchange(&g_replayBuffer.framesCaptured, 0, 0);
-    if (st != REPLAY_STATE_CAPTURING || frames < MIN_FRAMES_FOR_SAVE) {
-        return NOTICE_TEXT_NOT_READY;
-    }
-    if (Capture_GetMsSinceLastFreshFrame(&g_capture) > CAPTURE_STALENESS_THRESHOLD_MS &&
-        NoticeForegroundCoversCapture()) {
-        return NOTICE_TEXT_STALE;
-    }
-    if (InterlockedCompareExchange(&g_replayBuffer.savePending, 0, 0) != 0) {
-        return NOTICE_TEXT_SAVE_IN_PROGRESS;
-    }
-    return NOTICE_TEXT_SAVE_REFUSED;
 }
 
 static BOOL DirectoryAcceptsWrites(const char* dir) {
@@ -2209,16 +2186,12 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return 0;
             }
             if (wParam == HOTKEY_REPLAY_SAVE) {
-                Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n", 
+                ReplaySaveResult result;
+                Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n",
                            g_replayBuffer.isBuffering, g_replayBuffer.bufferReady);
-                if (!g_replayBuffer.isBuffering || !g_replayBuffer.bufferReady) {
-                    Logger_Log("Buffer not ready yet, aborting save\n");
-                    RefuseSaveKey(NOTICE_TEXT_NOT_READY);
-                    return 0;
-                }
                 if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
                     Logger_Log("F5 ignored: replay save already in flight (source=F5)\n");
-                    RefuseSaveKey(NOTICE_TEXT_SAVE_IN_PROGRESS);
+                    ShowSaveRefusal(REPLAY_SAVE_ALREADY_WRITING, FALSE);
                     return 0;
                 }
 
@@ -2240,15 +2213,15 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 strncpy(g_replaySavePath, filename, MAX_PATH - 1);
                 g_replaySavePath[MAX_PATH - 1] = '\0';
 
-                BOOL started = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
-                                                      hwnd, WM_REPLAY_SAVE_COMPLETE);
-                if (started) {
+                result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
+                                                hwnd, WM_REPLAY_SAVE_COMPLETE);
+                if (result == REPLAY_SAVE_STARTED) {
                     Logger_Log("Async save started (source=F5)\n");
                     Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_SAVING);
                 } else {
-                    Logger_Log("Failed to start async save (source=F5)\n");
+                    Logger_Log("Failed to start async save (source=F5) result=%d\n", (int)result);
                     InterlockedExchange(&g_replaySaveInFlight, 0);
-                    RefuseSaveKey(SaveRefusalText());
+                    ShowSaveRefusal(result, FALSE);
                 }
             }
             return 0;
@@ -2299,36 +2272,27 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 g_autoClipGameName[0] = '\0';
             }
             
-            if (!g_replayBuffer.isBuffering || !g_replayBuffer.bufferReady) {
-                Logger_Log("Auto-clip: buffer not ready, ignoring\n");
-                NoticeAutoClipDropped(NOTICE_TEXT_NOT_READY);
-                return 0;
-            }
-            Markers_Add(&g_replayBuffer.markers, GetTickCount64());
-            
             int delaySec = g_config.autoClipDelaySec;
-            if (delaySec > 0) {
+            if (delaySec > 0 && g_replayBuffer.isBuffering && g_replayBuffer.bufferReady) {
+                Markers_Add(&g_replayBuffer.markers, GetTickCount64());
                 Logger_Log("Auto-clip: delaying save by %d seconds\n", delaySec);
                 DebugConsole_Print("  Delaying save by %d seconds...\n", delaySec);
                 SetTimer(hwnd, ID_TIMER_AUTOCLIP_DELAY, (UINT)(delaySec * 1000), NULL);
             } else {
-                /* No delay - save immediately */
+                if (g_replayBuffer.isBuffering && g_replayBuffer.bufferReady) {
+                    Markers_Add(&g_replayBuffer.markers, GetTickCount64());
+                }
                 PostMessage(hwnd, WM_AUTOCLIP_SAVE_DELAYED, 0, 0);
             }
             return 0;
         }
         
         case WM_AUTOCLIP_SAVE_DELAYED: {
-            /* Deferred auto-clip save (from timer or immediate) */
-            if (!g_replayBuffer.isBuffering || !g_replayBuffer.bufferReady) {
-                Logger_Log("Auto-clip: buffer not ready at save time, ignoring\n");
-                NoticeAutoClipDropped(NOTICE_TEXT_NOT_READY);
-                return 0;
-            }
+            ReplaySaveResult result;
             if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
                 Logger_Log("Auto-clip skipped: replay save already in flight (source=auto-clip)\n");
                 DebugConsole_Print("AUTO-CLIP SKIPPED: save already in flight\n");
-                NoticeAutoClipDropped(NOTICE_TEXT_SAVE_IN_PROGRESS);
+                ShowSaveRefusal(REPLAY_SAVE_ALREADY_WRITING, TRUE);
                 return 0;
             }
 
@@ -2345,17 +2309,17 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             strncpy(g_autoClipSavePath, filename, MAX_PATH - 1);
             g_autoClipSavePath[MAX_PATH - 1] = '\0';
 
-            BOOL started = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
-                                                  hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
-            if (started) {
+            result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
+                                            hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
+            if (result == REPLAY_SAVE_STARTED) {
                 Logger_Log("Auto-clip save started (source=auto-clip): %s\n", filename);
                 DebugConsole_Print("SAVING: %s\n", filename);
                 Border_FlashColor(0, 255, 100);
                 Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_AUTOCLIP_SAVING);
             } else {
-                Logger_Log("Auto-clip save failed to start (source=auto-clip)\n");
+                Logger_Log("Auto-clip save failed to start (source=auto-clip) result=%d\n", (int)result);
                 InterlockedExchange(&g_replaySaveInFlight, 0);
-                NoticeAutoClipDropped(SaveRefusalText());
+                ShowSaveRefusal(result, TRUE);
             }
             return 0;
         }

@@ -41,6 +41,23 @@ typedef struct {
 static NoticeWindow g_notice;
 static HINSTANCE g_noticeInstance;
 
+static const char* const kSaveResultText[] = {
+    NULL,
+    "Replay is not running",
+    "Replay is not ready yet",
+    "A save is already in progress",
+    "Capture is stale. Switch the game to borderless",
+    "Replay has stopped. Open Settings."
+};
+C_ASSERT((sizeof(kSaveResultText) / sizeof(kSaveResultText[0])) == (REPLAY_SAVE_BUFFER_FAILED + 1));
+
+const char* Notice_SaveResultText(ReplaySaveResult result) {
+    if ((int)result < 0 || (int)result >= (int)(sizeof(kSaveResultText) / sizeof(kSaveResultText[0]))) {
+        return NULL;
+    }
+    return kSaveResultText[result];
+}
+
 static void PaintNotice(HDC hdc);
 static LRESULT CALLBACK NoticeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 

@@ -9,6 +9,7 @@
 #define NOTICE_H
 
 #include <windows.h>
+#include "replay_buffer.h"
 
 #define NOTICE_WINDOW_CLASS "LWSRNotice"
 
@@ -17,11 +18,7 @@ typedef enum {
     NOTICE_FAILURE = 1
 } NoticeKind;
 
-#define NOTICE_TEXT_NOT_READY        "Replay is not ready yet"
-#define NOTICE_TEXT_SAVE_IN_PROGRESS "A save is already in progress"
-#define NOTICE_TEXT_STALE            "Capture is stale. Switch the game to borderless"
 #define NOTICE_TEXT_FOLDER           "Save folder is missing or not writable"
-#define NOTICE_TEXT_SAVE_REFUSED     "Save refused"
 #define NOTICE_TEXT_SAVE_FAILED      "Save failed"
 #define NOTICE_TEXT_SAVING           "Saving"
 #define NOTICE_TEXT_AUTOCLIP_SAVING  "Saving auto-clip"
@@ -34,5 +31,8 @@ typedef enum {
 /* UI thread only. A new call replaces the current notice. */
 void Notice_Show(NoticeKind kind, const char* text);
 void Notice_Shutdown(void);
+
+/* NULL for REPLAY_SAVE_STARTED. One table in notice.c owns the wording. */
+const char* Notice_SaveResultText(ReplaySaveResult result);
 
 #endif /* NOTICE_H */

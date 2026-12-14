@@ -518,15 +518,11 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config) {
         return FALSE;
     }
 
-    /* Fire-and-forget: buffer thread initializes NVENC/WASAPI/etc. in the
-     * background and sets state->bufferReady when it has captured enough
-     * frames to honor a save. All callers (F5 hotkey, auto-clip, settings)
-     * gate on bufferReady independently, so returning before readiness is
-     * safe. Previously we WaitForSingleObject(hReadyEvent, 5000) here so
-     * the function "felt" synchronous, but that blocked whichever thread
-     * called Start — currently the UI thread via WM_DEFERRED_INIT, which
-     * caused the ~5s "not responding" spinner on the control panel. The
-     * wait result was logged and discarded anyway; nothing depended on it. */
+    /* Fire-and-forget: the buffer thread initializes NVENC and WASAPI in the
+     * background and sets bufferReady once it has enough frames. SaveAsync
+     * refuses until then, so returning before readiness does not start a save.
+     * Waiting on hReadyEvent here blocked the UI thread in WM_DEFERRED_INIT
+     * and produced the "not responding" spinner. */
 
     return state->isBuffering;
 }
@@ -604,31 +600,39 @@ static BOOL ForegroundCoversCapturedOutput(void) {
            wr.right >= out.right && wr.bottom >= out.bottom;
 }
 
-BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
-                            HWND notifyWindow, UINT notifyMessage) {
-    // Preconditions
+ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
+                                        HWND notifyWindow, UINT notifyMessage) {
+    LONG currentState;
+    LONG frames;
+
     LWSR_ASSERT(state != NULL);
     LWSR_ASSERT(outputPath != NULL);
-    
-    if (!state || !outputPath || !state->isBuffering) {
-        ReplayLog("SaveAsync rejected: state=%p, path=%s, buffering=%d\n", 
-                  state, outputPath ? outputPath : "NULL", state ? state->isBuffering : 0);
-        return FALSE;
+
+    if (!state || !outputPath) {
+        ReplayLog("SaveAsync rejected: state=%p, path=%s\n",
+                  state, outputPath ? outputPath : "NULL");
+        return state ? REPLAY_SAVE_NOT_READY : REPLAY_SAVE_NOT_BUFFERING;
     }
-    
-    // Check state machine - must be in CAPTURING state
-    LONG currentState = InterlockedCompareExchange(&state->state, REPLAY_STATE_CAPTURING, REPLAY_STATE_CAPTURING);
+
+    currentState = InterlockedCompareExchange(&state->state, 0, 0);
+    if (currentState == REPLAY_STATE_ERROR) {
+        ReplayLog("SaveAsync rejected: buffer is in ERROR\n");
+        return REPLAY_SAVE_BUFFER_FAILED;
+    }
+    if (!state->isBuffering) {
+        ReplayLog("SaveAsync rejected: not buffering\n");
+        return REPLAY_SAVE_NOT_BUFFERING;
+    }
     if (currentState != REPLAY_STATE_CAPTURING) {
-        ReplayLog("SaveAsync rejected: state=%d (expected CAPTURING=%d)\n", 
+        ReplayLog("SaveAsync rejected: state=%d (expected CAPTURING=%d)\n",
                   currentState, REPLAY_STATE_CAPTURING);
-        return FALSE;
+        return REPLAY_SAVE_NOT_READY;
     }
-    
-    // Check minimum frames requirement
-    LONG frames = InterlockedCompareExchange(&state->framesCaptured, 0, 0);
+
+    frames = InterlockedCompareExchange(&state->framesCaptured, 0, 0);
     if (frames < MIN_FRAMES_FOR_SAVE) {
         ReplayLog("SaveAsync rejected: only %d frames captured (need %d)\n", frames, MIN_FRAMES_FOR_SAVE);
-        return FALSE;
+        return REPLAY_SAVE_NOT_READY;
     }
 
     /* Reject if DXGI hasn't delivered a fresh frame recently while a window
@@ -647,15 +651,15 @@ BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
                   "Likely cause: the game is in fullscreen-exclusive mode (switch to borderless "
                   "windowed). Buffer contents would be stale.\n",
                   msSinceFresh, CAPTURE_STALENESS_THRESHOLD_MS);
-        return FALSE;
+        return REPLAY_SAVE_STALE;
     }
-    
+
     /* CAS guard: reject if a save is already pending/in-flight. This closes
      * the producer/consumer race on savePath / notifyWindow / notifyMessage.
      * The buffer thread clears savePending after PostMessage completes. */
     if (InterlockedCompareExchange(&state->savePending, 1, 0) != 0) {
         ReplayLog("SaveAsync rejected: prior save still pending\n");
-        return FALSE;
+        return REPLAY_SAVE_ALREADY_WRITING;
     }
     
     // Set up save parameters and notification target
@@ -668,9 +672,9 @@ BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
     // Signal save request - buffer thread will handle it and post notification when done
     SetEvent(state->hSaveRequestEvent);
     
-    ReplayLog("SaveAsync: Save requested, will notify hwnd=%p msg=%u\n", 
+    ReplayLog("SaveAsync: Save requested, will notify hwnd=%p msg=%u\n",
               (void*)notifyWindow, notifyMessage);
-    return TRUE;
+    return REPLAY_SAVE_STARTED;
 }
 
 int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, QualityPreset quality) {
