@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
 Drives lwsr.exe through the replay cases and reports PASS or FAIL.
 Restores lwsr_config.ini afterwards and saves clips to a temp folder with a non-ASCII name.
 Needs two monitors and NVENC.
