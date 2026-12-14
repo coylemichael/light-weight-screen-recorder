@@ -12,6 +12,7 @@
 #include "util.h"
 #include "config.h"      // For Config_GetFormatExtension()
 #include "constants.h"   // For MAX_BITRATE_BPS
+#include <shlobj.h>       // For SHCreateDirectoryExA()
 #include <time.h>        // For time(), localtime(), strftime()
 #include <stdio.h>       // For snprintf()
 #include <string.h>
@@ -176,6 +177,48 @@ LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGE
     LONGLONG seconds   = delta / freq.QuadPart;
     LONGLONG remainder = delta - seconds * freq.QuadPart;
     return seconds * 10000000LL + (remainder * 10000000LL) / freq.QuadPart;
+}
+
+BOOL Util_CreateDirectoryTree(const char* path) {
+    DWORD attrs;
+    if (!path || !path[0]) return FALSE;
+    SHCreateDirectoryExA(NULL, path, NULL);
+    attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL ClipWindowCanName(const ClipWindow* win, const RECT* crop, DWORD ownProcessId) {
+    RECT hit;
+    if (win->processId == ownProcessId) return FALSE;
+    if (win->flags & CLIP_WIN_SHELL) return FALSE;
+    return IntersectRect(&hit, &win->frame, crop);
+}
+
+/*
+ * The focused window is what the user is playing, whatever its styles, so it
+ * wins when it shows in the clip. Otherwise the topmost real window in the
+ * crop stands in for it; tool, no-activate, click-through, untitled and
+ * cloaked windows are overlays or invisible. The desktop and taskbars are
+ * never the game.
+ */
+int Util_PickClipWindow(const ClipWindow* zOrder, int count, RECT crop, DWORD ownProcessId) {
+    int i;
+    if (!zOrder || count <= 0 || IsRectEmpty(&crop)) return -1;
+
+    for (i = 0; i < count; i++) {
+        if ((zOrder[i].flags & CLIP_WIN_FOREGROUND) &&
+            ClipWindowCanName(&zOrder[i], &crop, ownProcessId)) {
+            return i;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        const ClipWindow* win = &zOrder[i];
+        if (!(win->flags & CLIP_WIN_VISIBLE)) continue;
+        if (win->flags & (CLIP_WIN_CLOAKED | CLIP_WIN_TOOL | CLIP_WIN_NOACTIVATE |
+                          CLIP_WIN_UNTITLED | CLIP_WIN_CLICKTHRU)) continue;
+        if (ClipWindowCanName(win, &crop, ownProcessId)) return i;
+    }
+    return -1;
 }
 
 static BOOL NameFits(int written, size_t size) {

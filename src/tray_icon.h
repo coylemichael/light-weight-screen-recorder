@@ -10,8 +10,11 @@
 #include <windows.h>
 #include "constants.h"  /* WM_TRAYICON */
 
-/* Initialize tray icon (call after control window is created) */
-void TrayIcon_Add(HWND controlWnd);
+/* Put the tray icon in the notification area. Safe to call again. */
+BOOL TrayIcon_Add(HWND controlWnd);
+
+/* Log which icon Add loaded. Call after the logger is initialized. */
+void TrayIcon_LogIconSource(void);
 
 /* Remove tray icon (call before shutdown) */
 void TrayIcon_Remove(void);

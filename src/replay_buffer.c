@@ -531,9 +531,44 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config) {
     return state->isBuffering;
 }
 
+/* Seqlock: the sequence is odd while the buffer thread writes the rectangle. */
+void ReplayBuffer_SetRecordedRect(ReplayBufferState* state, RECT rect) {
+    if (!state) return;
+    InterlockedIncrement(&state->recordedRectSeq);
+    InterlockedExchange(&state->recordedLeft, rect.left);
+    InterlockedExchange(&state->recordedTop, rect.top);
+    InterlockedExchange(&state->recordedRight, rect.right);
+    InterlockedExchange(&state->recordedBottom, rect.bottom);
+    InterlockedIncrement(&state->recordedRectSeq);
+}
+
+void ReplayBuffer_ClearRecordedRect(ReplayBufferState* state) {
+    RECT none = {0};
+    ReplayBuffer_SetRecordedRect(state, none);
+}
+
+BOOL ReplayBuffer_CopyRecordedRect(ReplayBufferState* state, RECT* out) {
+    RECT rect;
+    LONG seq;
+    if (!state || !out) return FALSE;
+    seq = InterlockedCompareExchange(&state->recordedRectSeq, 0, 0);
+    if (seq & 1) return FALSE;
+    rect.left = InterlockedCompareExchange(&state->recordedLeft, 0, 0);
+    rect.top = InterlockedCompareExchange(&state->recordedTop, 0, 0);
+    rect.right = InterlockedCompareExchange(&state->recordedRight, 0, 0);
+    rect.bottom = InterlockedCompareExchange(&state->recordedBottom, 0, 0);
+    if (InterlockedCompareExchange(&state->recordedRectSeq, 0, 0) != seq) return FALSE;
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return FALSE;
+    *out = rect;
+    return TRUE;
+}
+
 BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
     if (!state) return FALSE;
-    if (!state->isBuffering) return TRUE;
+    if (!state->isBuffering) {
+        ReplayBuffer_ClearRecordedRect(state);
+        return TRUE;
+    }
     
     /* Log final leak tracker status before shutdown */
     LeakTracker_LogStatusForced();
@@ -579,6 +614,7 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
     state->isBuffering = FALSE;
     InterlockedExchange(&state->bufferReady, FALSE);
     InterlockedExchange(&state->state, REPLAY_STATE_UNINITIALIZED);
+    ReplayBuffer_ClearRecordedRect(state);
     return TRUE;
 }
 
@@ -1291,6 +1327,7 @@ static BOOL BufferThread_SetupCaptureRegion(ReplayBufferState* state, CaptureSta
      * capture's actual dimensions guarantees zero resizing in the pipeline. */
     width = capture->captureWidth;
     height = capture->captureHeight;
+    ReplayBuffer_SetRecordedRect(state, capture->captureRect);
 
     int fps = g_config.replayFPS;
     if (fps < MIN_FPS) fps = MIN_FPS;
@@ -1654,6 +1691,7 @@ static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
     }
 
     if (Capture_ReinitDuplication(capture)) {
+        ReplayBuffer_SetRecordedRect(state, capture->captureRect);
         ReplayLog("Duplication reinitialized successfully\n");
         *captureNullCount = 0;
     } else {
@@ -1920,6 +1958,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
         return 1;
     }
 
+    ReplayBuffer_ClearRecordedRect(state);
     BufferThread_ResetPerRunState();
 
     ReplayLog("BufferThread started (ShadowPlay RAM mode)\n");

@@ -545,6 +545,101 @@ static void test_clip_publish_with_reader(void) {
     RemoveDirectoryA(root);
 }
 
+static void test_create_directory_tree(void) {
+    char root[MAX_PATH];
+    char deep[MAX_PATH];
+    char file[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, root);
+    HANDLE h;
+
+    EXPECT(n > 0 && n < MAX_PATH);
+    snprintf(root + n, MAX_PATH - n, "lwsr-tests-%lu", GetCurrentProcessId());
+    snprintf(deep, sizeof(deep), "%s\\a\\b\\c", root);
+    snprintf(file, sizeof(file), "%s\\a\\file.txt", root);
+
+    EXPECT(GetFileAttributesA(root) == INVALID_FILE_ATTRIBUTES);
+    EXPECT(Util_CreateDirectoryTree(deep));
+    EXPECT(GetFileAttributesA(deep) != INVALID_FILE_ATTRIBUTES &&
+           (GetFileAttributesA(deep) & FILE_ATTRIBUTE_DIRECTORY));
+    EXPECT(Util_CreateDirectoryTree(deep));
+
+    h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    EXPECT(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    EXPECT(!Util_CreateDirectoryTree(file));
+    EXPECT(!Util_CreateDirectoryTree(""));
+
+    DeleteFileA(file);
+    RemoveDirectoryA(deep);
+    snprintf(deep, sizeof(deep), "%s\\a\\b", root);
+    RemoveDirectoryA(deep);
+    snprintf(deep, sizeof(deep), "%s\\a", root);
+    RemoveDirectoryA(deep);
+    RemoveDirectoryA(root);
+    EXPECT(GetFileAttributesA(root) == INVALID_FILE_ATTRIBUTES);
+}
+
+typedef struct {
+    const char* name;
+    ClipWindow wins[4];
+    int count;
+    int want;
+} ClipCase;
+
+#define OWN_PID 100
+#define FG   CLIP_WIN_FOREGROUND
+#define VIS  CLIP_WIN_VISIBLE
+
+static void test_clip_pick(void) {
+    /* Owner's 21:9 crop of a 5120x1440 monitor. */
+    const RECT crop = { 880, 0, 4240, 1440 };
+    const ClipWindow game = { { 1000, 100, 3000, 1200 }, 11, VIS };
+    const ClipWindow gameFg = { { 1000, 100, 3000, 1200 }, 11, VIS | FG };
+    const ClipWindow chatInStrip = { { 4300, 100, 5000, 700 }, 22, VIS | FG };
+    const ClipWindow desktop = { { 0, -1080, 5120, 1440 }, 33, VIS | FG | CLIP_WIN_SHELL };
+    const ClipWindow taskbar = { { 0, 1392, 5120, 1440 }, 33,
+                                 VIS | FG | CLIP_WIN_SHELL | CLIP_WIN_TOOL };
+    const ClipWindow cloaked = { { 0, 0, 5120, 1392 }, 33, VIS | CLIP_WIN_CLOAKED };
+    const ClipWindow tool = { { 1100, 200, 1800, 600 }, 44, VIS | CLIP_WIN_TOOL };
+    const ClipWindow untitled = { { 900, 0, 4200, 1440 }, 77, VIS | CLIP_WIN_UNTITLED };
+    const ClipWindow clickThrough = { { 900, 0, 4200, 1440 }, 88, VIS | CLIP_WIN_CLICKTHRU };
+    const ClipWindow untitledGameFg = { { 1000, 100, 3000, 1200 }, 11, VIS | FG | CLIP_WIN_UNTITLED };
+    const ClipWindow ownedGameFg = { { 1000, 100, 3000, 1200 }, 55,
+                                     VIS | FG | CLIP_WIN_TOOL | CLIP_WIN_NOACTIVATE };
+    const ClipWindow titledBehind = { { 900, 50, 3500, 1300 }, 66, VIS };
+    const ClipWindow chatAtEdge = { { 4240, 100, 5000, 700 }, 22, VIS | FG };
+    const ClipWindow ourBarFg = { { 2000, 0, 2600, 60 }, OWN_PID, VIS | FG };
+    const ClipCase cases[] = {
+        { "plain focused game", { gameFg }, 1, 0 },
+        { "focused owned game", { ownedGameFg, titledBehind }, 2, 0 },
+        { "focused chat in the side strip, game in the crop", { chatInStrip, game }, 2, 1 },
+        { "desktop focused, game in the crop", { game, desktop }, 2, 0 },
+        { "taskbar focused, game in the crop", { taskbar, game }, 2, 1 },
+        { "cloaked untitled window above the game", { chatInStrip, cloaked, game }, 3, 2 },
+        { "topmost tool window above the game", { chatInStrip, tool, game }, 3, 2 },
+        { "focused frame ends exactly at the crop edge", { chatAtEdge, game }, 2, 1 },
+        { "our own window focused over the game", { ourBarFg, game }, 2, 1 },
+        { "untitled window above the game", { chatInStrip, untitled, game }, 3, 2 },
+        { "click-through overlay above the game", { chatInStrip, clickThrough, game }, 3, 2 },
+        { "focused game without a title", { untitledGameFg, titledBehind }, 2, 0 },
+        { "nothing eligible", { chatInStrip, cloaked, desktop }, 3, -1 },
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+        int got = Util_PickClipWindow(cases[i].wins, cases[i].count, crop, OWN_PID);
+        g_ran++;
+        if (got != cases[i].want) {
+            fprintf(stderr, "FAIL clip case '%s': picked %d, want %d\n",
+                    cases[i].name, got, cases[i].want);
+            g_failed++;
+        }
+    }
+}
+
+#undef OWN_PID
+#undef FG
+#undef VIS
+
 int main(void) {
     char exeDir[MAX_PATH];
     char iniPath[MAX_PATH];
@@ -561,6 +656,8 @@ int main(void) {
     test_config(iniPath);
     test_markers();
     test_profiles(exeDir);
+    test_clip_pick();
+    test_create_directory_tree();
     printf("ran %d, failed %d\n", g_ran, g_failed);
     return g_failed ? 1 : 0;
 }
