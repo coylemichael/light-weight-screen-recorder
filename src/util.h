@@ -52,33 +52,22 @@ int Util_Utf8ToWide(const char* utf8, WCHAR* wide, int maxLen);
 // of bug — always use this helper instead of inlining the math.
 LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGER freq);
 
-#define CLIP_WIN_VISIBLE       0x01u
-#define CLIP_WIN_TOOL          0x02u
-#define CLIP_WIN_NOACTIVATE    0x04u
-#define CLIP_WIN_OURS          0x08u
-#define CLIP_WIN_FALLBACK_SKIP 0x10u
+// Facts about one top-level window, gathered for clip naming.
+#define CLIP_WIN_VISIBLE    0x01u
+#define CLIP_WIN_FOREGROUND 0x02u
+#define CLIP_WIN_TOOL       0x04u
+#define CLIP_WIN_NOACTIVATE 0x08u
+#define CLIP_WIN_CLOAKED    0x10u
+#define CLIP_WIN_SHELL      0x20u
 
 typedef struct {
-    RECT rect;
-    unsigned processId;
-    unsigned flags;
+    RECT frame;          // visible frame (DWMWA_EXTENDED_FRAME_BOUNDS)
+    DWORD processId;
+    unsigned flags;      // CLIP_WIN_*
 } ClipWindow;
 
-typedef enum {
-    CLIP_SOURCE_NONE = 0,
-    CLIP_SOURCE_FOREGROUND,
-    CLIP_SOURCE_VISIBLE,
-    CLIP_SOURCE_FALLBACK
-} ClipSource;
-
-typedef struct {
-    unsigned processId;
-    ClipSource source;
-} ClipPick;
-
-ClipPick Util_PickClipProcess(const ClipWindow* foreground,
-                              const ClipWindow* zOrder,
-                              int zCount,
-                              const RECT* capture);
+// zOrder runs top to bottom. Returns the index of the window whose process
+// names a clip of the crop, or -1 when none may.
+int Util_PickClipWindow(const ClipWindow* zOrder, int count, RECT crop, DWORD ownProcessId);
 
 #endif // UTIL_H

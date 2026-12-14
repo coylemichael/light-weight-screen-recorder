@@ -498,15 +498,6 @@ static char g_autoClipGameName[64] = {0};  // Foreground process at kill time
 // Set before SaveAsync, cleared on WM_REPLAY_SAVE_COMPLETE / WM_AUTOCLIP_SAVE_COMPLETE.
 static volatile LONG g_replaySaveInFlight = 0;
 
-static BOOL IsOverlayOrToolWindow(HWND hwnd)
-{
-    LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
-    if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
-    if ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT)) return TRUE;
-    if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
-    return FALSE;
-}
-
 static BOOL ProcessBaseNameFromPid(DWORD pid, char* out, int outSize)
 {
     if (!out || outSize <= 0) return FALSE;
@@ -533,98 +524,109 @@ static BOOL ProcessBaseNameFromPid(DWORD pid, char* out, int outSize)
     return TRUE;
 }
 
-static void FillClipWindow(HWND hwnd, ClipWindow* win)
+static BOOL IsShellWindowClass(const char* cls)
 {
-    DWORD pid = 0;
-    LONG_PTR ex;
-    if (!win) return;
-    ZeroMemory(win, sizeof(*win));
-    if (!hwnd) return;
+    static const char* const SHELL_CLASSES[] = {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof(SHELL_CLASSES) / sizeof(SHELL_CLASSES[0])); i++) {
+        if (strcmp(cls, SHELL_CLASSES[i]) == 0) return TRUE;
+    }
+    return FALSE;
+}
 
-    GetWindowRect(hwnd, &win->rect);
-    GetWindowThreadProcessId(hwnd, &pid);
-    win->processId = pid;
+static void FillClipWindow(HWND hwnd, HWND foreground, ClipWindow* win)
+{
+    char cls[64];
+    DWORD cloaked = 0;
+    LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+
+    ZeroMemory(win, sizeof(*win));
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                     &win->frame, sizeof(win->frame)))) {
+        GetWindowRect(hwnd, &win->frame);
+    }
+    GetWindowThreadProcessId(hwnd, &win->processId);
+    if (hwnd == foreground) win->flags |= CLIP_WIN_FOREGROUND;
     if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) win->flags |= CLIP_WIN_VISIBLE;
-    ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
     if (ex & WS_EX_TOOLWINDOW) win->flags |= CLIP_WIN_TOOL;
     if (ex & WS_EX_NOACTIVATE) win->flags |= CLIP_WIN_NOACTIVATE;
-    if (!pid || pid == GetCurrentProcessId()) win->flags |= CLIP_WIN_OURS;
-    if (IsOverlayOrToolWindow(hwnd) || !pid || pid == GetCurrentProcessId()) {
-        win->flags |= CLIP_WIN_FALLBACK_SKIP;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked) {
+        win->flags |= CLIP_WIN_CLOAKED;
+    }
+    if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0 && IsShellWindowClass(cls)) {
+        win->flags |= CLIP_WIN_SHELL;
     }
 }
 
 typedef struct {
     ClipWindow* wins;
+    int count;
     int cap;
-    int* count;
-} ClipEnumState;
+    HWND foreground;
+    BOOL truncated;
+} ClipWindowList;
 
 static BOOL CALLBACK CollectClipWindows(HWND hwnd, LPARAM lp)
 {
-    ClipEnumState* st = (ClipEnumState*)lp;
-    if (*st->count >= st->cap) return FALSE;
-    FillClipWindow(hwnd, &st->wins[*st->count]);
-    (*st->count)++;
+    ClipWindowList* list = (ClipWindowList*)lp;
+    if (list->count == list->cap) {
+        int cap = list->cap ? list->cap * 2 : 512;
+        ClipWindow* grown = (ClipWindow*)realloc(list->wins, (size_t)cap * sizeof(ClipWindow));
+        if (!grown) {
+            list->truncated = TRUE;
+            return FALSE;
+        }
+        list->wins = grown;
+        list->cap = cap;
+    }
+    FillClipWindow(hwnd, list->foreground, &list->wins[list->count]);
+    list->count++;
     return TRUE;
-}
-
-static const char* ClipSourceName(ClipSource source)
-{
-    if (source == CLIP_SOURCE_FOREGROUND) return "foreground";
-    if (source == CLIP_SOURCE_VISIBLE) return "visible-window";
-    if (source == CLIP_SOURCE_FALLBACK) return "foreground-unresolved-monitor";
-    return "none";
 }
 
 static void ResolveClipGameName(char* outBuf, int outSize)
 {
     RECT capture;
-    HWND fg;
-    ClipWindow fgWin;
-    ClipWindow zOrder[256];
-    ClipEnumState st;
-    ClipPick top;
-    ClipPick chosen;
-    char fgBase[64];
-    char topBase[64];
-    char chosenBase[64];
-    int zCount = 0;
-    int attempt;
-    int bufMonIdx;
-    BOOL haveCapture = FALSE;
+    ClipWindowList list = {0};
+    char fgBase[64] = {0};
+    char topBase[64] = {0};
+    char chosenBase[64] = {0};
+    int bufMonIdx = g_replayBuffer.monitorIndex;
+    int fgIndex = -1;
+    int top;
+    int chosen;
+    int i;
 
     if (!outBuf || outSize <= 0) return;
     outBuf[0] = '\0';
 
-    bufMonIdx = g_replayBuffer.monitorIndex;
-    for (attempt = 0; attempt < 3; attempt++) {
-        haveCapture = ReplayBuffer_CopyRecordedRect(&g_replayBuffer, &capture);
-        if (haveCapture) break;
-    }
-    if (!haveCapture) {
-        Logger_Log("Manual clip resolve: buffer_monitor=%d capture=none foreground='<none>' top='<none>' chosen='<none>' source=none\n",
-                   bufMonIdx);
-        Logger_Log("Manual clip tag: <none>\n");
+    if (!ReplayBuffer_CopyRecordedRect(&g_replayBuffer, &capture)) {
+        Logger_Log("Manual clip resolve: buffer_monitor=%d capture=none chosen='<none>'\n", bufMonIdx);
         return;
     }
 
-    fg = GetForegroundWindow();
-    FillClipWindow(fg, &fgWin);
-    st.wins = zOrder;
-    st.cap = 256;
-    st.count = &zCount;
-    EnumWindows(CollectClipWindows, (LPARAM)&st);
+    list.foreground = GetForegroundWindow();
+    EnumWindows(CollectClipWindows, (LPARAM)&list);
+    if (list.truncated) {
+        Logger_Log("Manual clip resolve: window list truncated at %d\n", list.count);
+    }
 
-    top = Util_PickClipProcess(NULL, zOrder, zCount, &capture);
-    chosen = Util_PickClipProcess(fg ? &fgWin : NULL, zOrder, zCount, &capture);
+    chosen = Util_PickClipWindow(list.wins, list.count, capture, GetCurrentProcessId());
+    for (i = 0; i < list.count; i++) {
+        if (list.wins[i].flags & CLIP_WIN_FOREGROUND) {
+            fgIndex = i;
+            list.wins[i].flags &= ~CLIP_WIN_FOREGROUND;
+        }
+    }
+    top = Util_PickClipWindow(list.wins, list.count, capture, GetCurrentProcessId());
 
-    fgBase[0] = '\0';
-    topBase[0] = '\0';
-    chosenBase[0] = '\0';
-    ProcessBaseNameFromPid(fgWin.processId, fgBase, sizeof(fgBase));
-    ProcessBaseNameFromPid(top.processId, topBase, sizeof(topBase));
-    ProcessBaseNameFromPid(chosen.processId, chosenBase, sizeof(chosenBase));
+    if (fgIndex >= 0) ProcessBaseNameFromPid(list.wins[fgIndex].processId, fgBase, sizeof(fgBase));
+    if (top >= 0) ProcessBaseNameFromPid(list.wins[top].processId, topBase, sizeof(topBase));
+    if (chosen >= 0) ProcessBaseNameFromPid(list.wins[chosen].processId, chosenBase, sizeof(chosenBase));
+    free(list.wins);
 
     Logger_Log("Manual clip resolve: buffer_monitor=%d capture=%ld,%ld,%ld,%ld foreground='%s' top='%s' chosen='%s' source=%s\n",
                bufMonIdx,
@@ -632,21 +634,14 @@ static void ResolveClipGameName(char* outBuf, int outSize)
                fgBase[0] ? fgBase : "<none>",
                topBase[0] ? topBase : "<none>",
                chosenBase[0] ? chosenBase : "<none>",
-               ClipSourceName(chosen.source));
+               chosen < 0 ? "none" : (chosen == fgIndex ? "foreground" : "visible-window"));
 
-    if (!chosenBase[0]) {
-        Logger_Log("Manual clip tag: <none>\n");
-        return;
-    }
-
-    {
+    if (chosenBase[0]) {
         GameProfile* profile = GameProfile_FindByExe(chosenBase);
         const char* tag = profile ? profile->displayName : chosenBase;
         strncpy(outBuf, tag, outSize - 1);
         outBuf[outSize - 1] = '\0';
-        Logger_Log("Manual clip tag: '%s' (%s on buffer monitor %d%s)\n",
-                   outBuf, ClipSourceName(chosen.source), bufMonIdx,
-                   profile ? ", profile match" : "");
+        Logger_Log("Manual clip tag: '%s'%s\n", outBuf, profile ? " (profile match)" : "");
     }
 }
 

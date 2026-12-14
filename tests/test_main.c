@@ -313,110 +313,67 @@ static void test_profiles(const char* exeDir) {
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
 }
 
-static ClipWindow clip_win(LONG left, LONG top, LONG right, LONG bottom,
-                             unsigned pid, unsigned flags) {
-    ClipWindow win;
-    win.rect.left = left;
-    win.rect.top = top;
-    win.rect.right = right;
-    win.rect.bottom = bottom;
-    win.processId = pid;
-    win.flags = flags;
-    return win;
-}
+typedef struct {
+    const char* name;
+    ClipWindow wins[4];
+    int count;
+    int want;
+} ClipCase;
+
+#define OWN_PID 100
+#define FG   CLIP_WIN_FOREGROUND
+#define VIS  CLIP_WIN_VISIBLE
 
 static void test_clip_pick(void) {
-    /* Owner's crop: centre 3360 of a 5120-wide monitor, x 880 to 4240. */
-    RECT crop;
-    ClipWindow behind;
-    ClipWindow ownedFg;
-    ClipWindow sideFg;
-    ClipWindow inside;
-    ClipWindow tool;
-    ClipWindow edgeTouch;
-    ClipWindow overlap;
-    ClipWindow ours;
-    ClipPick pick;
-    crop.left = 880;
-    crop.top = 0;
-    crop.right = 4240;
-    crop.bottom = 1440;
-
-    behind = clip_win(1000, 100, 2800, 1200, 22, CLIP_WIN_VISIBLE);
-    ownedFg = clip_win(1100, 80, 2600, 1100, 11,
-                       CLIP_WIN_VISIBLE | CLIP_WIN_TOOL | CLIP_WIN_FALLBACK_SKIP);
-    pick = Util_PickClipProcess(&ownedFg, &behind, 1, &crop);
-    EXPECT(pick.processId == 11);
-    EXPECT(pick.source == CLIP_SOURCE_FOREGROUND);
-
-    sideFg = clip_win(4300, 100, 5000, 700, 33, CLIP_WIN_VISIBLE);
-    inside = clip_win(1200, 100, 3000, 1000, 44, CLIP_WIN_VISIBLE);
-    pick = Util_PickClipProcess(&sideFg, &inside, 1, &crop);
-    EXPECT(pick.processId == 44);
-    EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
-
-    tool = clip_win(1000, 100, 1800, 600, 55, CLIP_WIN_VISIBLE | CLIP_WIN_TOOL);
-    {
-        ClipWindow zOrder[2];
-        zOrder[0] = tool;
-        zOrder[1] = inside;
-        pick = Util_PickClipProcess(&sideFg, zOrder, 2, &crop);
-        EXPECT(pick.processId == 44);
-        EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
-    }
-
-    ours = clip_win(1000, 100, 2000, 800, 1, CLIP_WIN_VISIBLE | CLIP_WIN_OURS);
-    pick = Util_PickClipProcess(&ours, &inside, 1, &crop);
-    EXPECT(pick.processId == 44);
-    EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
-
-    /* Centre sits in the side strip, but the body crosses the crop. */
-    overlap = clip_win(4000, 100, 4500, 700, 66, CLIP_WIN_VISIBLE);
-    pick = Util_PickClipProcess(&overlap, &inside, 1, &crop);
-    EXPECT(pick.processId == 66);
-    EXPECT(pick.source == CLIP_SOURCE_FOREGROUND);
-
-    edgeTouch = clip_win(4240, 100, 5000, 700, 77, CLIP_WIN_VISIBLE);
-    pick = Util_PickClipProcess(&edgeTouch, &inside, 1, &crop);
-    EXPECT(pick.processId == 44);
-    EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
-
-    pick = Util_PickClipProcess(&tool, &inside, 1, &crop);
-    EXPECT(pick.processId == 55);
-    EXPECT(pick.source == CLIP_SOURCE_FOREGROUND);
-
-    {
-        ClipWindow unreadable = clip_win(1000, 100, 2000, 800, 0, CLIP_WIN_VISIBLE);
-        pick = Util_PickClipProcess(&unreadable, &inside, 1, &crop);
-        EXPECT(pick.processId == 44);
-        EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
-    }
-
-    pick = Util_PickClipProcess(&sideFg, &sideFg, 1, &crop);
-    EXPECT(pick.processId == 0);
-    EXPECT(pick.source == CLIP_SOURCE_NONE);
-
-    pick = Util_PickClipProcess(&ownedFg, NULL, 0, NULL);
-    EXPECT(pick.processId == 0);
-    EXPECT(pick.source == CLIP_SOURCE_NONE);
-
-    {
-        ClipWindow plain = clip_win(1000, 100, 2000, 800, 11, CLIP_WIN_VISIBLE);
-        pick = Util_PickClipProcess(&plain, NULL, 0, NULL);
-        EXPECT(pick.processId == 11);
-        EXPECT(pick.source == CLIP_SOURCE_FALLBACK);
+    /* Owner's 21:9 crop of a 5120x1440 monitor. */
+    const RECT crop = { 880, 0, 4240, 1440 };
+    const ClipWindow game = { { 1000, 100, 3000, 1200 }, 11, VIS };
+    const ClipWindow gameFg = { { 1000, 100, 3000, 1200 }, 11, VIS | FG };
+    const ClipWindow chatInStrip = { { 4300, 100, 5000, 700 }, 22, VIS | FG };
+    const ClipWindow desktop = { { 0, -1080, 5120, 1440 }, 33, VIS | FG | CLIP_WIN_SHELL };
+    const ClipWindow taskbar = { { 0, 1392, 5120, 1440 }, 33,
+                                 VIS | FG | CLIP_WIN_SHELL | CLIP_WIN_TOOL };
+    const ClipWindow cloaked = { { 0, 0, 5120, 1392 }, 33, VIS | CLIP_WIN_CLOAKED };
+    const ClipWindow tool = { { 1100, 200, 1800, 600 }, 44, VIS | CLIP_WIN_TOOL };
+    const ClipWindow ownedGameFg = { { 1000, 100, 3000, 1200 }, 55,
+                                     VIS | FG | CLIP_WIN_TOOL | CLIP_WIN_NOACTIVATE };
+    const ClipWindow titledBehind = { { 900, 50, 3500, 1300 }, 66, VIS };
+    const ClipWindow chatAtEdge = { { 4240, 100, 5000, 700 }, 22, VIS | FG };
+    const ClipWindow ourBarFg = { { 2000, 0, 2600, 60 }, OWN_PID, VIS | FG };
+    const ClipCase cases[] = {
+        { "plain focused game", { gameFg }, 1, 0 },
+        { "focused owned game", { ownedGameFg, titledBehind }, 2, 0 },
+        { "focused chat in the side strip, game in the crop", { chatInStrip, game }, 2, 1 },
+        { "desktop focused, game in the crop", { game, desktop }, 2, 0 },
+        { "taskbar focused, game in the crop", { taskbar, game }, 2, 1 },
+        { "cloaked untitled window above the game", { chatInStrip, cloaked, game }, 3, 2 },
+        { "topmost tool window above the game", { chatInStrip, tool, game }, 3, 2 },
+        { "focused frame ends exactly at the crop edge", { chatAtEdge, game }, 2, 1 },
+        { "our own window focused over the game", { ourBarFg, game }, 2, 1 },
+        { "nothing eligible", { chatInStrip, cloaked, desktop }, 3, -1 },
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+        int got = Util_PickClipWindow(cases[i].wins, cases[i].count, crop, OWN_PID);
+        g_ran++;
+        if (got != cases[i].want) {
+            fprintf(stderr, "FAIL clip case '%s': picked %d, want %d\n",
+                    cases[i].name, got, cases[i].want);
+            g_failed++;
+        }
     }
 }
+
+#undef OWN_PID
+#undef FG
+#undef VIS
 
 int main(void) {
     char exeDir[MAX_PATH];
     char iniPath[MAX_PATH];
 
-    test_clip_pick();
-
     if (!setup_sandbox(exeDir, sizeof(exeDir), iniPath, sizeof(iniPath))) {
-        printf("ran %d, failed %d\n", g_ran, g_failed);
-        return g_failed ? 1 : 2;
+        return 2;
     }
 
     printf("config ini: %s\n", iniPath);
@@ -424,6 +381,7 @@ int main(void) {
     test_config(iniPath);
     test_markers();
     test_profiles(exeDir);
+    test_clip_pick();
     printf("ran %d, failed %d\n", g_ran, g_failed);
     return g_failed ? 1 : 0;
 }
