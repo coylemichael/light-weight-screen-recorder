@@ -18,6 +18,7 @@
 #include "audio_device.h"
 #include "aac_encoder.h"
 #include "replay_buffer.h"
+#include "util.h"
 #include "logger.h"
 #include "constants.h"
 #include "mem_utils.h"
@@ -305,28 +306,22 @@ static void UpdateReplayRAMEstimate(HWND hwnd) {
         }
     }
     
-    /* Calculate estimate: ~0.1 bits per pixel for compressed NVENC H.264/H.265
-     * This gives roughly 50-60 Mbps for 1080p60, which matches typical recordings */
-    double bitsPerPixel = 0.1;
-    double bitsPerFrame = (double)(width * height) * bitsPerPixel;
-    double bitsPerSecond = bitsPerFrame * fps;
-    double totalBits = bitsPerSecond * duration;
-    double totalMB = totalBits / 8.0 / 1024.0 / 1024.0;
+    QualityPreset quality = (QualityPreset)SendMessage(GetDlgItem(hwnd, ID_CMB_QUALITY), CB_GETCURSEL, 0, 0);
+    int totalMB = ReplayBuffer_EstimateRAMUsage(duration, width, height, fps, quality);
     
     char ramText[128];
-    if (totalMB >= 1024.0) {
-        snprintf(ramText, sizeof(ramText), "~%.1f GB RAM", totalMB / 1024.0);
+    if (totalMB >= 1024) {
+        snprintf(ramText, sizeof(ramText), "up to ~%.1f GB RAM", totalMB / 1024.0);
     } else {
-        snprintf(ramText, sizeof(ramText), "~%.0f MB RAM", totalMB);
+        snprintf(ramText, sizeof(ramText), "up to ~%d MB RAM", totalMB);
     }
     
     SetWindowTextA(GetDlgItem(hwnd, ID_STATIC_REPLAY_RAM), ramText);
     
-    /* Update detailed calculation - show bitrate estimate */
-    double mbps = bitsPerSecond / 1000000.0;
+    double mbps = Util_VideoBitrateCeiling(width, height, fps, quality) / 1000000.0;
     char calcText[256];
     snprintf(calcText, sizeof(calcText), 
-             "%dx%d @ %d fps (~%.0f Mbps)", 
+             "%dx%d @ %d fps (max %.0f Mbps)", 
              width, height, fps, mbps);
     SetWindowTextA(GetDlgItem(hwnd, ID_STATIC_REPLAY_CALC), calcText);
 }
@@ -807,10 +802,10 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
         layout->controlX, layout->y, layout->controlW, 120, hwnd, (HMENU)ID_CMB_QUALITY, s_hInstance, NULL);
     CHECK_CTL(ctl);
     SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"Good ~60 Mbps (YouTube, TikTok)");
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"High ~75 Mbps (Discord, Twitter/X)");
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"Ultra ~90 Mbps (Archival, editing)");
-    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"Lossless ~130 Mbps (No artifacts)");
+    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"Good (smaller files)");
+    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"High");
+    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"Ultra");
+    SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)L"Maximum (largest files)");
     SendMessage(ctl, CB_SETCURSEL, g_config.quality, 0);
     AddToSection(ctl, s_videoControls, &s_videoControlCount);
     layout->y += layout->rowH;
@@ -1375,6 +1370,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             g_config.quality = newQuality;
                             Logger_Log("Quality changed: %d -> %d\n", oldQuality, newQuality);
                             ScheduleReplayPipelineReload(REPLAY_RELOAD_QUALITY);
+                            UpdateReplayRAMEstimate(hwnd);
                         }
                     }
                     break;

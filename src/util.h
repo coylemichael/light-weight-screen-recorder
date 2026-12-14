@@ -9,10 +9,11 @@
 #include <windows.h>
 #include "config.h"
 
-// Calculate video bitrate based on quality preset
-// Uses ShadowPlay-style scaling: base bitrate scales with resolution and FPS
-// Returns bitrate in bits per second
-UINT32 Util_CalculateBitrate(int width, int height, int fps, QualityPreset quality);
+// Encoder quality floor (QP) for a preset
+int Util_QualityPresetQP(QualityPreset quality);
+
+// Most video bits per second a preset may use at this size and frame rate
+UINT32 Util_VideoBitrateCeiling(int width, int height, int fps, QualityPreset quality);
 
 // Calculate aspect ratio crop rectangle centered on source bounds
 // Returns the cropped RECT; ratioW/ratioH define the target aspect (e.g., 16, 9)

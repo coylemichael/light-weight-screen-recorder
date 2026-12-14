@@ -52,7 +52,7 @@ static IMFMediaType* CreateHEVCMediaType(const MuxerConfig* config) {
     HRESULT hr = MFCreateMediaType(&videoType);
     if (FAILED(hr)) return NULL;
     
-    UINT32 bitrate = Util_CalculateBitrate(config->width, config->height, 
+    UINT32 bitrate = Util_VideoBitrateCeiling(config->width, config->height, 
                                            config->fps, config->quality);
     
     hr = videoType->lpVtbl->SetGUID(videoType, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
