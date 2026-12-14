@@ -600,6 +600,27 @@ static BOOL ForegroundCoversCapturedOutput(void) {
            wr.right >= out.right && wr.bottom >= out.bottom;
 }
 
+static void CreateAcceptedSaveDirectory(const char* filePath) {
+    char dir[MAX_PATH];
+    char* slash;
+    DWORD attr;
+    DWORD err;
+
+    if (!filePath || !filePath[0]) return;
+    strncpy(dir, filePath, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = '\0';
+    slash = strrchr(dir, '\\');
+    if (!slash || slash == dir) return;
+    *slash = '\0';
+    if (CreateDirectoryA(dir, NULL)) return;
+    err = GetLastError();
+    if (err == ERROR_ALREADY_EXISTS) {
+        attr = GetFileAttributesA(dir);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+    }
+    ReplayLog("SaveAsync: directory not created: %s (%lu)\n", dir, err);
+}
+
 ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
                                         HWND notifyWindow, UINT notifyMessage) {
     LONG currentState;
@@ -660,7 +681,8 @@ ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
     InterlockedExchange(&state->saveSuccess, FALSE);
     state->notifyWindow = notifyWindow;
     state->notifyMessage = notifyMessage;
-    
+    CreateAcceptedSaveDirectory(state->savePath);
+
     // Signal save request - buffer thread will handle it and post notification when done
     SetEvent(state->hSaveRequestEvent);
     

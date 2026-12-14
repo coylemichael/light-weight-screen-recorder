@@ -634,7 +634,6 @@ static void BuildGameSavePath(char* outPath, int outSize, const char* prefix,
     if (gameName && gameName[0] != '\0') {
         char folder[MAX_PATH];
         snprintf(folder, sizeof(folder), "%s\\%s", g_config.savePath, gameName);
-        CreateDirectoryA(folder, NULL);
         snprintf(outPath, outSize, "%s\\%s_%04d%02d%02d_%02d%02d%02d.mp4",
             folder, gameName,
             (int)st.wYear, (int)st.wMonth, (int)st.wDay,
