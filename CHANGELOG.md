@@ -8,6 +8,7 @@ Each entry: `**Title** — short description.`
 
 ### Added
 - **On-screen save notice** — A small notice on the replay monitor says that a clip saved, with its length and file name, or says why it did not: replay stopped, buffer not ready, a save already writing, no new frames from the screen, or a missing save folder. Auto-clip saves, dropped auto-clips and markers show it too. The window is click-through, never takes focus, and is excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), so it is not in clips. New module `src/notice.c`; `ReplayBuffer_SaveAsync` now returns a `ReplaySaveStatus`.
+- **Clips folder button on the control bar** — A folder button left of the gear opens the save folder in Explorer, creating it first when it is missing. It runs the same `OpenClipsFolder` as the tray menu item.
 - **"Open clips folder" in the tray menu** — Opens the save folder, creating it first when it is missing.
 - **CI build and unit tests** — `.github/workflows/ci.yml` builds every pull request and runs `build.bat test`, a CPU-only test exe (`tests/test_main.c`) for config clamps, game profiles, marker times, bitrate ceilings, clip file names and the clip naming rule.
 - **`scripts/probe-app.ps1`** — Starts the real exe, presses the save key and prints startup time, CPU, memory, save latency, clip bitrate and the longest gap between video frames. `-Stress` plays a noise window so runs can be compared.
