@@ -47,6 +47,9 @@ function Get-MaxVideoGapMs([string]$path) {
     for ($i = 1; $i -lt $pts.Count; $i++) { $d = $pts[$i] - $pts[$i - 1]; if ($d -gt $max) { $max = $d } }
     [math]::Round($max * 1000, 1)
 }
+# The app's temporary names, counted apart from clips
+$tempClipName = '\.lwsr-(partial|recording)\.mp4$'
+function Get-Clips { Get-ChildItem $saveDir -Recurse -Filter '*.mp4' | Where-Object Name -notmatch $tempClipName }
 
 function Get-ProcessWindows([int]$processId) {
     $found = [System.Collections.Generic.List[IntPtr]]::new()
@@ -181,12 +184,12 @@ try {
 
     $latencies = @()
     for ($i = 0; $i -lt $Saves; $i++) {
-        $before = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4').Count
+        $before = @(Get-Clips).Count
         $press = [Diagnostics.Stopwatch]::StartNew()
         [Probe.U32]::keybd_event($saveKey, 0, 0, [UIntPtr]::Zero); [Probe.U32]::keybd_event($saveKey, 0, 2, [UIntPtr]::Zero)
         $done = -1
         while ($press.ElapsedMilliseconds -lt 20000) {
-            $now = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4')
+            $now = @(Get-Clips)
             if ($now.Count -gt $before) {
                 $f = $now | Sort-Object LastWriteTime | Select-Object -Last 1
                 try { $s = [IO.File]::Open($f.FullName, 'Open', 'Read', 'None'); $s.Dispose(); $done = $press.ElapsedMilliseconds; break } catch { }
@@ -209,8 +212,9 @@ try {
     if ($hadIni) { Copy-Item $backup $ini -Force; Remove-Item $backup } else { Remove-Item $ini -ErrorAction SilentlyContinue }
 }
 
-$clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4' | Sort-Object LastWriteTime)
+$clips = @(Get-Clips | Sort-Object LastWriteTime)
 $result.clips = $clips.Count
+$result.leftover_temp_files = @(Get-ChildItem $saveDir -Recurse -File | Where-Object Name -match $tempClipName).Count
 $result.clip_seconds_each = @($clips | ForEach-Object { [math]::Round([double](ffprobe -v error -show_entries format=duration -of csv=p=0 $_.FullName), 2) })
 $result.max_video_gap_ms_each = @($clips | ForEach-Object { Get-MaxVideoGapMs $_.FullName })
 if ($clips) {
