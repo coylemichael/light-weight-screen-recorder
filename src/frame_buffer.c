@@ -16,7 +16,6 @@
  */
 
 #include "frame_buffer.h"
-#include "mp4_muxer.h"
 #include "logger.h"
 #include "constants.h"
 #include "leak_tracker.h"
@@ -25,18 +24,18 @@
 // Alias for logging
 #define BufLog Logger_Log
 
-// Free a single frame
-static void FreeFrame(BufferedFrame* frame) {
-    LWSR_ASSERT(frame != NULL);
-    if (frame->data) {
+static void ReleasePayload(FramePayload* payload) {
+    if (payload && InterlockedDecrement(&payload->refs) == 0) {
         LEAK_TRACK_FRAME_BUFFER_FREE();
-        free(frame->data);
-        frame->data = NULL;
+        free(payload->data);
+        free(payload);
     }
-    frame->size = 0;
-    frame->timestamp = 0;
-    frame->duration = 0;
-    frame->isKeyframe = FALSE;
+}
+
+static void ReleaseFrame(BufferedFrame* frame) {
+    LWSR_ASSERT(frame != NULL);
+    ReleasePayload(frame->payload);
+    ZeroMemory(frame, sizeof(*frame));
 }
 
 // Evict oldest frames until buffer duration is under maxDuration
@@ -58,7 +57,7 @@ static void EvictOldFrames(FrameBuffer* buf, LONGLONG newTimestamp) {
         }
         
         // Evict oldest frame
-        FreeFrame(oldest);
+        ReleaseFrame(oldest);
         buf->tail = (buf->tail + 1) % buf->capacity;
         buf->count--;
         evicted++;
@@ -67,7 +66,7 @@ static void EvictOldFrames(FrameBuffer* buf, LONGLONG newTimestamp) {
     // Also check capacity limit
     while (buf->count >= buf->capacity) {
         BufferedFrame* oldest = &buf->frames[buf->tail];
-        FreeFrame(oldest);
+        ReleaseFrame(oldest);
         buf->tail = (buf->tail + 1) % buf->capacity;
         buf->count--;
         evicted++;
@@ -164,7 +163,7 @@ void FrameBuffer_Shutdown(FrameBuffer* buf) {
         
         // Free all frames
         for (int i = 0; i < buf->capacity; i++) {
-            FreeFrame(&buf->frames[i]);
+            ReleaseFrame(&buf->frames[i]);
         }
         
         SAFE_FREE(buf->frames);
@@ -196,35 +195,34 @@ BOOL FrameBuffer_Add(FrameBuffer* buf, EncodedFrame* frame) {
     LWSR_ASSERT(buf->count == 0 ||
                 frame->timestamp >= buf->frames[(buf->head - 1 + buf->capacity) % buf->capacity].timestamp);
     
+    FramePayload* payload = (FramePayload*)malloc(sizeof(FramePayload));
+    LEAK_TRACK_NVENC_FRAME_FREE();
+    if (!payload) {
+        BufLog("FrameBuffer_Add: payload allocation failed, frame dropped\n");
+        free(frame->data);
+        frame->data = NULL;
+        frame->size = 0;
+        return FALSE;
+    }
+    LEAK_TRACK_FRAME_BUFFER_ALLOC();
+    payload->refs = 1;
+    payload->size = frame->size;
+    payload->data = frame->data;
+    frame->data = NULL;
+    frame->size = 0;
+    
     EnterCriticalSection(&buf->lock);
     
     // Evict old frames based on timestamp (keeps last maxDuration seconds)
     EvictOldFrames(buf, frame->timestamp);
     
-    // Add to buffer (take ownership of data)
-    // Note: This transfers ownership from NVENC (allocated there) to FrameBuffer
-    // Track as: NVENC free (releasing) + FrameBuffer alloc (acquiring)
     BufferedFrame* slot = &buf->frames[buf->head];
+    LWSR_ASSERT(slot->payload == NULL);
     
-    // Free any existing data in slot (shouldn't happen after eviction)
-    if (slot->data) {
-        LEAK_TRACK_FRAME_BUFFER_FREE();
-        free(slot->data);
-    }
-    
-    // Transfer ownership: NVENC releases, FrameBuffer acquires
-    LEAK_TRACK_NVENC_FRAME_FREE();
-    LEAK_TRACK_FRAME_BUFFER_ALLOC();
-    
-    slot->data = frame->data;
-    slot->size = frame->size;
+    slot->payload = payload;
     slot->timestamp = frame->timestamp;
     slot->duration = frame->duration;
     slot->isKeyframe = frame->isKeyframe;
-    
-    // Clear frame's pointer (we own it now)
-    frame->data = NULL;
-    frame->size = 0;
     
     buf->head = (buf->head + 1) % buf->capacity;
     buf->count++;
@@ -281,7 +279,7 @@ size_t FrameBuffer_GetMemoryUsage(FrameBuffer* buf) {
     size_t total = 0;
     int idx = buf->tail;
     for (int i = 0; i < buf->count; i++) {
-        total += buf->frames[idx].size;
+        total += buf->frames[idx].payload->size;
         idx = (idx + 1) % buf->capacity;
     }
     
@@ -290,10 +288,8 @@ size_t FrameBuffer_GetMemoryUsage(FrameBuffer* buf) {
     return total;
 }
 
-// Get copies of frames for external muxing (caller must free)
-// Deep copies all data under lock to prevent use-after-free from eviction
 // CRITICAL: Always starts from the first keyframe to ensure valid HEVC decoding
-BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, MuxerSample** outFrames, int* outCount,
+BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, BufferedFrame** outFrames, int* outCount,
                                     LONGLONG* outOriginTimestamp) {
     // Preconditions
     LWSR_ASSERT(buf != NULL);
@@ -322,7 +318,7 @@ BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, MuxerSample** outFrames, i
     int startOffset = 0;
     for (int i = 0; i < count; i++) {
         BufferedFrame* src = &buf->frames[(buf->tail + i) % buf->capacity];
-        if (src->data && src->size > 0 && src->isKeyframe) {
+        if (src->isKeyframe) {
             startOffset = i;
             BufLog("GetFramesForMuxing: Starting at keyframe offset %d (skipped %d frames)\n", 
                    startOffset, startOffset);
@@ -339,70 +335,45 @@ BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, MuxerSample** outFrames, i
     }
     
     // Allocate output array with overflow check (actualCount > 0 guaranteed above).
-    size_t allocSize = (size_t)actualCount * sizeof(MuxerSample);
-    if (allocSize / (size_t)actualCount != sizeof(MuxerSample)) {
+    size_t allocSize = (size_t)actualCount * sizeof(BufferedFrame);
+    if (allocSize / (size_t)actualCount != sizeof(BufferedFrame)) {
         LeaveCriticalSection(&buf->lock);
         return FALSE;  // Overflow
     }
-    MuxerSample* frames = (MuxerSample*)malloc(allocSize);
+    BufferedFrame* frames = (BufferedFrame*)malloc(allocSize);
     if (!frames) {
         LeaveCriticalSection(&buf->lock);
         return FALSE;
     }
     
-    // Find first timestamp for normalization (from the keyframe we're starting at)
-    LONGLONG firstTimestamp = 0;
-    BufferedFrame* firstFrame = &buf->frames[(buf->tail + startOffset) % buf->capacity];
-    if (firstFrame->data && firstFrame->size > 0) {
-        firstTimestamp = firstFrame->timestamp;
-    }
+    LONGLONG firstTimestamp = buf->frames[(buf->tail + startOffset) % buf->capacity].timestamp;
     if (outOriginTimestamp) *outOriginTimestamp = firstTimestamp;
     
-    // Zero-initialize to ensure safe cleanup on partial allocation failure
-    memset(frames, 0, allocSize);
-    
-    // Deep copy under lock prevents use-after-free vs concurrent eviction.
-    // Bound: up to MAX_BUFFER_CAPACITY (20 min @240fps) malloc+memcpy stalls the producer;
-    // acceptable because save is a deliberate user action, not realtime.
-    int copiedCount = 0;
-    BOOL allocFailed = FALSE;
-    for (int i = startOffset; i < count && !allocFailed; i++) {
-        BufferedFrame* src = &buf->frames[(buf->tail + i) % buf->capacity];
-        if (src->data && src->size > 0) {
-            frames[copiedCount].data = (BYTE*)malloc(src->size);
-            if (frames[copiedCount].data) {
-                memcpy(frames[copiedCount].data, src->data, src->size);
-                frames[copiedCount].size = src->size;
-                frames[copiedCount].timestamp = src->timestamp - firstTimestamp;
-                frames[copiedCount].duration = src->duration;
-                frames[copiedCount].isKeyframe = src->isKeyframe;
-                copiedCount++;
-            } else {
-                // Allocation failed - will clean up after releasing lock
-                allocFailed = TRUE;
-            }
-        }
+    for (int i = 0; i < actualCount; i++) {
+        BufferedFrame* src = &buf->frames[(buf->tail + startOffset + i) % buf->capacity];
+        LWSR_ASSERT(src->payload != NULL);
+        InterlockedIncrement(&src->payload->refs);
+        frames[i] = *src;
+        frames[i].timestamp -= firstTimestamp;
     }
     
     LeaveCriticalSection(&buf->lock);
     
-    // Free the array if no frames were successfully copied or allocation failed
-    if (copiedCount == 0 || allocFailed) {
-        // Free any frames that were copied before failure
-        for (int i = 0; i < copiedCount; i++) {
-            if (frames[i].data) free(frames[i].data);
-        }
-        free(frames);
-        return FALSE;
-    }
-    
     *outFrames = frames;
-    *outCount = copiedCount;
+    *outCount = actualCount;
     return TRUE;
 }
 
+void FrameBuffer_ReleaseFrames(BufferedFrame* frames, int count) {
+    if (!frames) return;
+    for (int i = 0; i < count; i++) {
+        ReleasePayload(frames[i].payload);
+    }
+    free(frames);
+}
+
 // Written once at startup before any consumer touches seqHeader/seqHeaderSize.
-// Lock is taken here for symmetry only; readers (replay_buffer.c HandleSaveRequest)
+// Lock is taken here for symmetry only; readers (replay_buffer.c SaveJob_Create)
 // access these fields lock-free, which is safe under the write-once contract.
 void FrameBuffer_SetSequenceHeader(FrameBuffer* buf, const BYTE* header, DWORD size) {
     // Preconditions
