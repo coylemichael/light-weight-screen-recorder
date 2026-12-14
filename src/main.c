@@ -153,10 +153,14 @@ static HANDLE g_mutex = NULL;
 static const char* const MUTEX_NAME = "LightweightScreenRecorderMutex";
 
 static void ActivateExistingInstance(void) {
-    AllowSetForegroundWindow(ASFW_ANY);
     for (int attempt = 0; attempt < 20; attempt++) {
         HWND existing = FindWindowA("LWSRControl", NULL);
         if (existing) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(existing, &pid);
+            if (pid != 0) {
+                AllowSetForegroundWindow(pid);
+            }
             PostMessage(existing, WM_TRAYICON, 0, WM_LBUTTONUP);
             return;
         }

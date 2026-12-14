@@ -12,10 +12,16 @@
 #include "logger.h"
 
 /* Tray icon state */
+typedef enum {
+    TRAY_ICON_SOURCE_NONE = 0,
+    TRAY_ICON_SOURCE_RESOURCE = 1,
+    TRAY_ICON_SOURCE_STOCK = 2
+} TrayIconSource;
+
 static NOTIFYICONDATAA g_iconData = {0};
 static BOOL g_minimizedToTray = FALSE;
 static HICON g_trayHIcon = NULL;
-static int g_iconSource = 0;
+static TrayIconSource g_iconSource = TRAY_ICON_SOURCE_NONE;
 static BOOL g_overlayWasVisible = FALSE;
 static BOOL g_settingsWasVisible = FALSE;
 
@@ -35,7 +41,7 @@ BOOL TrayIcon_Add(HWND controlWnd) {
 
     if (!g_trayHIcon) {
         g_trayHIcon = LoadTrayIconFromResource();
-        g_iconSource = g_trayHIcon ? 1 : 2;
+        g_iconSource = g_trayHIcon ? TRAY_ICON_SOURCE_RESOURCE : TRAY_ICON_SOURCE_STOCK;
     }
     g_iconData.hIcon = g_trayHIcon ? g_trayHIcon : LoadIcon(NULL, IDI_APPLICATION);
     strncpy(g_iconData.szTip, "LWSR - Screen Recorder", sizeof(g_iconData.szTip) - 1);
@@ -50,9 +56,9 @@ BOOL TrayIcon_Add(HWND controlWnd) {
 }
 
 void TrayIcon_LogIconSource(void) {
-    if (g_iconSource == 1) {
+    if (g_iconSource == TRAY_ICON_SOURCE_RESOURCE) {
         Logger_Log("TrayIcon_Add: loaded icon from exe resource 1\n");
-    } else if (g_iconSource == 2) {
+    } else if (g_iconSource == TRAY_ICON_SOURCE_STOCK) {
         Logger_Log("TrayIcon_Add: resource icon load failed, using IDI_APPLICATION\n");
     }
 }
