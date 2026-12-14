@@ -448,11 +448,9 @@ static char g_timerText[64] = "00:00";
 
 // Replay save context for sidecar writing
 static ULONGLONG g_replaySaveRequestMs = 0;
-static char g_replaySavePath[MAX_PATH] = {0};
 
 // Auto-clip save context
 static ULONGLONG g_autoClipSaveRequestMs = 0;
-static char g_autoClipSavePath[MAX_PATH] = {0};
 static char g_autoClipGameName[64] = {0};  // Foreground process at kill time
 
 // Debounce flag: gates both F5 (HOTKEY_REPLAY_SAVE) and auto-clip save paths
@@ -2152,8 +2150,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 
                 // Capture save context for sidecar writing
                 g_replaySaveRequestMs = GetTickCount64();
-                strncpy(g_replaySavePath, filename, MAX_PATH - 1);
-                g_replaySavePath[MAX_PATH - 1] = '\0';
                 
                 // Request async save - will post WM_REPLAY_SAVE_COMPLETE when done
                 BOOL started = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
@@ -2174,18 +2170,17 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_REPLAY_SAVE_COMPLETE: {
             // Async save completed - wParam contains success status
             BOOL success = (BOOL)wParam;
+            ReplaySaveResult* result = (ReplaySaveResult*)lParam;
             Logger_Log("WM_REPLAY_SAVE_COMPLETE received: success=%d\n", success);
             InterlockedExchange(&g_replaySaveInFlight, 0);
             
             if (success) {
                 // Write marker sidecar file for replay if any markers exist
-                if (Markers_GetCount(&g_replayBuffer.markers) > 0 && g_replaySavePath[0]) {
-                    ULONGLONG clipMs = (ULONGLONG)lParam;
+                if (Markers_GetCount(&g_replayBuffer.markers) > 0 && result) {
+                    ULONGLONG clipMs = result->clipMs;
                     ULONGLONG startMs = (g_replaySaveRequestMs > clipMs)
                                         ? (g_replaySaveRequestMs - clipMs) : 0;
-                    const char* clipPath = g_replayBuffer.savePath[0]
-                                           ? g_replayBuffer.savePath : g_replaySavePath;
-                    Markers_WriteSidecar(&g_replayBuffer.markers, clipPath,
+                    Markers_WriteSidecar(&g_replayBuffer.markers, result->path,
                                         startMs, g_replaySaveRequestMs);
                 }
                 
@@ -2199,6 +2194,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             } else {
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
             }
+            free(result);
             return 0;
         }
         
@@ -2251,8 +2247,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             BuildGameSavePath(filename, sizeof(filename), "AutoClip", g_autoClipGameName);
             
             g_autoClipSaveRequestMs = GetTickCount64();
-            strncpy(g_autoClipSavePath, filename, MAX_PATH - 1);
-            g_autoClipSavePath[MAX_PATH - 1] = '\0';
             
             BOOL started = ReplayBuffer_SaveAsync(&g_replayBuffer, filename,
                                                   hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
@@ -2270,23 +2264,23 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         
         case WM_AUTOCLIP_SAVE_COMPLETE: {
             BOOL success = (BOOL)wParam;
+            ReplaySaveResult* result = (ReplaySaveResult*)lParam;
             Logger_Log("WM_AUTOCLIP_SAVE_COMPLETE: success=%d\n", success);
             InterlockedExchange(&g_replaySaveInFlight, 0);
             DebugConsole_Print("SAVE %s\n", success ? "COMPLETE - clip saved!" : "FAILED");
             if (success) {
                 /* Write companion .txt and .bmp next to the clip (debug mode only) */
-                if (DebugConsole_IsOpen()) {
+                if (DebugConsole_IsOpen() && result) {
                     KillFeedSampler* kfs = (KillFeedSampler*)g_replayBuffer.killFeedSampler;
                     if (kfs) {
-                        const char* clipPath = g_replayBuffer.savePath[0]
-                                               ? g_replayBuffer.savePath : g_autoClipSavePath;
-                        KillFeedSampler_WriteTriggerContext(kfs, clipPath, TRUE);
+                        KillFeedSampler_WriteTriggerContext(kfs, result->path, TRUE);
                     }
                 }
                 PlaySound(TEXT("SystemNotification"), NULL, SND_ALIAS | SND_ASYNC);
             } else {
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
             }
+            free(result);
             return 0;
         }
         

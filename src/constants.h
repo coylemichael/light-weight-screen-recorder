@@ -407,8 +407,8 @@ void Logger_Log(const char* fmt, ...);
 #define WM_TRAYICON                 (WM_USER + 100)
 
 /* Async replay save completion notification. wParam = success (BOOL),
- * lParam = saved clip duration in ms (0 when the save failed). Also used for
- * WM_AUTOCLIP_SAVE_COMPLETE. */
+ * lParam = ReplaySaveResult* on success (may be NULL), which the receiver
+ * frees; NULL on failure. Also used for WM_AUTOCLIP_SAVE_COMPLETE. */
 #define WM_REPLAY_SAVE_COMPLETE     (WM_USER + 200)
 
 /* Legacy single-instance stop signal handled by overlay.c. */

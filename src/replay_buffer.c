@@ -1578,9 +1578,19 @@ static void BufferThread_FeedAutoClipSampler(CaptureState* capture,
     }
 }
 
-/* Every accepted save request ends here. The UI clears its in-flight flag only
- * on the posted message, so a request that skips it blocks all later saves. */
-static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULONGLONG clipMs) {
+/* Every accepted save request ends here, with the job that wrote the clip or
+ * NULL when nothing was saved. The UI clears its in-flight flag only on the
+ * posted message, so a request that skips it blocks all later saves. */
+static void BufferThread_CompleteSave(ReplayBufferState* state, const SaveJob* job) {
+    BOOL saveOk = job && job->ok;
+    ReplaySaveResult* result = NULL;
+    if (saveOk) {
+        result = (ReplaySaveResult*)malloc(sizeof(*result));
+        if (result) {
+            result->clipMs = job->clipMs;
+            memcpy(result->path, job->path, sizeof(result->path));
+        }
+    }
     InterlockedExchange(&state->saveSuccess, saveOk);
 
     /* Snapshot notification target before signaling/clearing so a fast
@@ -1593,10 +1603,12 @@ static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULO
 
     SetEvent(state->hSaveCompleteEvent);
 
-    if (notifyWnd && notifyMsg) {
-        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)clipMs);
+    if (notifyWnd && notifyMsg &&
+        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)result)) {
         ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
                   (void*)notifyWnd, notifyMsg, saveOk);
+    } else {
+        free(result);
     }
 
     InterlockedExchange(&state->savePending, 0);
@@ -1613,18 +1625,14 @@ static SaveJob* BufferThread_StartSave(ReplayBufferState* state, ReplayVideoStat
         SaveJob_ReleaseSamples(job);
         free(job);
     }
-    BufferThread_CompleteSave(state, FALSE, 0);
+    BufferThread_CompleteSave(state, NULL);
     return NULL;
 }
 
 /* Call once the job's worker has exited, which is after its file was closed */
 static void BufferThread_FinishSave(ReplayBufferState* state, SaveJob* job) {
     LWSR_ASSERT(WaitForSingleObject(job->worker, 0) == WAIT_OBJECT_0);
-    if (job->ok && job->path[0]) {
-        strncpy(state->savePath, job->path, MAX_PATH - 1);
-        state->savePath[MAX_PATH - 1] = '\0';
-    }
-    BufferThread_CompleteSave(state, job->ok, job->ok ? job->clipMs : 0);
+    BufferThread_CompleteSave(state, job);
     SAFE_CLOSE_HANDLE(job->worker);
     free(job);
 }
@@ -1642,7 +1650,7 @@ static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
     }
     if (stabilizeWait == WAIT_OBJECT_0 + 1) {
         ReplayLog("Save requested during reinit - rejecting (access lost)\n");
-        BufferThread_CompleteSave(state, FALSE, 0);
+        BufferThread_CompleteSave(state, NULL);
     }
 
     if (Capture_ReinitDuplication(capture)) {
