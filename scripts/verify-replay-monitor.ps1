@@ -15,10 +15,11 @@ Needs two monitors and NVENC.
   -Scenario ToggleRace      change the monitor, untick Enable replay buffer at once; the buffer must stay off
   -Scenario NoAudio         audio capture off; the clip has one video stream and no audio stream
   -Scenario Audio           captures the default output device and plays a Windows sound on it; the clip has audio streams as long as the video
+  -Scenario Color           shows red, green, blue and gray patches; the clip must reproduce them within 6 levels
 The AutoClip scenarios bind a test profile to whatever process is in the foreground, so they do not take focus.
 #>
 param(
-    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak', 'ToggleRace', 'NoAudio', 'Audio')]
+    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak', 'ToggleRace', 'NoAudio', 'Audio', 'Color')]
     [string]$Scenario = 'Startup',
     [string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe",
     [int]$WarmupSeconds = 8
@@ -110,7 +111,7 @@ $primaryIndex = [array]::IndexOf($screens, ($screens | Where-Object Primary))
 $otherIndex = [array]::IndexOf($screens, ($screens | Where-Object { -not $_.Primary } | Select-Object -First 1))
 if ($otherIndex -lt 0) { throw 'This check needs a second monitor.' }
 $startIndex = switch ($Scenario) {
-    { $_ -in 'Startup', 'AutoClipRegion' } { $otherIndex }
+    { $_ -in 'Startup', 'AutoClipRegion', 'Color' } { $otherIndex }
     'MissingMonitor' { $screens.Count + 5 }
     default { $primaryIndex }
 }
@@ -154,7 +155,15 @@ try {
     [IO.File]::WriteAllText($ini, $text, $ansi)
 
     $started = Get-Date
-    $player = $null
+    $player = $null; $patch = $null
+    $patchColors = @([Drawing.Color]::FromArgb(255, 0, 0), [Drawing.Color]::FromArgb(0, 255, 0), [Drawing.Color]::FromArgb(0, 0, 255), [Drawing.Color]::FromArgb(128, 128, 128))
+    if ($Scenario -eq 'Color') {
+        $pb = $screens[$startIndex].Bounds
+        $patch = [Windows.Forms.Form]@{ FormBorderStyle = 'None'; StartPosition = 'Manual'; TopMost = $true; ShowInTaskbar = $false
+            Location = [Drawing.Point]::new($pb.Left + $pb.Width / 2 - 400, $pb.Top + $pb.Height / 2 - 100); Size = [Drawing.Size]::new(800, 200) }
+        0..3 | ForEach-Object { $patch.Controls.Add([Windows.Forms.Panel]@{ BackColor = $patchColors[$_]; Location = [Drawing.Point]::new($_ * 200, 0); Size = [Drawing.Size]::new(200, 200) }) }
+        $patch.Show(); 1..5 | ForEach-Object { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+    }
     if ($Scenario -eq 'Audio') { $player = [System.Media.SoundPlayer]::new("$env:WINDIR\Media\Alarm01.wav"); $player.PlayLooping() }
     $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
     $deadline = (Get-Date).AddSeconds($WarmupSeconds)
@@ -190,9 +199,16 @@ try {
             Start-Sleep -Seconds $WarmupSeconds
         }
     }
+    if ($patch) {
+        [Windows.Forms.Application]::DoEvents()
+        $shot = [Drawing.Bitmap]::new(1, 1); $g = [Drawing.Graphics]::FromImage($shot)
+        $onScreen = 0..3 | ForEach-Object { $g.CopyFromScreen($patch.Left + $_ * 200 + 100, $patch.Top + 100, 0, 0, [Drawing.Size]::new(1, 1)); $shot.GetPixel(0, 0) }
+        $patchVisible = -not (0..3 | Where-Object { $onScreen[$_].ToArgb() -ne $patchColors[$_].ToArgb() })
+    }
     if ($Scenario -ne 'RecordingLeak') { Send-Key $saveKey; Start-Sleep -Seconds 6 }
 } finally {
     if ($player) { $player.Stop() }
+    if ($patch) { $patch.Close() }
     if ($proc -and -not $proc.HasExited) {
         $control = Find-WindowWithControl $proc.Id $ID_BTN_CLOSE
         if ($control) { $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_CLOSE, [IntPtr]::Zero) }
@@ -212,6 +228,16 @@ $clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4')
 $clipCount = $clips.Count
 $streams = @($clips | Select-Object -First 1 | ForEach-Object { ffprobe -v error -show_entries stream=codec_type,duration -of csv=p=0 $_.FullName })
 $videoStreams = @($streams -match 'video').Count; $audioStreams = @($streams -match 'audio').Count
+$colorError = -1
+if ($Scenario -eq 'Color' -and $clips) {
+    $raw = Join-Path $env:TEMP "lwsr-color-$PID.rgb"
+    ffmpeg -v error -y -sseof -0.5 -i $clips[0].FullName -frames:v 1 -vf "crop=800:200:(iw-800)/2:(ih-200)/2,format=rgb24,scale=4:1:flags=area" -f rawvideo -pix_fmt rgb24 $raw
+    $got = [IO.File]::ReadAllBytes($raw); Remove-Item $raw
+    $colorError = 0
+    0..3 | ForEach-Object { $c = $patchColors[$_]; $o = $_ * 3
+        "  patch $_ : want $($c.R),$($c.G),$($c.B) got $($got[$o]),$($got[$o+1]),$($got[$o+2])"
+        $colorError = [math]::Max($colorError, [math]::Max([math]::Abs($c.R - $got[$o]), [math]::Max([math]::Abs($c.G - $got[$o+1]), [math]::Abs($c.B - $got[$o+2])))) }
+}
 $clipMb = [int](($clips | Measure-Object Length -Sum).Sum / 1MB)
 Remove-Item $saveDir -Recurse -Force
 
@@ -234,6 +260,7 @@ switch ($Scenario) {
         "stream lengths : $($streams -join '  '); spread $spread s"
         $pass = $savedOk -and $audioStreams -ge 2 -and $spread -ge 0 -and $spread -lt 1
     }
+    'Color' { "color error    : $colorError levels; patches visible on screen=$patchVisible"; if (-not $patchVisible) { 'RESULT: INCONCLUSIVE (another window covered the patches)'; exit 2 } $pass = $savedOk -and $colorError -ge 0 -and $colorError -le 6 }
     'NoAudio' { $pass = $savedOk -and $videoStreams -eq 1 -and $audioStreams -eq 0 }
     'ToggleRace' {
         $toggle = ($lines | Select-String 'Replay enabled toggled: 1 -> 0' | Select-Object -Last 1).LineNumber

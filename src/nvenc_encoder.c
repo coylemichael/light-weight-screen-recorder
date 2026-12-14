@@ -505,6 +505,15 @@ NVENCEncoder* NVENCEncoder_Create(ID3D11Device* d3dDevice, int width, int height
     config.rcParams.constQP.qpInterB = enc->qp;
     config.rcParams.constQP.qpIntra = enc->qp > 4 ? enc->qp - 4 : 0;
     
+    // Tag the stream as BT.709 limited range, matching the GPU converter output
+    NV_ENC_CONFIG_HEVC_VUI_PARAMETERS* vui = &config.encodeCodecConfig.hevcConfig.hevcVUIParameters;
+    vui->videoSignalTypePresentFlag = 1;
+    vui->videoFullRangeFlag = 0;
+    vui->colourDescriptionPresentFlag = 1;
+    vui->colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui->transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    vui->colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    
     // Initialize encoder
     NV_ENC_INITIALIZE_PARAMS initParams = {0};
     initParams.version = NV_ENC_INITIALIZE_PARAMS_VER;

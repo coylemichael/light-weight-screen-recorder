@@ -1110,8 +1110,6 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_STOP_RECORDING_SIGNAL:
             if (Recording_IsActive(&g_recording)) {
                 Overlay_StopRecording();
-            } else {
-                PostQuitMessage(0);
             }
             return 0;
         
@@ -1315,8 +1313,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     }
                 } else if (g_currentMode == MODE_MONITOR) {
                     RECT monRect;
-                    int monIndex;
-                    if (Capture_GetMonitorFromPoint(pt, &monRect, &monIndex)) {
+                    if (Capture_GetMonitorFromPoint(pt, &monRect)) {
                         g_selection.selectedRect = monRect;
                         g_selection.state = SEL_COMPLETE;
                         UpdateOverlayBitmap();

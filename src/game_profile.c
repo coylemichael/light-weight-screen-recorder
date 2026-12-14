@@ -155,6 +155,8 @@ static void LoadUserOverrides(GameProfile* p, const char* userConfigPath)
     if (ReadKeyExists(section, "CooldownSec", userConfigPath)) {
         p->userCooldownSec = GetPrivateProfileIntA(section, "CooldownSec",
                                                    p->defaultCooldownSec, userConfigPath);
+        if (p->userCooldownSec < AUTOCLIP_COOLDOWN_MIN_SEC) p->userCooldownSec = AUTOCLIP_COOLDOWN_MIN_SEC;
+        if (p->userCooldownSec > AUTOCLIP_COOLDOWN_MAX_SEC) p->userCooldownSec = AUTOCLIP_COOLDOWN_MAX_SEC;
         p->userHasCooldown = TRUE;
     }
 }

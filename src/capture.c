@@ -117,12 +117,11 @@ int Capture_ResolveMonitor(char* monitorId, size_t monitorIdSize, int fallbackIn
     return ctx.found;
 }
 
-BOOL Capture_GetMonitorFromPoint(POINT pt, RECT* monitorRect, int* monitorIndex) {
+BOOL Capture_GetMonitorFromPoint(POINT pt, RECT* monitorRect) {
     // Preconditions
     LWSR_ASSERT(monitorRect != NULL);
-    LWSR_ASSERT(monitorIndex != NULL);
     
-    if (!monitorRect || !monitorIndex) return FALSE;
+    if (!monitorRect) return FALSE;
     
     HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     if (!hMon) return FALSE;
@@ -132,10 +131,6 @@ BOOL Capture_GetMonitorFromPoint(POINT pt, RECT* monitorRect, int* monitorIndex)
     if (!GetMonitorInfo(hMon, &mi)) return FALSE;
     
     *monitorRect = mi.rcMonitor;
-    
-    // Always returns 0 — actual DXGI output matching is done by Capture_SetRegion().
-    // This parameter exists for API symmetry; callers should not rely on the value.
-    *monitorIndex = 0;
     
     return TRUE;
 }
@@ -511,6 +506,8 @@ BOOL Capture_SetRegion(CaptureState* state, RECT region) {
             }
             return FALSE;
         }
+        // Holds the previous monitor's last frame, which a timeout would return
+        SAFE_RELEASE(state->gpuTexture);
         SetTargetToBoundOutput(state);
     }
     
