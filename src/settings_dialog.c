@@ -713,7 +713,7 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
         int cooldownSec = GameProfile_GetActiveCooldownSec(s_selectedProfile);
         char cdBuf[16];
         BOOL hasGame = s_selectedProfile != NULL;
-        ctl = CreateWindowW(L"STATIC", L"Game cooldown",
+        ctl = CreateWindowW(L"STATIC", L"Cooldown (sec)",
             WS_CHILD | SS_CENTERIMAGE,
             layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
         CHECK_CTL(ctl);
@@ -1279,16 +1279,9 @@ static void ShowSelectedCooldown(HWND hwnd, int sec) {
     char buf[16];
     HWND slider = GetDlgItem(hwnd, ID_SLD_AUTOCLIP_COOLDOWN);
     HWND edit = GetDlgItem(hwnd, ID_LBL_AUTOCLIP_COOLDOWN);
-    BOOL enabled = s_selectedProfile != NULL;
     snprintf(buf, sizeof(buf), "%d", sec);
-    if (slider) {
-        SendMessage(slider, TBM_SETPOS, TRUE, sec);
-        EnableWindow(slider, enabled);
-    }
-    if (edit) {
-        SetWindowTextA(edit, buf);
-        EnableWindow(edit, enabled);
-    }
+    if (slider) SendMessage(slider, TBM_SETPOS, TRUE, sec);
+    if (edit) SetWindowTextA(edit, buf);
 }
 
 static void CommitSelectedCooldown(HWND hwnd, int sec) {
@@ -1672,14 +1665,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         char buf[16];
                         GetWindowTextA(GetDlgItem(hwnd, ctrlId), buf, sizeof(buf));
                         int val = atoi(buf);
-
+                        
                         int sliderId;
                         int* target;
                         switch (ctrlId) {
-                            case ID_LBL_AUDIO_VOL1:        sliderId = ID_SLD_AUDIO_VOLUME1;  target = &g_config.audioVolume1; break;
-                            case ID_LBL_AUDIO_VOL2:        sliderId = ID_SLD_AUDIO_VOLUME2;  target = &g_config.audioVolume2; break;
-                            case ID_LBL_AUDIO_VOL3:        sliderId = ID_SLD_AUDIO_VOLUME3;  target = &g_config.audioVolume3; break;
-                            default:                       sliderId = ID_SLD_AUTOCLIP_DELAY; target = &g_config.autoClipDelaySec; break;
+                            case ID_LBL_AUDIO_VOL1:        sliderId = ID_SLD_AUDIO_VOLUME1;     target = &g_config.audioVolume1; break;
+                            case ID_LBL_AUDIO_VOL2:        sliderId = ID_SLD_AUDIO_VOLUME2;     target = &g_config.audioVolume2; break;
+                            case ID_LBL_AUDIO_VOL3:        sliderId = ID_SLD_AUDIO_VOLUME3;     target = &g_config.audioVolume3; break;
+                            default:                       sliderId = ID_SLD_AUTOCLIP_DELAY;    target = &g_config.autoClipDelaySec; break;
                         }
                         HWND slider = GetDlgItem(hwnd, sliderId);
                         int lo = (int)SendMessage(slider, TBM_GETRANGEMIN, 0, 0);
