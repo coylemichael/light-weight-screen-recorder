@@ -1696,7 +1696,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
             if (g_config.replayEnabled) {
                 Logger_Log("Starting replay buffer (enabled in config)\n");
-                g_replayBuffer.autoClipWnd = hwnd;
                 if (!ReplayBuffer_Start(&g_replayBuffer, &g_config)) {
                     Logger_Log("ReplayBuffer_Start failed during deferred init; replay hotkey not registered\n");
                 }

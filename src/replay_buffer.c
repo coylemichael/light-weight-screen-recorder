@@ -1107,16 +1107,9 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
         ReplayAudioTrackBuffer_BuildMuxerTrack(&audio->perSource[i], perSourceCopies[i], perSourceCounts[i], &audioTracks[1 + i]);
     }
     
-    /* Mux to file */
-    if (audioCopy && audioCount > 0) {
-        ReplayLog("  Starting save (%d audio tracks, %d mixed samples)...\n", totalTracks, audioCount);
-        ok = MP4Muxer_WriteFileWithMultiAudio(state->savePath,
-                                               videoSamples, videoCount, &videoConfig,
-                                               audioTracks, totalTracks);
-    } else {
-        ReplayLog("  Starting save (video-only path)...\n");
-        ok = MP4Muxer_WriteFile(state->savePath, videoSamples, videoCount, &videoConfig);
-    }
+    ReplayLog("  Starting save (%d audio tracks, %d mixed samples)...\n", totalTracks, audioCount);
+    ok = MP4Muxer_WriteFile(state->savePath, videoSamples, videoCount, &videoConfig,
+                            audioTracks, totalTracks);
     
     /* Free video samples */
     for (int i = 0; i < videoCount; i++) {

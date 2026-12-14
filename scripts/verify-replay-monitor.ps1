@@ -13,10 +13,12 @@ Needs two monitors and NVENC.
   -Scenario AutoClipPrimary same on the primary monitor
   -Scenario RecordingLeak   a 20 s manual recording writes a file and does not grow process memory
   -Scenario ToggleRace      change the monitor, untick Enable replay buffer at once; the buffer must stay off
+  -Scenario NoAudio         audio capture off; the clip has one video stream and no audio stream
+  -Scenario Audio           captures the default output device and plays a Windows sound on it; the clip has audio streams as long as the video
 The AutoClip scenarios bind a test profile to whatever process is in the foreground, so they do not take focus.
 #>
 param(
-    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak', 'ToggleRace')]
+    [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak', 'ToggleRace', 'NoAudio', 'Audio')]
     [string]$Scenario = 'Startup',
     [string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe",
     [int]$WarmupSeconds = 8
@@ -42,6 +44,19 @@ public struct DISPLAY_DEVICE {
     public int StateFlags;
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+}
+'@
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+namespace Native {
+  [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator {}
+  [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDeviceEnumerator { int EnumAudioEndpoints(int flow, int mask, out IntPtr devices); int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice device); }
+  [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDevice { int Activate(ref Guid iid, int ctx, IntPtr p, out IntPtr o); int OpenPropertyStore(int access, out IntPtr store); int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id); }
+  public static class Audio {
+    public static string DefaultRenderId() { IMMDevice d; ((IMMDeviceEnumerator)new MMDeviceEnumerator()).GetDefaultAudioEndpoint(0, 0, out d); string id; d.GetId(out id); return id; }
+  }
 }
 '@
 $WM_CLOSE = 0x10; $WM_COMMAND = 0x111; $CB_SETCURSEL = 0x14E; $CBN_SELCHANGE = 1
@@ -118,6 +133,13 @@ try {
     $text = Set-IniValue $text 'ReplayBuffer' 'MonitorId' $monitorId
     $text = Set-IniValue $text 'ReplayBuffer' 'Duration' '10'
     $text = Set-IniValue $text 'Recording' 'SavePath' $saveDir
+    if ($Scenario -eq 'Audio') {
+        $text = Set-IniValue $text 'Audio' 'Enabled' '1'
+        $text = Set-IniValue $text 'Audio' 'Source1' ([Native.Audio]::DefaultRenderId())
+        $text = Set-IniValue $text 'Audio' 'Source2' ''
+        $text = Set-IniValue $text 'Audio' 'Source3' ''
+    }
+    if ($Scenario -eq 'NoAudio') { $text = Set-IniValue $text 'Audio' 'Enabled' '0' }
     $text = Set-IniValue $text 'Debug' 'Logging' '1'
     $text = Set-IniValue $text 'Recording' 'MaxSeconds' '0'
     $text = Set-IniValue $text 'AutoClip' 'Enabled' ([int]($Scenario -like 'AutoClip*'))
@@ -132,6 +154,8 @@ try {
     [IO.File]::WriteAllText($ini, $text, $ansi)
 
     $started = Get-Date
+    $player = $null
+    if ($Scenario -eq 'Audio') { $player = [System.Media.SoundPlayer]::new("$env:WINDIR\Media\Alarm01.wav"); $player.PlayLooping() }
     $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
     $deadline = (Get-Date).AddSeconds($WarmupSeconds)
     while ((Get-Date) -lt $deadline) {
@@ -168,6 +192,7 @@ try {
     }
     if ($Scenario -ne 'RecordingLeak') { Send-Key $saveKey; Start-Sleep -Seconds 6 }
 } finally {
+    if ($player) { $player.Stop() }
     if ($proc -and -not $proc.HasExited) {
         $control = Find-WindowWithControl $proc.Id $ID_BTN_CLOSE
         if ($control) { $null = [Native.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_CLOSE, [IntPtr]::Zero) }
@@ -185,6 +210,8 @@ if (-not $log) { throw 'No log written by this run.' }
 $lines = Get-Content $log.FullName
 $clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4')
 $clipCount = $clips.Count
+$streams = @($clips | Select-Object -First 1 | ForEach-Object { ffprobe -v error -show_entries stream=codec_type,duration -of csv=p=0 $_.FullName })
+$videoStreams = @($streams -match 'video').Count; $audioStreams = @($streams -match 'audio').Count
 $clipMb = [int](($clips | Measure-Object Length -Sum).Sum / 1MB)
 Remove-Item $saveDir -Recurse -Force
 
@@ -192,15 +219,22 @@ Remove-Item $saveDir -Recurse -Force
 "log            : $($log.Name)"
 $show = 'refusing to switch|Capture_SetRegion failed|Buffer thread failed|Replay buffer failed|ScheduleReplayReload|BufferThread started|Final capture params|\[BOUND\]|ready for saves|Buffer not ready|KillFeedSampler: (Init|.*outside)|is on monitor|HOTKEY_REPLAY_SAVE matched|SAVE (OK|FAILED)'
 $lines | Select-String $show | ForEach-Object { "  " + ($_.Line -replace ' attached=.*?(\[BOUND\])', ' $1') }
-"clips written  : $clipCount"
+"clips written  : $clipCount (first clip: $videoStreams video, $audioStreams audio streams)"
 "error dialog   : $dialogSeen"
 
 $b = $screens[[math]::Min($finalIndex, $screens.Count - 1)].Bounds
 $want = "bounds=($($b.Left),$($b.Top))-($($b.Right),$($b.Bottom))"
 $bound = @($lines | Select-String '\[BOUND\]') | Select-Object -Last 1
 $onMonitor = $bound -and $bound.Line.Contains($want)
-$savedOk = $clipCount -ge 1 -and [bool]($lines -match 'SAVE OK')
+$savedOk = $clipCount -ge 1 -and [bool]($lines -match 'SAVE OK') -and $videoStreams -eq 1
 switch ($Scenario) {
+    'Audio' {
+        $durations = $streams | ForEach-Object { [double]($_ -split ',')[1] }
+        $spread = if ($durations) { [math]::Round((($durations | Measure-Object -Maximum).Maximum - ($durations | Measure-Object -Minimum).Minimum), 2) } else { -1 }
+        "stream lengths : $($streams -join '  '); spread $spread s"
+        $pass = $savedOk -and $audioStreams -ge 2 -and $spread -ge 0 -and $spread -lt 1
+    }
+    'NoAudio' { $pass = $savedOk -and $videoStreams -eq 1 -and $audioStreams -eq 0 }
     'ToggleRace' {
         $toggle = ($lines | Select-String 'Replay enabled toggled: 1 -> 0' | Select-Object -Last 1).LineNumber
         $startedAfter = @($lines | Select-String 'BufferThread started' | Where-Object LineNumber -gt $toggle).Count

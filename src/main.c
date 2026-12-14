@@ -291,6 +291,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     // Initialize replay buffer
     ReplayBuffer_Init(&g_replayBuffer);
     g_replayBuffer.uiNotifyWnd = g_controlWnd;
+    g_replayBuffer.autoClipWnd = g_controlWnd;
     replayInited = TRUE;
 
     // Initialize logger only if debug logging is enabled in config
@@ -328,8 +329,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
          * blocks the main thread while the control panel is already visible,
          * which Windows DWM detects as "not responding" and starts ghosting.
          * Posting the work after the message loop is running keeps the UI
-         * interactive from the moment it appears. The autoClipWnd handoff
-         * happens in the deferred handler too, so it sees the same window. */
+         * interactive from the moment it appears. */
         Logger_Log("Replay buffer enabled in config; deferring start to post-window-create\n");
     } else {
         Logger_Log("Replay buffer disabled in config\n");

@@ -25,6 +25,8 @@ Each entry: `**Title** — short description.`
 - **Auto-clip `runner_down_assist` template** — `KillFeedSampler_Init` no longer loads `runner_down_assist.png`; only `runner_down.png` is matched. Combined with a tighter calibrated scan region the worst-case per-scan cost drops from ~10 s to ~50 ms in measurement, eliminating the worker bottleneck that was causing dropped frames (`feed_queued` ≪ `feed_calls`) and occasional missed auto-clips. The `runner_down_assist.png` asset itself is left in `bin\static\` and can be deleted; the loader no longer references it.
 
 ### Fixed
+- **Auto-clip could not request a save when replay was first enabled from Settings** — `autoClipWnd` was set only in `WM_DEFERRED_INIT`, which skipped it when replay was off at startup. `WinMain` now sets it next to `uiNotifyWnd`.
+- **Three near-copies of the MP4 batch writer** — `MP4Muxer_WriteFile` now takes zero or more audio tracks and replaces `MP4Muxer_WriteFileWithAudio` and `MP4Muxer_WriteFileWithMultiAudio` in `src/mp4_muxer.c`.
 - **Auto-clip did nothing on a fresh clone or a downloaded release** — The Marathon profile existed only in a local `bin\games` folder. `games/marathon.ini` is now tracked, `build.bat` copies `games\` and `static\marathon\` into `bin\`, and the release workflow publishes `lwsr.zip` with the exe, profiles and templates alongside `lwsr.exe`.
 - **Release build hardening** — Workflow actions are pinned to commit SHAs instead of mutable tags. `/GS-` is removed from the release build, so stack buffer checks are on.
 - **RAM estimate ignored the encoder's bitrate limits** — `ReplayBuffer_EstimateRAMUsage` now calls `Util_CalculateBitrate` instead of repeating the formula without its minimum and maximum.
