@@ -1300,7 +1300,6 @@ static void CommitSelectedCooldown(HWND hwnd, int sec) {
     s_selectedProfile->userCooldownSec = sec;
     s_selectedProfile->userHasCooldown = TRUE;
     GameProfile_SaveUserOverrides(s_selectedProfile);
-    ScheduleReplayPipelineReload(REPLAY_RELOAD_AUTOCLIP_PROFILE);
 }
 
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
