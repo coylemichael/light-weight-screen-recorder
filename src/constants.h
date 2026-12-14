@@ -154,7 +154,7 @@ void Logger_Log(const char* fmt, ...);
  *   often to insert a keyframe (IDR) in the video stream. Keyframes are
  *   complete images that don't depend on previous frames, enabling seeking
  *   AND bounding how much leading video must be discarded by the replay
- *   buffer save path (which trims to the first IDR in the ring).
+ *   buffer save path (which starts every clip on an IDR).
  *
  *   We use fps/2 (0.5 second cadence) to match what game-clip tools like
  *   Medal use: short enough that a saved replay clip starts within ~0.5s
