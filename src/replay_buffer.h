@@ -115,10 +115,10 @@ typedef enum {
     REPLAY_SAVE_ALREADY_WRITING,
     REPLAY_SAVE_STALE,
     REPLAY_SAVE_BUFFER_FAILED
-} ReplaySaveResult;
+} ReplaySaveStatus;
 
 /* Returns immediately. Posts notifyMessage when a started save finishes. */
-ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage);
+ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage);
 
 /* lParam of a successful save's completion message, or NULL if it could not be
  * allocated. path names the file that holds the clip. The receiver frees it. */

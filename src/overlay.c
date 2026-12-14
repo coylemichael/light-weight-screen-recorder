@@ -684,7 +684,7 @@ static void NoticeAutoClipDropped(const char* reason) {
     Notice_Show(NOTICE_FAILURE, line);
 }
 
-static void ShowSaveRefusal(ReplaySaveResult result, BOOL autoClip) {
+static void ShowSaveRefusal(ReplaySaveStatus result, BOOL autoClip) {
     const char* text = Notice_SaveResultText(result);
     LWSR_ASSERT(text != NULL);
     if (!text) return;
@@ -692,15 +692,15 @@ static void ShowSaveRefusal(ReplaySaveResult result, BOOL autoClip) {
     else RefuseSaveKey(text);
 }
 
-static void ShowClipSavedNotice(const char* fmt, const char* path, LPARAM clipMsParam) {
+static void ShowClipSavedNotice(const char* fmt, const ReplaySaveResult* saved) {
     const char* name = "clip";
     char line[192];
-    int secs;
-    if (path && path[0]) {
-        const char* slash = strrchr(path, '\\');
-        name = (slash && slash[1]) ? slash + 1 : path;
+    int secs = 0;
+    if (saved) {
+        const char* slash = strrchr(saved->path, '\\');
+        name = (slash && slash[1]) ? slash + 1 : saved->path;
+        secs = (int)((saved->clipMs + 500) / 1000);
     }
-    secs = (int)(((ULONGLONG)clipMsParam + 500) / 1000);
     snprintf(line, sizeof(line), fmt, secs, name);
     Notice_Show(NOTICE_SUCCESS, line);
 }
@@ -2221,7 +2221,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return 0;
             }
             if (wParam == HOTKEY_REPLAY_SAVE) {
-                ReplaySaveResult result;
+                ReplaySaveStatus result;
                 Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n", 
                            g_replayBuffer.isBuffering, g_replayBuffer.bufferReady);
                 // Debounce: ignore F5 while a save is already in flight (manual or auto-clip).
@@ -2285,7 +2285,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     played = PlaySound(TEXT("C:\\Windows\\Media\\Windows Notify System Generic.wav"), NULL, SND_FILENAME | SND_ASYNC);
                 }
                 Logger_Log("PlaySound result: %d\n", played);
-                ShowClipSavedNotice(NOTICE_SAVED_FMT, g_replaySavePath, lParam);
+                ShowClipSavedNotice(NOTICE_SAVED_FMT, result);
             } else {
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
                 Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_SAVE_FAILED);
@@ -2324,7 +2324,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
         
         case WM_AUTOCLIP_SAVE_DELAYED: {
-            ReplaySaveResult result;
+            ReplaySaveStatus result;
             // Debounce: skip auto-clip if a save (manual or auto-clip) is already in flight.
             if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
                 Logger_Log("Auto-clip skipped: replay save already in flight (source=auto-clip)\n");
@@ -2373,7 +2373,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     }
                 }
                 PlaySound(TEXT("SystemNotification"), NULL, SND_ALIAS | SND_ASYNC);
-                ShowClipSavedNotice(NOTICE_AUTOCLIP_SAVED_FMT, g_autoClipSavePath, lParam);
+                ShowClipSavedNotice(NOTICE_AUTOCLIP_SAVED_FMT, result);
             } else {
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
                 Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_AUTOCLIP_FAILED);

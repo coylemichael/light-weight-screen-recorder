@@ -33,6 +33,6 @@ void Notice_Show(NoticeKind kind, const char* text);
 void Notice_Shutdown(void);
 
 /* NULL when result is REPLAY_SAVE_STARTED. */
-const char* Notice_SaveResultText(ReplaySaveResult result);
+const char* Notice_SaveResultText(ReplaySaveStatus result);
 
 #endif /* NOTICE_H */

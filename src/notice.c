@@ -53,7 +53,7 @@ static const char* const kSaveResultText[] = {
 };
 C_ASSERT((sizeof(kSaveResultText) / sizeof(kSaveResultText[0])) == (REPLAY_SAVE_BUFFER_FAILED + 1));
 
-const char* Notice_SaveResultText(ReplaySaveResult result) {
+const char* Notice_SaveResultText(ReplaySaveStatus result) {
     LWSR_ASSERT((int)result >= 0 && (int)result < (int)(sizeof(kSaveResultText) / sizeof(kSaveResultText[0])));
     if ((int)result < 0 || (int)result >= (int)(sizeof(kSaveResultText) / sizeof(kSaveResultText[0]))) {
         return NULL;

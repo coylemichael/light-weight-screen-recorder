@@ -657,7 +657,7 @@ static void CreateAcceptedSaveDirectory(const char* filePath) {
     ReplayLog("SaveAsync: directory not created: %s (%lu)\n", dir, err);
 }
 
-ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage) {
+ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage) {
     LONG currentState;
     LONG frames;
 
