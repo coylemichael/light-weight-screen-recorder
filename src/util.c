@@ -179,6 +179,18 @@ LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGE
     return seconds * 10000000LL + (remainder * 10000000LL) / freq.QuadPart;
 }
 
+POINT Util_PlaceByAnchor(RECT anchor, int width, int height, RECT work, int gap) {
+    POINT at;
+    at.x = (anchor.left + anchor.right - width) / 2;
+    if (at.x + width > work.right) at.x = work.right - width;
+    if (at.x < work.left) at.x = work.left;
+    at.y = anchor.bottom + gap;
+    if (at.y + height > work.bottom && anchor.top - gap - height >= work.top) {
+        at.y = anchor.top - gap - height;
+    }
+    return at;
+}
+
 BOOL Util_CreateDirectoryTree(const char* path) {
     DWORD attrs;
     if (!path || !path[0]) return FALSE;

@@ -45,6 +45,9 @@ typedef struct {
     
     // UI settings
     int cancelKey;  // Virtual key code to close overlay (default: VK_ESCAPE)
+    BOOL barPlaced; // The user moved the control bar; FALSE means the default position
+    int barX;       // Screen position of the bar's top-left corner, used when barPlaced
+    int barY;
     
     // Replay buffer settings (instant replay)
     BOOL replayEnabled;              // Enable replay buffer

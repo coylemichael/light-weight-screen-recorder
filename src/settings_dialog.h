@@ -76,6 +76,9 @@ typedef enum {
 /* Marker settings control IDs */
 #define ID_BTN_MARKER_HOTKEY    7001
 
+/* Control bar position */
+#define ID_BTN_RESET_BAR        7002
+
 /* Auto-clip settings control IDs */
 #define ID_CHK_AUTOCLIP_ENABLED 8001
 #define ID_CHK_AUTOCLIP_SHOW_REGIONS 8002

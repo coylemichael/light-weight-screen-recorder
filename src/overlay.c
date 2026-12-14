@@ -462,6 +462,73 @@ static void ActionToolbar_OnClose(void) {
     DismissCaptureSelection();
 }
 
+#define SETTINGS_BAR_GAP 5
+
+static RECT s_barDragStart;
+
+static POINT DefaultBarPos(void) {
+    MONITORINFO mi = { sizeof(mi) };
+    POINT at;
+    GetMonitorInfo(MonitorFromPoint((POINT){0,0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+    at.x = (mi.rcMonitor.left + mi.rcMonitor.right) / 2 - CONTROL_PANEL_WIDTH / 2;
+    at.y = mi.rcMonitor.top + 80;
+    return at;
+}
+
+/* The bar can be reached while its centre is on a monitor. */
+static BOOL BarPosIsReachable(int x, int y) {
+    POINT centre = { x + CONTROL_PANEL_WIDTH / 2, y + CONTROL_PANEL_HEIGHT / 2 };
+    return MonitorFromPoint(centre, MONITOR_DEFAULTTONULL) != NULL;
+}
+
+/* The saved position stays in the config when its monitor is missing, so the
+ * bar returns there once the monitor is back. */
+static POINT StartupBarPos(void) {
+    if (g_config.barPlaced && BarPosIsReachable(g_config.barX, g_config.barY)) {
+        return (POINT){ g_config.barX, g_config.barY };
+    }
+    return DefaultBarPos();
+}
+
+void Overlay_PlaceSettings(HWND settings) {
+    RECT bar, dlg;
+    MONITORINFO mi = { sizeof(mi) };
+    POINT at;
+    if (!settings || !g_controlWnd) return;
+    if (!GetWindowRect(g_controlWnd, &bar) || !GetWindowRect(settings, &dlg)) return;
+    if (!GetMonitorInfo(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    at = Util_PlaceByAnchor(bar, dlg.right - dlg.left, dlg.bottom - dlg.top, mi.rcWork, SETTINGS_BAR_GAP);
+    if (at.x != dlg.left || at.y != dlg.top) {
+        SetWindowPos(settings, NULL, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static void OpenSettingsByBar(void) {
+    RECT bar;
+    GetWindowRect(g_controlWnd, &bar);
+    g_windows.settingsWnd = SettingsDialog_ShowAt(g_windows.hInstance,
+                                                  (bar.left + bar.right - SETTINGS_WIDTH) / 2,
+                                                  bar.bottom + SETTINGS_BAR_GAP);
+    Overlay_PlaceSettings(g_windows.settingsWnd);
+}
+
+/* The buttons cover most of the bar, so the click is taken before a button
+ * sees it and handed to the system as a caption drag. */
+BOOL Overlay_BeginBarDrag(const MSG* msg) {
+    if (msg->message != WM_LBUTTONDOWN || !(msg->wParam & MK_CONTROL)) return FALSE;
+    if (!g_controlWnd || (msg->hwnd != g_controlWnd && !IsChild(g_controlWnd, msg->hwnd))) return FALSE;
+    SendMessage(g_controlWnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(msg->pt.x, msg->pt.y));
+    return TRUE;
+}
+
+void Overlay_ResetBarPosition(void) {
+    POINT at = DefaultBarPos();
+    g_config.barPlaced = FALSE;
+    Config_Save(&g_config);
+    SetWindowPos(g_controlWnd, NULL, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    Logger_Log("Control bar reset to %ld,%ld\n", at.x, at.y);
+}
+
 static void ActionToolbar_OnSettings(void) {
     // Hide toolbar and selection, show settings
     ActionToolbar_Hide();
@@ -475,13 +542,7 @@ static void ActionToolbar_OnSettings(void) {
     
     ShowWindow(g_controlWnd, SW_SHOW);
     
-    RECT ctrlRect;
-    GetWindowRect(g_controlWnd, &ctrlRect);
-    int ctrlCenterX = (ctrlRect.left + ctrlRect.right) / 2;
-    int x = ctrlCenterX - SETTINGS_WIDTH / 2;
-    int y = ctrlRect.bottom + 5;
-    
-    g_windows.settingsWnd = SettingsDialog_ShowAt(g_windows.hInstance, x, y);
+    OpenSettingsByBar();
 }
 
 // Timer text for display
@@ -825,19 +886,14 @@ BOOL Overlay_Create(HINSTANCE hInstance) {
     // Initial overlay bitmap will be set by UpdateOverlayBitmap when mode is selected
     
     // Create control panel (top center) - Windows 11 Snipping Tool style
-    HMONITOR hMon = MonitorFromPoint((POINT){0,0}, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi = { sizeof(mi) };
-    GetMonitorInfo(hMon, &mi);
-    int monitorCenterX = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
-    int panelX = monitorCenterX - CONTROL_PANEL_WIDTH / 2;
-    int panelY = mi.rcMonitor.top + 80;
+    POINT panel = StartupBarPos();
     
     g_controlWnd = CreateWindowExA(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         "LWSRControl",
         NULL,
         WS_POPUP | WS_VISIBLE,
-        panelX, panelY,
+        panel.x, panel.y,
         CONTROL_PANEL_WIDTH, CONTROL_PANEL_HEIGHT,
         NULL, NULL, hInstance, NULL
     );
@@ -1773,6 +1829,32 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_ENTERSIZEMOVE:
+            GetWindowRect(hwnd, &s_barDragStart);
+            return 0;
+
+        case WM_EXITSIZEMOVE: {
+            RECT now;
+            GetWindowRect(hwnd, &now);
+            if (!BarPosIsReachable(now.left, now.top)) {
+                SetWindowPos(hwnd, NULL, s_barDragStart.left, s_barDragStart.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            } else if (now.left != s_barDragStart.left || now.top != s_barDragStart.top) {
+                g_config.barPlaced = TRUE;
+                g_config.barX = now.left;
+                g_config.barY = now.top;
+                Config_Save(&g_config);
+                Logger_Log("Control bar moved to %ld,%ld\n", now.left, now.top);
+            }
+            return 0;
+        }
+
+        case WM_WINDOWPOSCHANGED:
+            if (!(((const WINDOWPOS*)lParam)->flags & SWP_NOMOVE)) {
+                Overlay_PlaceSettings(SettingsDialog_GetHandle());
+            }
+            break;
+
         case WM_DEFERRED_INIT: {
             /* Heavy startup deferred from WinMain so the message loop is
              * already running before NVENC/WASAPI warm up. Without this, the
@@ -1893,14 +1975,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         // Close settings if already open
                         SettingsDialog_Close();
                     } else {
-                        // Open settings below control panel, centered
-                        RECT ctrlRect;
-                        GetWindowRect(hwnd, &ctrlRect);
-                        int ctrlCenterX = (ctrlRect.left + ctrlRect.right) / 2;
-                        int x = ctrlCenterX - SETTINGS_WIDTH / 2;
-                        int y = ctrlRect.bottom + 5;
-                        
-                        g_windows.settingsWnd = SettingsDialog_ShowAt(g_windows.hInstance, x, y);
+                        OpenSettingsByBar();
                     }
                     
                     // Refresh all buttons to show new labels/state
