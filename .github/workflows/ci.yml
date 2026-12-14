@@ -22,3 +22,7 @@ jobs:
       - name: Build
         run: build.bat release
         shell: cmd
+
+      - name: Test
+        run: build.bat test
+        shell: cmd

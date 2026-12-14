@@ -17,6 +17,7 @@
 #include "nvenc_encoder.h"
 #include "logger.h"
 #include "constants.h"
+#include "util.h"
 #include "leak_tracker.h"
 #include "mem_utils.h"
 #include <stdlib.h>
@@ -492,18 +493,25 @@ NVENCEncoder* NVENCEncoder_Create(ID3D11Device* d3dDevice, int width, int height
     config.rcParams.enableTemporalAQ = 0;
     config.rcParams.enableLookahead = 0;
     
-    // Constant QP
-    config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
-    switch (quality) {
-        case QUALITY_LOW:      enc->qp = QP_LOW;      break;
-        case QUALITY_MEDIUM:   enc->qp = QP_MEDIUM;   break;
-        case QUALITY_HIGH:     enc->qp = QP_HIGH;     break;
-        case QUALITY_LOSSLESS: enc->qp = QP_LOSSLESS; break;
-        default:               enc->qp = QP_MEDIUM;   break;
-    }
-    config.rcParams.constQP.qpInterP = enc->qp;
-    config.rcParams.constQP.qpInterB = enc->qp;
-    config.rcParams.constQP.qpIntra = enc->qp > 4 ? enc->qp - 4 : 0;
+    // Capped VBR: frames never go below the preset's old constant QP, so quiet
+    // scenes stay at the CQP size. targetQuality sits under that floor so only
+    // the ceiling, not VBR's own quality model, raises QP on busy scenes.
+    UINT32 ceiling = Util_VideoBitrateCeiling(width, height, fps, quality);
+    enc->qp = Util_QualityPresetQP(quality);
+    NV_ENC_RC_PARAMS* rc = &config.rcParams;
+    rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
+    rc->multiPass = NV_ENC_MULTI_PASS_DISABLED;
+    rc->averageBitRate = 0;
+    rc->maxBitRate = ceiling;
+    rc->vbvBufferSize = ceiling;
+    rc->vbvInitialDelay = ceiling;
+    rc->targetQuality = (uint8_t)(enc->qp - 8);
+    rc->enableMinQP = 1;
+    rc->minQP.qpInterP = enc->qp;
+    rc->minQP.qpInterB = enc->qp;
+    rc->minQP.qpIntra = enc->qp - 4;
+    config.encodeCodecConfig.hevcConfig.tier = NV_ENC_TIER_HEVC_HIGH;
+    config.encodeCodecConfig.hevcConfig.level = NV_ENC_LEVEL_AUTOSELECT;
     
     // Tag the stream as BT.709 limited range, matching the GPU converter output
     NV_ENC_CONFIG_HEVC_VUI_PARAMETERS* vui = &config.encodeCodecConfig.hevcConfig.hevcVUIParameters;
@@ -536,7 +544,7 @@ NVENCEncoder* NVENCEncoder_Create(ID3D11Device* d3dDevice, int width, int height
         goto fail;
     }
     
-    NvLog("NVENC: Encoder initialized (HEVC CQP QP=%d)\n", enc->qp);
+    NvLog("NVENC: Encoder initialized (HEVC VBR, QP floor %d, ceiling %u bps)\n", enc->qp, ceiling);
     
     // Create CUDA surfaces
     if (!cuda_init_surfaces(enc)) {
