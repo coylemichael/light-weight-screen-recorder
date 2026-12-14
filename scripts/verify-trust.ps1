@@ -231,7 +231,7 @@ try {
 } finally {
     Remove-Item $saveDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $iconDir -Recurse -Force -ErrorAction SilentlyContinue
-    $gate.ReleaseMutex()
+    $global:AppDriverGate.ReleaseMutex()
 }
 
 if ($fails.Count -gt 0) {
