@@ -619,18 +619,15 @@ try {
         if (Test-Path $missing) { Remove-Item $missing -Recurse -Force }
         [void][Trust.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_SETTINGS, [IntPtr]::Zero)
         $settings = $null
+        $pathEdit = [IntPtr]::Zero
         $sw.Restart()
-        while (-not $settings -and $sw.ElapsedMilliseconds -lt 5000) {
+        while ($pathEdit -eq [IntPtr]::Zero -and $sw.ElapsedMilliseconds -lt 5000) {
             $settings = Find-ByClass $proc.Id 'LWSRSettings'
-            if (-not $settings) { Start-Sleep -Milliseconds 40 }
+            if ($settings) { $pathEdit = [Trust.U32]::GetDlgItem($settings, $ID_EDT_PATH) }
+            if ($pathEdit -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 40 }
         }
-        $pathEdit = if ($settings) { [Trust.U32]::GetDlgItem($settings, $ID_EDT_PATH) } else { [IntPtr]::Zero }
-        $pathRead = ''
         if ($pathEdit -ne [IntPtr]::Zero) {
             [void][Trust.U32]::SendMessageW($pathEdit, $WM_SETTEXT, [IntPtr]::Zero, $missing)
-            $sb = [Text.StringBuilder]::new(520)
-            [void][Trust.U32]::GetWindowTextW($pathEdit, $sb, 520)
-            $pathRead = $sb.ToString()
         }
         [void][Trust.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_SETTINGS, [IntPtr]::Zero)
         $sw.Restart()
@@ -655,7 +652,7 @@ try {
         }
         $logFail = (Read-LogText $logDir $started) -match 'Open clips folder: .*failed'
         $savedPath = Get-IniValue ([IO.File]::ReadAllText($ini, $ansi)) 'SavePath'
-        Write-Check 'open-clips' ((-not $existedBefore) -and $created -and $opened -and -not $logFail) "settings=$([bool]$settings) edit=$($pathEdit -ne [IntPtr]::Zero) read='$pathRead' ini='$savedPath' existed_before=$existedBefore created=$created explorer=$opened log_fail=$logFail"
+        Write-Check 'open-clips' ((-not $existedBefore) -and $pathEdit -ne [IntPtr]::Zero -and $created -and $opened -and -not $logFail) "settings=$([bool]$settings) edit=$($pathEdit -ne [IntPtr]::Zero) ini='$savedPath' existed_before=$existedBefore created=$created explorer=$opened log_fail=$logFail"
         Remove-Item -LiteralPath $openParent -Recurse -Force -ErrorAction SilentlyContinue
     } else {
         Write-Check 'open-clips' $false 'skipped because the process had exited'
