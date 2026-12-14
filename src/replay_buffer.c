@@ -1140,24 +1140,14 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
     return job;
 }
 
-static void SweepClipFolder(const char* filePath) {
-    char folder[MAX_PATH];
-    const char* slash = strrchr(filePath, '\\');
-    size_t n;
-    if (!slash || slash == filePath) return;
-    n = (size_t)(slash - filePath);
-    if (n >= sizeof(folder)) return;
-    memcpy(folder, filePath, n);
-    folder[n] = '\0';
-    Util_ClipSweepReplayPartials(folder);
-}
-
+/* Writes under a temporary name and renames once the file is closed, so a
+ * clip under its final name is always complete. Leaves job->path naming the
+ * file that holds the clip. */
 static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
     SaveJob* job = (SaveJob*)param;
     MuxerSample* samples = NULL;
-    char preferred[MAX_PATH];
     char partial[MAX_PATH];
-    BOOL partialReady = FALSE;
+    BOOL viaPartial;
     
     /* MP4Muxer_WriteFile needs COM and Media Foundation on the calling thread.
      * The thread's own MFStartup reference also keeps Media Foundation up if
@@ -1169,14 +1159,11 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         goto cleanup;
     }
 
-    strncpy(preferred, job->path, MAX_PATH - 1);
-    preferred[MAX_PATH - 1] = '\0';
-    if (!Util_ClipInProgressPath(preferred, UTIL_CLIP_PARTIAL_SUFFIX, partial, sizeof(partial))) {
-        ReplayLog("Save worker: in-progress path does not fit for %s\n", preferred);
-        goto cleanup;
+    viaPartial = Util_ClipInProgressPath(job->path, UTIL_CLIP_PARTIAL_SUFFIX,
+                                         partial, sizeof(partial));
+    if (!viaPartial) {
+        ReplayLog("Save worker: no room for a temporary name, writing %s directly\n", job->path);
     }
-    partialReady = TRUE;
-    SweepClipFolder(preferred);
     
     samples = (MuxerSample*)malloc((size_t)job->frameCount * sizeof(MuxerSample));
     if (!samples) goto cleanup;
@@ -1187,27 +1174,28 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         samples[i].duration = job->frames[i].duration;
         samples[i].isKeyframe = job->frames[i].isKeyframe;
     }
-    job->ok = MP4Muxer_WriteFile(partial, samples, job->frameCount, &job->videoConfig,
-                                 job->tracks, job->trackCount);
-    if (job->ok) {
+    job->ok = MP4Muxer_WriteFile(viaPartial ? partial : job->path, samples, job->frameCount,
+                                 &job->videoConfig, job->tracks, job->trackCount);
+    if (!job->ok) {
+        if (viaPartial) Util_ClipDiscardPartial(partial);
+    } else if (viaPartial) {
         char used[MAX_PATH];
-        if (!Util_ClipPublish(partial, preferred, used, sizeof(used))) {
-            ReplayLog("Save worker: could not publish %s (error %lu)\n", partial, GetLastError());
-            job->ok = FALSE;
-        } else {
-            strncpy(job->path, used, MAX_PATH - 1);
-            job->path[MAX_PATH - 1] = '\0';
-            partialReady = FALSE;
-            if (strcmp(used, preferred) != 0) {
-                ReplayLog("Save worker: %s was taken, published %s\n", preferred, used);
+        if (Util_ClipPublish(partial, job->path, used, sizeof(used))) {
+            if (strcmp(used, job->path) != 0) {
+                ReplayLog("Save worker: %s was taken\n", job->path);
             }
+            strncpy(job->path, used, MAX_PATH - 1);
+        } else {
+            ReplayLog("Save worker: could not rename %s (error %lu); the clip is complete and kept under that name\n",
+                      partial, GetLastError());
+            strncpy(job->path, partial, MAX_PATH - 1);
         }
+        job->path[MAX_PATH - 1] = '\0';
     }
     
 cleanup:
-    if (!job->ok && partialReady) Util_ClipDiscardPartial(partial);
     ReplayLog("SAVE %s\n", job->ok ? "OK" : "FAILED");
-    if (job->ok) ReplayLog("  Published %s\n", job->path);
+    if (job->ok) ReplayLog("  Saved %s\n", job->path);
     SAFE_FREE(samples);
     SaveJob_ReleaseSamples(job);
     if (SUCCEEDED(hrMf)) MFShutdown();

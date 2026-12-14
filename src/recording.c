@@ -164,15 +164,18 @@ BOOL Recording_Start(RecordingState* state, CaptureState* capture,
 
     if (!Util_ClipInProgressPath(state->outputPath, UTIL_CLIP_RECORDING_SUFFIX,
                                  g_recordingPartial, sizeof(g_recordingPartial))) {
-        RecLog("Recording_Start: in-progress path does not fit for %s\n", state->outputPath);
-        goto cleanup;
+        RecLog("Recording_Start: no room for a temporary name, writing %s directly\n",
+               state->outputPath);
     }
-    state->muxer = StreamingMuxer_Create(g_recordingPartial, &muxConfig);
+    state->muxer = StreamingMuxer_Create(g_recordingPartial[0] ? g_recordingPartial
+                                                               : state->outputPath,
+                                         &muxConfig);
     if (!state->muxer) {
         RecLog("Recording_Start: StreamingMuxer_Create failed\n");
         goto cleanup;
     }
-    RecLog("Recording_Start: Streaming muxer ready (%s)\n", g_recordingPartial);
+    RecLog("Recording_Start: Streaming muxer ready (%s)\n",
+           g_recordingPartial[0] ? g_recordingPartial : state->outputPath);
 
     // Set up encoder callback context
     LONGLONG frameDuration = MF_UNITS_PER_SECOND / state->fps;
@@ -276,18 +279,21 @@ void Recording_Stop(RecordingState* state) {
         BOOL muxOk = StreamingMuxer_Close(state->muxer);
         char used[MAX_PATH];
         state->muxer = NULL;
-        if (muxOk && g_recordingPartial[0] &&
-            Util_ClipPublish(g_recordingPartial, state->outputPath, used, sizeof(used))) {
-            strncpy(state->outputPath, used, MAX_PATH - 1);
+        if (g_recordingPartial[0]) {
+            if (muxOk && Util_ClipPublish(g_recordingPartial, state->outputPath,
+                                          used, sizeof(used))) {
+                strncpy(state->outputPath, used, MAX_PATH - 1);
+                RecLog("Recording_Stop: Published %s\n", state->outputPath);
+            } else {
+                if (muxOk) {
+                    RecLog("Recording_Stop: could not rename (error %lu); the take is complete\n",
+                           GetLastError());
+                }
+                strncpy(state->outputPath, g_recordingPartial, MAX_PATH - 1);
+                RecLog("Recording_Stop: left at %s\n", state->outputPath);
+            }
             state->outputPath[MAX_PATH - 1] = '\0';
             g_recordingPartial[0] = '\0';
-            RecLog("Recording_Stop: Published %s\n", state->outputPath);
-        } else if (g_recordingPartial[0]) {
-            RecLog("Recording_Stop: left at %s\n", g_recordingPartial);
-            strncpy(state->outputPath, g_recordingPartial, MAX_PATH - 1);
-            state->outputPath[MAX_PATH - 1] = '\0';
-            g_recordingPartial[0] = '\0';
-            muxOk = FALSE;
         }
         RecLog("Recording_Stop: Muxer finalized %s\n", muxOk ? "OK" : "FAILED");
     }

@@ -12,7 +12,6 @@
 #include "util.h"
 #include "config.h"      // For Config_GetFormatExtension()
 #include "constants.h"   // For MAX_BITRATE_BPS
-#include "logger.h"
 #include <time.h>        // For time(), localtime(), strftime()
 #include <stdio.h>       // For snprintf()
 #include <string.h>
@@ -268,9 +267,20 @@ static BOOL ClipFreeName(const char* preferred, int index, char* out, size_t out
     return NameFits(written, outSize);
 }
 
+/* Scanners, indexers and thumbnailers open a new .mp4 for a moment without
+ * FILE_SHARE_DELETE, and the rename fails until they let go. */
+#define CLIP_PUBLISH_RETRY_MS      3000
+#define CLIP_PUBLISH_RETRY_STEP_MS 100
+
+static BOOL IsRenameBlockedByReader(DWORD err) {
+    return err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED ||
+           err == ERROR_LOCK_VIOLATION;
+}
+
 BOOL Util_ClipPublish(const char* inProgressPath, const char* preferredFinal,
                       char* usedFinal, size_t usedSize) {
     char candidate[MAX_PATH];
+    ULONGLONG deadline;
     int i;
 
     LWSR_ASSERT(inProgressPath != NULL);
@@ -287,7 +297,8 @@ BOOL Util_ClipPublish(const char* inProgressPath, const char* preferredFinal,
     if (IsReplayOrRecordingPartial(preferredFinal)) return FALSE;
     if (GetFileAttributesA(inProgressPath) == INVALID_FILE_ATTRIBUTES) return FALSE;
 
-    for (i = 0; i < 100; i++) {
+    deadline = GetTickCount64() + CLIP_PUBLISH_RETRY_MS;
+    for (i = 0; i < 100; ) {
         DWORD err;
         if (!ClipFreeName(preferredFinal, i, candidate, sizeof(candidate))) return FALSE;
         if (strlen(candidate) + 1 > usedSize) return FALSE;
@@ -296,7 +307,14 @@ BOOL Util_ClipPublish(const char* inProgressPath, const char* preferredFinal,
             return TRUE;
         }
         err = GetLastError();
-        if (err != ERROR_ALREADY_EXISTS && err != ERROR_FILE_EXISTS) return FALSE;
+        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
+            i++;
+        } else if (IsRenameBlockedByReader(err) && GetTickCount64() < deadline) {
+            Sleep(CLIP_PUBLISH_RETRY_STEP_MS);
+        } else {
+            SetLastError(err);
+            return FALSE;
+        }
     }
     return FALSE;
 }
@@ -311,69 +329,4 @@ BOOL Util_ClipDiscardPartial(const char* inProgressPath) {
     if (attrs == INVALID_FILE_ATTRIBUTES) return TRUE;
     if (attrs & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
     return DeleteFileA(inProgressPath) ? TRUE : FALSE;
-}
-
-static void SweepPartialFiles(const char* folder) {
-    char pattern[MAX_PATH];
-    WIN32_FIND_DATAA found;
-    HANDLE search;
-    int written;
-
-    written = snprintf(pattern, sizeof(pattern), "%s\\*", folder);
-    if (!NameFits(written, sizeof(pattern))) return;
-
-    search = FindFirstFileA(pattern, &found);
-    if (search == INVALID_HANDLE_VALUE) return;
-
-    do {
-        char child[MAX_PATH];
-        if (strcmp(found.cFileName, ".") == 0 || strcmp(found.cFileName, "..") == 0) continue;
-        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-
-        written = snprintf(child, sizeof(child), "%s\\%s", folder, found.cFileName);
-        if (!NameFits(written, sizeof(child))) continue;
-
-        if (Util_ClipHasSuffix(found.cFileName, UTIL_CLIP_RECORDING_SUFFIX)) {
-            Logger_Log("Recording not finalized, left at %s\n", child);
-            continue;
-        }
-        if (!Util_ClipHasSuffix(found.cFileName, UTIL_CLIP_PARTIAL_SUFFIX)) continue;
-        if (DeleteFileA(child)) {
-            Logger_Log("Removed stale clip partial %s\n", child);
-        } else {
-            Logger_Log("Could not remove stale clip partial %s (error %lu)\n",
-                       child, GetLastError());
-        }
-    } while (FindNextFileA(search, &found));
-
-    FindClose(search);
-}
-
-void Util_ClipSweepReplayPartials(const char* folder) {
-    char pattern[MAX_PATH];
-    WIN32_FIND_DATAA found;
-    HANDLE search;
-    int written;
-
-    if (!folder || !folder[0]) return;
-    SweepPartialFiles(folder);
-
-    written = snprintf(pattern, sizeof(pattern), "%s\\*", folder);
-    if (!NameFits(written, sizeof(pattern))) return;
-
-    search = FindFirstFileA(pattern, &found);
-    if (search == INVALID_HANDLE_VALUE) return;
-
-    do {
-        char child[MAX_PATH];
-        if (strcmp(found.cFileName, ".") == 0 || strcmp(found.cFileName, "..") == 0) continue;
-        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        written = snprintf(child, sizeof(child), "%s\\%s", folder, found.cFileName);
-        if (!NameFits(written, sizeof(child))) continue;
-        SweepPartialFiles(child);
-    } while (FindNextFileA(search, &found));
-
-    FindClose(search);
 }

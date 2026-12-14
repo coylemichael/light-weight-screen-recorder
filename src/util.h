@@ -42,16 +42,13 @@ BOOL Util_ClipHasSuffix(const char* path, const char* suffix);
 
 // Rename an in-progress clip onto preferredFinal, or the next free name in
 // that folder. Never replaces an existing file. Writes the name used.
+// Retries for a few seconds while another process holds the file open.
 BOOL Util_ClipPublish(const char* inProgressPath, const char* preferredFinal,
                       char* usedFinal, size_t usedSize);
 
 // Delete one in-progress clip. A missing file is success. A path without this
 // app's marker is left alone and the call fails.
 BOOL Util_ClipDiscardPartial(const char* inProgressPath);
-
-// Delete replay partials in folder and its immediate subfolders. Skips
-// reparse points and any name that does not carry the replay marker.
-void Util_ClipSweepReplayPartials(const char* folder);
 
 // ============================================================================
 // String Conversion Utilities

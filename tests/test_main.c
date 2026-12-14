@@ -384,7 +384,6 @@ static void test_clip_publish(void) {
     char used[MAX_PATH];
     char decoy[MAX_PATH];
     char recording[MAX_PATH];
-    char nested[MAX_PATH];
     char body[16];
     DWORD n;
 
@@ -404,13 +403,11 @@ static void test_clip_publish(void) {
     EXPECT(join_path(partial, sizeof(partial), game, "clip.lwsr-partial.mp4"));
     EXPECT(join_path(decoy, sizeof(decoy), game, "notes.lwsr-partial.mp4.txt"));
     EXPECT(join_path(recording, sizeof(recording), root, "take.lwsr-recording.mp4"));
-    EXPECT(join_path(nested, sizeof(nested), game, "old.lwsr-partial.mp4"));
 
     EXPECT(write_text(partial, "new"));
     EXPECT(write_text(preferred, "old"));
     EXPECT(write_text(decoy, "keep"));
     EXPECT(write_text(recording, "recover"));
-    EXPECT(write_text(nested, "stale"));
     EXPECT(!Util_ClipPublish(preferred, partial, used, sizeof(used)));
     EXPECT(file_exists(preferred));
     EXPECT(!Util_ClipDiscardPartial(preferred));
@@ -433,13 +430,6 @@ static void test_clip_publish(void) {
     EXPECT(file_exists(taken));
     EXPECT(file_exists(used));
 
-    Util_ClipSweepReplayPartials(root);
-    EXPECT(!file_exists(nested));
-    EXPECT(file_exists(preferred));
-    EXPECT(file_exists(decoy));
-    EXPECT(file_exists(recording));
-    EXPECT(file_exists(taken));
-
     DeleteFileA(preferred);
     DeleteFileA(taken);
     DeleteFileA(used);
@@ -447,6 +437,76 @@ static void test_clip_publish(void) {
     DeleteFileA(recording);
     DeleteFileA(partial);
     RemoveDirectoryA(game);
+    RemoveDirectoryA(root);
+}
+
+/* A reader that opens the file without FILE_SHARE_DELETE, as fopen and most
+ * scanners do, and closes it after holdMs. */
+typedef struct {
+    HANDLE file;
+    DWORD holdMs;
+} HeldReader;
+
+static HANDLE open_without_delete_sharing(const char* path) {
+    return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                       OPEN_EXISTING, 0, NULL);
+}
+
+static DWORD WINAPI release_after(LPVOID param) {
+    HeldReader* reader = (HeldReader*)param;
+    Sleep(reader->holdMs);
+    CloseHandle(reader->file);
+    return 0;
+}
+
+static void test_clip_publish_with_reader(void) {
+    char root[MAX_PATH];
+    char preferred[MAX_PATH];
+    char partial[MAX_PATH];
+    char used[MAX_PATH];
+    char body[16];
+    HeldReader reader;
+    HANDLE releaser;
+    ULONGLONG startMs;
+    DWORD n;
+
+    n = GetTempPathA(MAX_PATH, root);
+    EXPECT(n > 0 && n < MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    EXPECT(snprintf(root + n, sizeof(root) - n, "lwsr-reader-%lu", GetCurrentProcessId()) > 0);
+    CreateDirectoryA(root, NULL);
+    EXPECT(join_path(preferred, sizeof(preferred), root, "clip.mp4"));
+    EXPECT(join_path(partial, sizeof(partial), root, "clip.lwsr-partial.mp4"));
+
+    EXPECT(write_text(partial, "released"));
+    reader.file = open_without_delete_sharing(partial);
+    reader.holdMs = 500;
+    EXPECT(reader.file != INVALID_HANDLE_VALUE);
+    releaser = CreateThread(NULL, 0, release_after, &reader, 0, NULL);
+    EXPECT(releaser != NULL);
+    EXPECT(Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(strcmp(used, preferred) == 0);
+    EXPECT(!file_exists(partial));
+    EXPECT(read_text(preferred, body, sizeof(body)));
+    EXPECT(strcmp(body, "released") == 0);
+    if (releaser) {
+        WaitForSingleObject(releaser, INFINITE);
+        CloseHandle(releaser);
+    }
+    DeleteFileA(preferred);
+
+    EXPECT(write_text(partial, "held"));
+    reader.file = open_without_delete_sharing(partial);
+    EXPECT(reader.file != INVALID_HANDLE_VALUE);
+    startMs = GetTickCount64();
+    EXPECT(!Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(GetTickCount64() - startMs >= 2500);
+    CloseHandle(reader.file);
+    EXPECT(!file_exists(preferred));
+    EXPECT(read_text(partial, body, sizeof(body)));
+    EXPECT(strcmp(body, "held") == 0);
+
+    DeleteFileA(partial);
     RemoveDirectoryA(root);
 }
 
@@ -462,6 +522,7 @@ int main(void) {
     test_util();
     test_clip_names();
     test_clip_publish();
+    test_clip_publish_with_reader();
     test_config(iniPath);
     test_markers();
     test_profiles(exeDir);
