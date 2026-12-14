@@ -13,13 +13,19 @@
 #include <windows.h>
 #include "nvenc_encoder.h"
 #include "config.h"
-#include "mp4_muxer.h"
 #include "constants.h"
+
+// An encoded frame's bytes. The ring and a save each hold a reference, so
+// eviction never frees bytes a save is still writing.
+typedef struct {
+    volatile LONG refs;
+    DWORD size;
+    BYTE* data;             // HEVC NAL unit data, freed with the last reference
+} FramePayload;
 
 // Stored frame in the buffer
 typedef struct {
-    BYTE* data;             // HEVC NAL unit data
-    DWORD size;             // Size in bytes
+    FramePayload* payload;
     LONGLONG timestamp;     // Presentation time (100-ns units)
     LONGLONG duration;      // Frame duration (100-ns units)
     BOOL isKeyframe;        // TRUE if IDR frame
@@ -74,15 +80,20 @@ int FrameBuffer_GetCount(FrameBuffer* buf);
 // Get total memory usage in bytes
 size_t FrameBuffer_GetMemoryUsage(FrameBuffer* buf);
 
-// Get copies of frames for external muxing (caller must free)
-// Used for audio+video muxing.
+// Reference every frame from the first keyframe to the newest, without copying
+// their bytes. Timestamps are rebased so the first frame is at 0.
+// Release the result with FrameBuffer_ReleaseFrames.
 // On success, *originTimestamp (if non-NULL) receives the absolute (t0-relative,
 // pre-rebase) timestamp of the first kept frame (the IDR the clip starts at).
 // Callers MUST use this value to rebase audio streams to the same origin,
 // otherwise A/V will drift by up to one GOP because the buffer skips leading
 // non-keyframes while audio retains all its samples.
-BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, MuxerSample** frames, int* count,
+BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, BufferedFrame** frames, int* count,
                                     LONGLONG* originTimestamp);
+
+// Drop the references taken by FrameBuffer_GetFramesForMuxing and free the array.
+// Safe on any thread, and after the buffer has shut down.
+void FrameBuffer_ReleaseFrames(BufferedFrame* frames, int count);
 
 // Set HEVC sequence header (VPS/SPS/PPS) for muxing
 void FrameBuffer_SetSequenceHeader(FrameBuffer* buf, const BYTE* header, DWORD size);

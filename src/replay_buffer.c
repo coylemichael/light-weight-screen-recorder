@@ -1056,15 +1056,31 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
     /* Get video samples \u2014 videoOriginTs is the absolute (shared-t0) PTS of the
      * first kept video frame. Audio is aligned against this so all tracks
      * start at exactly the same wall-clock instant. */
-    MuxerSample* videoSamples = NULL;
+    BufferedFrame* frames = NULL;
     int videoCount = 0;
     LONGLONG videoOriginTs = 0;
 
-    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, &videoSamples, &videoCount, &videoOriginTs)) {
+    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, &frames, &videoCount, &videoOriginTs)) {
         ReplayLog("  FrameBuffer_GetFramesForMuxing failed\n");
         FreeAudioSampleCopies(audioCopy, audioCount);
         for (int i = 0; i < audio->perSourceCount; i++) FreeAudioSampleCopies(perSourceCopies[i], perSourceCounts[i]);
         return FALSE;
+    }
+    
+    MuxerSample* videoSamples = (MuxerSample*)malloc((size_t)videoCount * sizeof(MuxerSample));
+    if (!videoSamples) {
+        ReplayLog("  Muxer sample array allocation failed\n");
+        FrameBuffer_ReleaseFrames(frames, videoCount);
+        FreeAudioSampleCopies(audioCopy, audioCount);
+        for (int i = 0; i < audio->perSourceCount; i++) FreeAudioSampleCopies(perSourceCopies[i], perSourceCounts[i]);
+        return FALSE;
+    }
+    for (int i = 0; i < videoCount; i++) {
+        videoSamples[i].data = frames[i].payload->data;
+        videoSamples[i].size = frames[i].payload->size;
+        videoSamples[i].timestamp = frames[i].timestamp;
+        videoSamples[i].duration = frames[i].duration;
+        videoSamples[i].isKeyframe = frames[i].isKeyframe;
     }
     
     /* Build video config */
@@ -1111,11 +1127,8 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
     ok = MP4Muxer_WriteFile(state->savePath, videoSamples, videoCount, &videoConfig,
                             audioTracks, totalTracks);
     
-    /* Free video samples */
-    for (int i = 0; i < videoCount; i++) {
-        if (videoSamples[i].data) free(videoSamples[i].data);
-    }
     free(videoSamples);
+    FrameBuffer_ReleaseFrames(frames, videoCount);
     
     /* Free audio copies */
     FreeAudioSampleCopies(audioCopy, audioCount);
