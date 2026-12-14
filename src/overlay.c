@@ -2146,6 +2146,9 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     added = Markers_Add(&g_recording.markers, now);
                     Logger_Log("Marker hotkey: added to recording, count=%d\n",
                                Markers_GetCount(&g_recording.markers));
+                } else if (InterlockedCompareExchange(&g_replayBuffer.state, 0, 0) == REPLAY_STATE_ERROR) {
+                    Logger_Log("Marker hotkey: not added, replay buffer has failed\n");
+                    Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_MARKER_FAILED);
                 } else if (g_replayBuffer.isBuffering) {
                     added = Markers_Add(&g_replayBuffer.markers, now);
                     Logger_Log("Marker hotkey: added to replay buffer, count=%d\n",
