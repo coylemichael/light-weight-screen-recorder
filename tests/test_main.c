@@ -313,12 +313,110 @@ static void test_profiles(const char* exeDir) {
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
 }
 
+static ClipWindow clip_win(LONG left, LONG top, LONG right, LONG bottom,
+                             unsigned pid, unsigned flags) {
+    ClipWindow win;
+    win.rect.left = left;
+    win.rect.top = top;
+    win.rect.right = right;
+    win.rect.bottom = bottom;
+    win.processId = pid;
+    win.flags = flags;
+    return win;
+}
+
+static void test_clip_pick(void) {
+    /* Owner's crop: centre 3360 of a 5120-wide monitor, x 880 to 4240. */
+    RECT crop;
+    ClipWindow behind;
+    ClipWindow ownedFg;
+    ClipWindow sideFg;
+    ClipWindow inside;
+    ClipWindow tool;
+    ClipWindow edgeTouch;
+    ClipWindow overlap;
+    ClipWindow ours;
+    ClipPick pick;
+    crop.left = 880;
+    crop.top = 0;
+    crop.right = 4240;
+    crop.bottom = 1440;
+
+    behind = clip_win(1000, 100, 2800, 1200, 22, CLIP_WIN_VISIBLE);
+    ownedFg = clip_win(1100, 80, 2600, 1100, 11,
+                       CLIP_WIN_VISIBLE | CLIP_WIN_TOOL | CLIP_WIN_FALLBACK_SKIP);
+    pick = Util_PickClipProcess(&ownedFg, &behind, 1, &crop);
+    EXPECT(pick.processId == 11);
+    EXPECT(pick.source == CLIP_SOURCE_FOREGROUND);
+
+    sideFg = clip_win(4300, 100, 5000, 700, 33, CLIP_WIN_VISIBLE);
+    inside = clip_win(1200, 100, 3000, 1000, 44, CLIP_WIN_VISIBLE);
+    pick = Util_PickClipProcess(&sideFg, &inside, 1, &crop);
+    EXPECT(pick.processId == 44);
+    EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
+
+    tool = clip_win(1000, 100, 1800, 600, 55, CLIP_WIN_VISIBLE | CLIP_WIN_TOOL);
+    {
+        ClipWindow zOrder[2];
+        zOrder[0] = tool;
+        zOrder[1] = inside;
+        pick = Util_PickClipProcess(&sideFg, zOrder, 2, &crop);
+        EXPECT(pick.processId == 44);
+        EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
+    }
+
+    ours = clip_win(1000, 100, 2000, 800, 1, CLIP_WIN_VISIBLE | CLIP_WIN_OURS);
+    pick = Util_PickClipProcess(&ours, &inside, 1, &crop);
+    EXPECT(pick.processId == 44);
+    EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
+
+    /* Centre sits in the side strip, but the body crosses the crop. */
+    overlap = clip_win(4000, 100, 4500, 700, 66, CLIP_WIN_VISIBLE);
+    pick = Util_PickClipProcess(&overlap, &inside, 1, &crop);
+    EXPECT(pick.processId == 66);
+    EXPECT(pick.source == CLIP_SOURCE_FOREGROUND);
+
+    edgeTouch = clip_win(4240, 100, 5000, 700, 77, CLIP_WIN_VISIBLE);
+    pick = Util_PickClipProcess(&edgeTouch, &inside, 1, &crop);
+    EXPECT(pick.processId == 44);
+    EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
+
+    pick = Util_PickClipProcess(&tool, &inside, 1, &crop);
+    EXPECT(pick.processId == 55);
+    EXPECT(pick.source == CLIP_SOURCE_FOREGROUND);
+
+    {
+        ClipWindow unreadable = clip_win(1000, 100, 2000, 800, 0, CLIP_WIN_VISIBLE);
+        pick = Util_PickClipProcess(&unreadable, &inside, 1, &crop);
+        EXPECT(pick.processId == 44);
+        EXPECT(pick.source == CLIP_SOURCE_VISIBLE);
+    }
+
+    pick = Util_PickClipProcess(&sideFg, &sideFg, 1, &crop);
+    EXPECT(pick.processId == 0);
+    EXPECT(pick.source == CLIP_SOURCE_NONE);
+
+    pick = Util_PickClipProcess(&ownedFg, NULL, 0, NULL);
+    EXPECT(pick.processId == 0);
+    EXPECT(pick.source == CLIP_SOURCE_NONE);
+
+    {
+        ClipWindow plain = clip_win(1000, 100, 2000, 800, 11, CLIP_WIN_VISIBLE);
+        pick = Util_PickClipProcess(&plain, NULL, 0, NULL);
+        EXPECT(pick.processId == 11);
+        EXPECT(pick.source == CLIP_SOURCE_FALLBACK);
+    }
+}
+
 int main(void) {
     char exeDir[MAX_PATH];
     char iniPath[MAX_PATH];
 
+    test_clip_pick();
+
     if (!setup_sandbox(exeDir, sizeof(exeDir), iniPath, sizeof(iniPath))) {
-        return 2;
+        printf("ran %d, failed %d\n", g_ran, g_failed);
+        return g_failed ? 1 : 2;
     }
 
     printf("config ini: %s\n", iniPath);

@@ -175,3 +175,53 @@ LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGE
     LONGLONG remainder = delta - seconds * freq.QuadPart;
     return seconds * 10000000LL + (remainder * 10000000LL) / freq.QuadPart;
 }
+
+static BOOL ClipRectsIntersect(const RECT* a, const RECT* b) {
+    RECT hit;
+    if (!a || !b || IsRectEmpty(a) || IsRectEmpty(b)) return FALSE;
+    return IntersectRect(&hit, a, b) && !IsRectEmpty(&hit);
+}
+
+static BOOL ClipProcessCanName(const ClipWindow* win) {
+    return win && win->processId != 0 && (win->flags & CLIP_WIN_OURS) == 0;
+}
+
+ClipPick Util_PickClipProcess(const ClipWindow* foreground,
+                              const ClipWindow* zOrder,
+                              int zCount,
+                              const RECT* capture) {
+    ClipPick pick;
+    pick.processId = 0;
+    pick.source = CLIP_SOURCE_NONE;
+
+    if (capture && !IsRectEmpty(capture)) {
+        if (ClipProcessCanName(foreground) &&
+            ClipRectsIntersect(&foreground->rect, capture)) {
+            pick.processId = foreground->processId;
+            pick.source = CLIP_SOURCE_FOREGROUND;
+            return pick;
+        }
+
+        if (zOrder && zCount > 0) {
+            int i;
+            for (i = 0; i < zCount; i++) {
+                const ClipWindow* win = &zOrder[i];
+                if ((win->flags & CLIP_WIN_VISIBLE) == 0) continue;
+                if (win->flags & (CLIP_WIN_TOOL | CLIP_WIN_NOACTIVATE | CLIP_WIN_OURS)) continue;
+                if (!ClipProcessCanName(win)) continue;
+                if (!ClipRectsIntersect(&win->rect, capture)) continue;
+                pick.processId = win->processId;
+                pick.source = CLIP_SOURCE_VISIBLE;
+                return pick;
+            }
+        }
+        return pick;
+    }
+
+    if (ClipProcessCanName(foreground) &&
+        (foreground->flags & CLIP_WIN_FALLBACK_SKIP) == 0) {
+        pick.processId = foreground->processId;
+        pick.source = CLIP_SOURCE_FALLBACK;
+    }
+    return pick;
+}
