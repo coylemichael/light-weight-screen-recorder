@@ -8,6 +8,10 @@ Drives the real lwsr.exe and checks the movable control bar:
 
 This script takes the mouse and holds left Ctrl for under a second per drag (three drags),
 then puts the cursor back. Do not type while it runs. It restores lwsr_config.ini afterwards.
+It presses the mouse button only when the cursor is on a window of the lwsr.exe it started and
+Windows accepted the Ctrl key. It does not start when the cursor is hidden or a full-screen
+window has focus, because a game is then holding the mouse. In those cases it stops with
+INCONCLUSIVE and exit code 2.
 Only one script may drive the app at a time; a second one waits on a machine-wide mutex.
 #>
 param([string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe")
@@ -25,6 +29,12 @@ Add-Type -Namespace BarMove -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, System.UIntPtr extra);
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern System.IntPtr WindowFromPoint(POINT p);
+[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO ci);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(System.IntPtr h, System.Text.StringBuilder s, int n);
+public struct CURSORINFO { public int cbSize; public int flags; public System.IntPtr hCursor; public POINT pos; }
 public delegate bool EnumProc(System.IntPtr h, System.IntPtr lp);
 public struct RECT { public int Left, Top, Right, Bottom; }
 public struct POINT { public int X, Y; }
@@ -57,12 +67,38 @@ function Find-AppWindow([int]$processId, [int]$controlId, [int]$timeoutMs = 8000
     }
     [IntPtr]::Zero
 }
+function Get-BusyReason {
+    $ci = [BarMove.U+CURSORINFO]::new(); $ci.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($ci)
+    if ([BarMove.U]::GetCursorInfo([ref]$ci) -and -not ($ci.flags -band 1)) { return 'the mouse cursor is hidden, which means a game is holding it' }
+    $fg = [BarMove.U]::GetForegroundWindow()
+    if ($fg -ne [IntPtr]::Zero) {
+        $cls = [Text.StringBuilder]::new(64); $null = [BarMove.U]::GetClassName($fg, $cls, 64)
+        $r = Get-Rect $fg; $b = [Windows.Forms.Screen]::FromHandle($fg).Bounds
+        if ($cls.ToString() -notin 'Progman', 'WorkerW' -and $r.Left -le $b.Left -and $r.Top -le $b.Top -and $r.Right -ge $b.Right -and $r.Bottom -ge $b.Bottom) {
+            return 'a full-screen window has focus'
+        }
+    }
+    ''
+}
 function Invoke-Drag([int]$x, [int]$y, [int]$dx, [int]$dy, [switch]$Ctrl) {
+    $busy = Get-BusyReason
+    if ($busy) { throw [OperationCanceledException]::new("$busy, so the mouse was not touched") }
     $origin = [BarMove.U+POINT]::new(); $null = [BarMove.U]::GetCursorPos([ref]$origin)
+    $pressed = $false
     try {
         $null = [BarMove.U]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 80
-        if ($Ctrl) { [BarMove.U]::keybd_event($VK_LCONTROL, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 30 }
-        [BarMove.U]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
+        $at = [BarMove.U+POINT]::new(); $null = [BarMove.U]::GetCursorPos([ref]$at)
+        $owner = 0; $null = [BarMove.U]::GetWindowThreadProcessId([BarMove.U]::WindowFromPoint($at), [ref]$owner)
+        if ([math]::Abs($at.X - $x) -gt 1 -or [math]::Abs($at.Y - $y) -gt 1 -or $owner -ne $script:appPid) {
+            throw [OperationCanceledException]::new("the cursor could not be put on the bar (wanted $x,$y, got $($at.X),$($at.Y), window of process $owner), so nothing was clicked")
+        }
+        if ($Ctrl) {
+            [BarMove.U]::keybd_event($VK_LCONTROL, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 30
+            if (-not ([BarMove.U]::GetAsyncKeyState($VK_LCONTROL) -band 0x8000)) {
+                throw [OperationCanceledException]::new('Windows did not accept the injected Ctrl key (an elevated window may have focus), so nothing was clicked')
+            }
+        }
+        [BarMove.U]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); $pressed = $true; Start-Sleep -Milliseconds 60
         for ($i = 1; $i -le 16; $i++) {
             $null = [BarMove.U]::SetCursorPos($x + [int]($dx * $i / 16), $y + [int]($dy * $i / 16))
             [BarMove.U]::mouse_event(1, 0, 0, 0, [UIntPtr]::Zero)
@@ -70,7 +106,7 @@ function Invoke-Drag([int]$x, [int]$y, [int]$dx, [int]$dy, [switch]$Ctrl) {
         }
         Start-Sleep -Milliseconds 80
     } finally {
-        [BarMove.U]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+        if ($pressed) { [BarMove.U]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero) }
         if ($Ctrl) { [BarMove.U]::keybd_event($VK_LCONTROL, 0, 2, [UIntPtr]::Zero) }
         Start-Sleep -Milliseconds 150
         $null = [BarMove.U]::SetCursorPos($origin.X, $origin.Y)
@@ -97,6 +133,7 @@ function Get-IniValue([string]$path, [string]$key) {
 }
 function Start-App {
     $p = Start-Process $Exe -WorkingDirectory $bin -PassThru
+    $script:appPid = $p.Id
     $bar = Find-AppWindow $p.Id $ID_BTN_SETTINGS 15000
     if ($bar -eq [IntPtr]::Zero) { throw 'Control bar did not appear.' }
     Start-Sleep -Milliseconds 600
@@ -122,10 +159,12 @@ $ini = Join-Path $bin 'lwsr_config.ini'
 $gate = [Threading.Mutex]::new($false, 'Global\lwsr-app-driver')
 try { if (-not $gate.WaitOne([TimeSpan]::FromMinutes(30))) { throw 'Another script is still driving lwsr.exe.' } } catch [Threading.AbandonedMutexException] { }
 if (Get-Process lwsr -ErrorAction SilentlyContinue) { throw 'lwsr.exe is already running; close it first.' }
+$busy = Get-BusyReason
+if ($busy) { "RESULT: INCONCLUSIVE ($busy; run this when you are not in a game. Nothing was started or touched)"; exit 2 }
 $ansi = [Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
 $backup = "$ini.barmove-backup"
 Copy-Item $ini $backup -Force
-$proc = $null
+$proc = $null; $inconclusive = ''
 try {
     $text = [IO.File]::ReadAllText($ini, $ansi)
     $text = Set-IniValue $text 'ReplayBuffer' 'Enabled' '0'
@@ -149,6 +188,7 @@ try {
     Check 'Ctrl+drag on a button moves the bar' ([math]::Abs($r1.Left - $r0.Left - 300) -le 2 -and [math]::Abs($r1.Top - $r0.Top - 180) -le 2) "moved by $($r1.Left - $r0.Left),$($r1.Top - $r0.Top), want 300,180"
     $windowsAfter = @(Get-AppWindows $proc.Id).Count
     Check 'the button under the drag was not clicked' ($windowsAfter -eq $windowsBefore) "visible app windows $windowsBefore -> $windowsAfter"
+    if ($script:failed) { throw 'The bar did not move, so the checks that depend on a moved bar were not run.' }
 
     $settings = Open-Settings $proc $bar
     $s = Get-Rect $settings
@@ -179,10 +219,15 @@ try {
     Check 'Reset position restores the default' ($r4.Left -eq $r0.Left -and $r4.Top -eq $r0.Top) "bar=$($r4.Left),$($r4.Top) default=$($r0.Left),$($r0.Top)"
     Check 'Settings returns under the bar' ($s.Top -eq $r4.Bottom + $GAP) "settings top=$($s.Top) bar bottom=$($r4.Bottom)"
     Check 'reset clears the saved position' ((Get-IniValue $ini 'BarPlaced') -eq '0') "BarPlaced=$(Get-IniValue $ini 'BarPlaced')"
+} catch [OperationCanceledException] {
+    $inconclusive = $_.Exception.Message
+} catch {
+    $script:failed++; "FAIL  $($_.Exception.Message)"
 } finally {
     Stop-App $proc
     Copy-Item $backup $ini -Force
     Remove-Item $backup
 }
+if ($inconclusive) { "RESULT: INCONCLUSIVE ($inconclusive)"; exit 2 }
 if ($script:failed -eq 0) { 'RESULT: PASS'; exit 0 }
 "RESULT: FAIL ($script:failed)"; exit 1

@@ -475,7 +475,6 @@ static POINT DefaultBarPos(void) {
     return at;
 }
 
-/* The bar can be reached while its centre is on a monitor. */
 static BOOL BarPosIsReachable(int x, int y) {
     POINT centre = { x + CONTROL_PANEL_WIDTH / 2, y + CONTROL_PANEL_HEIGHT / 2 };
     return MonitorFromPoint(centre, MONITOR_DEFAULTTONULL) != NULL;
