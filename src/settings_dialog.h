@@ -18,7 +18,7 @@
  *   AddToSection() call and confirm total stays under SETTINGS_HEIGHT - 34.
  */
 #define SETTINGS_WIDTH  620
-#define SETTINGS_HEIGHT 600
+#define SETTINGS_HEIGHT 600  /* initial height; FitWindowToSection resizes to the active tab */
 
 /* Tab indices for settings sections */
 typedef enum {

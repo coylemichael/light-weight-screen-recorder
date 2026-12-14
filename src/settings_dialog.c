@@ -384,6 +384,25 @@ static void ShowSection(HWND* controls, int count, BOOL show) {
  * Switch to a specific tab, showing its controls and hiding others.
  * Uses deferred redraw to prevent white flash artifacts.
  */
+static void FitWindowToSection(HWND* controls, int count) {
+    if (!s_settingsWnd) return;
+    int bottom = 0;
+    for (int i = 0; i < count; i++) {
+        RECT r;
+        if (!controls[i] || !GetWindowRect(controls[i], &r)) continue;
+        /* A combo box reports its dropped-down height; its visible part is the edit field */
+        COMBOBOXINFO cbi = { sizeof(cbi) };
+        POINT pt = { 0, GetComboBoxInfo(controls[i], &cbi) ? r.top + cbi.rcItem.bottom + 4 : r.bottom };
+        ScreenToClient(s_settingsWnd, &pt);
+        if (pt.y > bottom) bottom = pt.y;
+    }
+    RECT wr = { 0, 0, SETTINGS_WIDTH, bottom + 20 };
+    AdjustWindowRectEx(&wr, (DWORD)GetWindowLongPtr(s_settingsWnd, GWL_STYLE), FALSE,
+                       (DWORD)GetWindowLongPtr(s_settingsWnd, GWL_EXSTYLE));
+    SetWindowPos(s_settingsWnd, NULL, 0, 0, SETTINGS_WIDTH, wr.bottom - wr.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 static void SwitchToTab(SettingsTab tab) {
     s_currentTab = tab;
     
@@ -402,15 +421,19 @@ static void SwitchToTab(SettingsTab tab) {
     switch (tab) {
         case SETTINGS_TAB_GENERAL:
             ShowSection(s_generalControls, s_generalControlCount, TRUE);
+            FitWindowToSection(s_generalControls, s_generalControlCount);
             break;
         case SETTINGS_TAB_AUDIO:
             ShowSection(s_audioControls, s_audioControlCount, TRUE);
+            FitWindowToSection(s_audioControls, s_audioControlCount);
             break;
         case SETTINGS_TAB_VIDEO:
             ShowSection(s_videoControls, s_videoControlCount, TRUE);
+            FitWindowToSection(s_videoControls, s_videoControlCount);
             break;
         case SETTINGS_TAB_AUTOCLIP:
             ShowSection(s_autoClipControls, s_autoClipControlCount, TRUE);
+            FitWindowToSection(s_autoClipControls, s_autoClipControlCount);
             break;
     }
     
@@ -1259,6 +1282,7 @@ static void ScheduleReplayPipelineReload(ReplayReloadReason reason) {
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
+            s_settingsWnd = hwnd;  /* SwitchToTab below sizes the window, before CreateWindowEx returns */
             s_replayDurationAtOpen = g_config.replayDuration;
             s_waitingForHotkey = FALSE;
             s_waitingForMarkerHotkey = FALSE;
@@ -1306,11 +1330,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
              * SwitchToTab assigns s_currentTab itself; no separate assignment needed. */
             SwitchToTab(SETTINGS_TAB_GENERAL);
             UpdateReplayRAMEstimate(hwnd);
-            
-            /* Show replay preview if enabled */
-            if (g_config.replayEnabled) {
-                UpdateReplayPreview();
-            }
             
             return 0;
         }
