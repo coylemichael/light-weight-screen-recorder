@@ -15,6 +15,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <mmsystem.h>  /* For PlaySound */
+#include <shellapi.h>
 #include <stdio.h>
 
 #include "action_toolbar.h"
@@ -81,6 +82,7 @@ extern HWND g_controlWnd;
 // System tray menu IDs (WM_TRAYICON is defined in tray_icon.h)
 #define ID_TRAY_SHOW       6001
 #define ID_TRAY_EXIT       6002
+#define ID_TRAY_OPEN_CLIPS 6003
 
 // Selection states
 typedef enum {
@@ -2318,6 +2320,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 
                 HMENU hMenu = CreatePopupMenu();
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_SHOW, "Show");
+                AppendMenuA(hMenu, MF_STRING, ID_TRAY_OPEN_CLIPS, "Open clips folder");
                 AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_EXIT, "Exit");
                 
@@ -2328,6 +2331,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 
                 if (cmd == ID_TRAY_SHOW) {
                     TrayIcon_Restore(g_controlWnd, g_overlayWnd, g_windows.settingsWnd);
+                } else if (cmd == ID_TRAY_OPEN_CLIPS) {
+                    ShellExecuteA(hwnd, "open", g_config.savePath, NULL, NULL, SW_SHOWNORMAL);
                 } else if (cmd == ID_TRAY_EXIT) {
                     TrayIcon_Remove();
                     PostQuitMessage(0);

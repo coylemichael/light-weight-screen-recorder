@@ -152,6 +152,18 @@ static HANDLE g_mutex = NULL;
  */
 static const char* const MUTEX_NAME = "LightweightScreenRecorderMutex";
 
+static void ActivateExistingInstance(void) {
+    AllowSetForegroundWindow(ASFW_ANY);
+    for (int attempt = 0; attempt < 20; attempt++) {
+        HWND existing = FindWindowA("LWSRControl", NULL);
+        if (existing) {
+            PostMessage(existing, WM_TRAYICON, 0, WM_LBUTTONUP);
+            return;
+        }
+        Sleep(50);
+    }
+}
+
 static void DeleteOldLogs(const char* debugFolder) {
     char pattern[MAX_PATH];
     char path[MAX_PATH];
@@ -210,6 +222,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     g_mutex = OpenMutexA(MUTEX_ALL_ACCESS, FALSE, MUTEX_NAME);
     if (g_mutex) {
         SAFE_CLOSE_HANDLE(g_mutex);
+        ActivateExistingInstance();
         exitCode = 0;
         goto cleanup;
     }
@@ -219,6 +232,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     if (!g_mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         // Another instance won the race between OpenMutex and CreateMutex
         SAFE_CLOSE_HANDLE(g_mutex);
+        ActivateExistingInstance();
         exitCode = 0;
         goto cleanup;
     }
