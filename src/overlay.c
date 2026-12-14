@@ -2170,12 +2170,16 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ReplaySaveResult result;
                 Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n",
                            g_replayBuffer.isBuffering, g_replayBuffer.bufferReady);
+                // Debounce: ignore F5 while a save is already in flight (manual or auto-clip).
                 if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
                     Logger_Log("F5 ignored: replay save already in flight (source=F5)\n");
                     ShowSaveRefusal(REPLAY_SAVE_ALREADY_WRITING, FALSE);
                     return 0;
                 }
 
+                // Generate filename with game subfolder, biased toward
+                // catalog profiles so a launcher stealing focus over the
+                // configured game doesn't misfile the clip.
                 char gameName[64];
                 ResolveClipGameName(gameName, sizeof(gameName));
                 char filename[MAX_PATH];
@@ -2190,6 +2194,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 Logger_Log("Generated filename: %s\n", filename);
                 Logger_Log("Calling ReplayBuffer_SaveAsync...\n");
 
+                // Capture save context for sidecar writing
                 g_replaySaveRequestMs = GetTickCount64();
                 strncpy(g_replaySavePath, filename, MAX_PATH - 1);
                 g_replaySavePath[MAX_PATH - 1] = '\0';
@@ -2270,6 +2275,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         
         case WM_AUTOCLIP_SAVE_DELAYED: {
             ReplaySaveResult result;
+            // Debounce: skip auto-clip if a save (manual or auto-clip) is already in flight.
             if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
                 Logger_Log("Auto-clip skipped: replay save already in flight (source=auto-clip)\n");
                 DebugConsole_Print("AUTO-CLIP SKIPPED: save already in flight\n");

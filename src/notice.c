@@ -10,7 +10,6 @@
 #include "logger.h"
 #include "ui_draw.h"
 
-#include <stdio.h>
 #include <string.h>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
@@ -39,6 +38,8 @@ typedef struct {
     BOOL affinityOk;
 } NoticeWindow;
 
+#define NOTICE_WINDOW_CLASS "LWSRNotice"
+
 static NoticeWindow g_notice;
 static HINSTANCE g_noticeInstance;
 
@@ -53,6 +54,7 @@ static const char* const kSaveResultText[] = {
 C_ASSERT((sizeof(kSaveResultText) / sizeof(kSaveResultText[0])) == (REPLAY_SAVE_BUFFER_FAILED + 1));
 
 const char* Notice_SaveResultText(ReplaySaveResult result) {
+    LWSR_ASSERT((int)result >= 0 && (int)result < (int)(sizeof(kSaveResultText) / sizeof(kSaveResultText[0])));
     if ((int)result < 0 || (int)result >= (int)(sizeof(kSaveResultText) / sizeof(kSaveResultText[0]))) {
         return NULL;
     }
@@ -174,6 +176,7 @@ void Notice_Show(NoticeKind kind, const char* text) {
     int x;
     int y;
 
+    LWSR_ASSERT(kind == NOTICE_SUCCESS || kind == NOTICE_FAILURE);
     if (!text) text = "";
     if (!EnsureNoticeWindow()) {
         Logger_Log("Notice: window create failed (%lu)\n", GetLastError());

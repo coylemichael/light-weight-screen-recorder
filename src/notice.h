@@ -1,8 +1,8 @@
 /*
  * notice.h - One small notice for save, refusal, auto-clip, and marker
  *
- * One entry point, Notice_Show. Callers pass a kind and a short line.
- * The lines live here so a refusal does not grow a second copy of the wording.
+ * Callers pass a kind and a short line. Notice_SaveResultText is the
+ * wording for a save that did not start.
  */
 
 #ifndef NOTICE_H
@@ -10,8 +10,6 @@
 
 #include <windows.h>
 #include "replay_buffer.h"
-
-#define NOTICE_WINDOW_CLASS "LWSRNotice"
 
 typedef enum {
     NOTICE_SUCCESS = 0,
@@ -33,7 +31,7 @@ typedef enum {
 void Notice_Show(NoticeKind kind, const char* text);
 void Notice_Shutdown(void);
 
-/* NULL for REPLAY_SAVE_STARTED. One table in notice.c owns the wording. */
+/* NULL when result is REPLAY_SAVE_STARTED. */
 const char* Notice_SaveResultText(ReplaySaveResult result);
 
 #endif /* NOTICE_H */
