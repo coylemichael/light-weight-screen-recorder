@@ -549,12 +549,18 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
          * audio-capture stop (3s mix + 3s/source = up to 12s theoretical but
          * < 3s in practice), and NVENC destroy (no inner timeout). */
         DWORD waitResult = WaitForSingleObject(state->bufferThread, 10000);
+        if (waitResult == WAIT_TIMEOUT && InterlockedCompareExchange(&state->savePending, 0, 0)) {
+            /* The buffer thread exits after the save it is writing. 20 s in all
+             * stays under the 30 s watchdog when Close calls this on the UI thread. */
+            ReplayLog("ReplayBuffer_Stop: a save is still writing, waiting up to 10 s more\n");
+            waitResult = WaitForSingleObject(state->bufferThread, 10000);
+        }
         
         if (waitResult == WAIT_TIMEOUT) {
             /* Thread is hung - leak resources safely (TerminateThread doesn't work
              * for NVENC threads). Keep isBuffering TRUE and keep the thread handle
              * open so callers cannot start a second buffer thread on top of it. */
-            ReplayLog("WARNING: Buffer thread hung (10s timeout), refusing to mark stopped\n");
+            ReplayLog("WARNING: Buffer thread hung, refusing to mark stopped\n");
 
             /* Drop our handle on the encoder; the hung thread still owns it.
              * NVENC session cannot be safely destroyed from this thread. */
@@ -2029,6 +2035,12 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                                         timingCount, &lastLogFrame);
         }
         /* No Sleep() needed - WaitForMultipleObjects provides timing */
+    }
+    
+    /* A request accepted just before the stop still gets its clip */
+    if (!save && WaitForSingleObject(state->hSaveRequestEvent, 0) == WAIT_OBJECT_0) {
+        ReplayLog("Save requested as the loop stopped, saving before shutdown\n");
+        save = BufferThread_StartSave(state, video, audio);
     }
     
     BufferThread_CleanupRun(state, save, &autoClip, audio, audioActive, video, &gpuConverter,
