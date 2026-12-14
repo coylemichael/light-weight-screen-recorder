@@ -15,52 +15,45 @@
 static NOTIFYICONDATAA g_iconData = {0};
 static BOOL g_minimizedToTray = FALSE;
 static HICON g_trayHIcon = NULL;
+static int g_iconSource = 0;
 static BOOL g_overlayWasVisible = FALSE;
 static BOOL g_settingsWasVisible = FALSE;
 
-/* Load icon from ICO file */
-static HICON LoadIconFromICO(const char* filename) {
-    int iconWidth = GetSystemMetrics(SM_CXSMICON);
-    int iconHeight = GetSystemMetrics(SM_CYSMICON);
-    
-    HICON hIcon = (HICON)LoadImageA(NULL, filename, IMAGE_ICON, 
-                                     iconWidth, iconHeight, LR_LOADFROMFILE);
-    return hIcon;
+static HICON LoadTrayIconFromResource(void) {
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+    return (HICON)LoadImageA(GetModuleHandleA(NULL), MAKEINTRESOURCEA(1),
+                             IMAGE_ICON, cx, cy, 0);
 }
 
-void TrayIcon_Add(HWND controlWnd) {
+BOOL TrayIcon_Add(HWND controlWnd) {
     g_iconData.cbSize = sizeof(NOTIFYICONDATAA);
     g_iconData.hWnd = controlWnd;
     g_iconData.uID = 1;
     g_iconData.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_iconData.uCallbackMessage = WM_TRAYICON;
-    
-    /* Try to load custom icon from static folder (prefer .ico for best quality) */
-    g_trayHIcon = LoadIconFromICO("static\\lwsr_icon.ico");
+
     if (!g_trayHIcon) {
-        /* Try relative to executable */
-        char exePath[MAX_PATH];
-        GetModuleFileNameA(NULL, exePath, MAX_PATH);
-        char* lastSlash = strrchr(exePath, '\\');
-        if (lastSlash) {
-            size_t remaining = sizeof(exePath) - (lastSlash + 1 - exePath);
-            strncpy(lastSlash + 1, "..\\static\\lwsr_icon.ico", remaining - 1);
-            exePath[sizeof(exePath) - 1] = '\0';
-            g_trayHIcon = LoadIconFromICO(exePath);
-        }
+        g_trayHIcon = LoadTrayIconFromResource();
+        g_iconSource = g_trayHIcon ? 1 : 2;
     }
-    
-    if (!g_trayHIcon) {
-        /* IDI_APPLICATION is an acceptable fallback; log so a missing asset is diagnosable */
-        Logger_Log("TrayIcon_Add: custom icon load failed, using IDI_APPLICATION fallback");
-        g_iconData.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-    } else {
-        g_iconData.hIcon = g_trayHIcon;
-    }
+    g_iconData.hIcon = g_trayHIcon ? g_trayHIcon : LoadIcon(NULL, IDI_APPLICATION);
     strncpy(g_iconData.szTip, "LWSR - Screen Recorder", sizeof(g_iconData.szTip) - 1);
     g_iconData.szTip[sizeof(g_iconData.szTip) - 1] = '\0';
-    if (!Shell_NotifyIconA(NIM_ADD, &g_iconData)) {
-        Logger_Log("TrayIcon_Add: Shell_NotifyIconA(NIM_ADD) failed, GetLastError=%lu", GetLastError());
+
+    if (Shell_NotifyIconA(NIM_ADD, &g_iconData)) return TRUE;
+    /* Already present, or Explorer dropped it. Converge on one icon. */
+    Shell_NotifyIconA(NIM_DELETE, &g_iconData);
+    if (Shell_NotifyIconA(NIM_ADD, &g_iconData)) return TRUE;
+    Logger_Log("TrayIcon_Add: Shell_NotifyIconA(NIM_ADD) failed, GetLastError=%lu\n", GetLastError());
+    return FALSE;
+}
+
+void TrayIcon_LogIconSource(void) {
+    if (g_iconSource == 1) {
+        Logger_Log("TrayIcon_Add: loaded icon from exe resource 1\n");
+    } else if (g_iconSource == 2) {
+        Logger_Log("TrayIcon_Add: resource icon load failed, using IDI_APPLICATION\n");
     }
 }
 

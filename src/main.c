@@ -74,6 +74,7 @@
 #include "mem_utils.h"
 #include "debug_console.h"
 #include "game_profile.h"
+#include "tray_icon.h"
 
 #include "constants.h"
 
@@ -320,6 +321,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
         }
         loggerInited = TRUE;
         Logger_Log("Debug logging enabled\n");
+        TrayIcon_LogIconSource();
     }
 
     // Start replay buffer if enabled in config
