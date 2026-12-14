@@ -335,9 +335,11 @@ try {
     $saveKey = [int]([regex]::Match($text, '(?m)^SaveKey=(.*)$').Groups[1].Value.Trim())
     if (-not $saveKey) { $saveKey = 0x74 }
     $markerKey = [int]([regex]::Match($text, '(?ms)^\[Markers\].*?^Key=(\d+)').Groups[1].Value)
+    $shortKey = [regex]::Match($text, '(?m)^ShortSaveKey=(\d+)').Groups[1].Value
+    $shortKey = if ($shortKey) { [int]$shortKey } else { 0x76 }
     $newKey = 0
     foreach ($candidate in @(0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B)) {
-        if ($candidate -eq $saveKey -or $candidate -eq $markerKey) { continue }
+        if ($candidate -eq $saveKey -or $candidate -eq $markerKey -or $candidate -eq $shortKey) { continue }
         if ([NoticeInput]::TryClaim([uint32]$candidate) -eq 0) { $newKey = $candidate; break }
     }
     if (-not $newKey) { throw 'No free key for the rebind check.' }
