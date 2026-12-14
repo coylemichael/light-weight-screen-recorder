@@ -18,7 +18,7 @@ typedef enum {
     NOTICE_FAILURE = 1
 } NoticeKind;
 
-#define NOTICE_TEXT_FOLDER           "Save folder is missing or not writable"
+#define NOTICE_TEXT_FOLDER           "Save folder is missing"
 #define NOTICE_TEXT_SAVE_FAILED      "Save failed"
 #define NOTICE_TEXT_SAVING           "Saving"
 #define NOTICE_TEXT_AUTOCLIP_SAVING  "Saving auto-clip"

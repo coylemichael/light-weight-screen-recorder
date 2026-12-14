@@ -681,31 +681,11 @@ static void ShowClipSavedNotice(const char* fmt, const char* path, LPARAM clipMs
     Notice_Show(NOTICE_SUCCESS, line);
 }
 
-static BOOL DirectoryAcceptsWrites(const char* dir) {
-    char probe[MAX_PATH];
-    HANDLE h;
+static BOOL SaveFolderExists(void) {
     DWORD attr;
-    if (!dir || !dir[0]) return FALSE;
-    attr = GetFileAttributesA(dir);
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return FALSE;
-    if (snprintf(probe, sizeof(probe), "%s\\.~lwsr-write", dir) >= (int)sizeof(probe)) return FALSE;
-    h = CreateFileA(probe, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
-                    CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    CloseHandle(h);
-    return TRUE;
-}
-
-static BOOL SaveFileDirectoryWritable(const char* filePath) {
-    char dir[MAX_PATH];
-    char* slash;
-    if (!filePath || !filePath[0]) return FALSE;
-    strncpy(dir, filePath, MAX_PATH - 1);
-    dir[MAX_PATH - 1] = '\0';
-    slash = strrchr(dir, '\\');
-    if (!slash) return FALSE;
-    *slash = '\0';
-    return DirectoryAcceptsWrites(dir);
+    if (!g_config.savePath[0]) return FALSE;
+    attr = GetFileAttributesA(g_config.savePath);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 // Update timer display text
@@ -2199,8 +2179,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ResolveClipGameName(gameName, sizeof(gameName));
                 char filename[MAX_PATH];
                 BuildGameSavePath(filename, sizeof(filename), "Replay", gameName);
-                if (!SaveFileDirectoryWritable(filename)) {
-                    Logger_Log("Save folder missing or not writable: %s\n", g_config.savePath);
+                if (!SaveFolderExists()) {
+                    Logger_Log("Save folder is missing: %s\n", g_config.savePath);
                     InterlockedExchange(&g_replaySaveInFlight, 0);
                     RefuseSaveKey(NOTICE_TEXT_FOLDER);
                     return 0;
@@ -2298,8 +2278,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
             char filename[MAX_PATH];
             BuildGameSavePath(filename, sizeof(filename), "AutoClip", g_autoClipGameName);
-            if (!SaveFileDirectoryWritable(filename)) {
-                Logger_Log("Auto-clip: save folder missing or not writable\n");
+            if (!SaveFolderExists()) {
+                Logger_Log("Auto-clip: save folder is missing\n");
                 InterlockedExchange(&g_replaySaveInFlight, 0);
                 NoticeAutoClipDropped(NOTICE_TEXT_FOLDER);
                 return 0;
