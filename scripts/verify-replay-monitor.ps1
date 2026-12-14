@@ -105,9 +105,8 @@ function Get-IniValue([string]$text, [string]$key) { [regex]::Match($text, "(?m)
 $Exe = (Resolve-Path $Exe).Path
 $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
-$gate = [Threading.Mutex]::new($false, 'Global\lwsr-app-driver')
-try { if (-not $gate.WaitOne([TimeSpan]::FromMinutes(30))) { throw 'Another script is still driving lwsr.exe.' } } catch [Threading.AbandonedMutexException] { }
-if (Get-Process lwsr -ErrorAction SilentlyContinue) { throw 'lwsr.exe is already running; close it first.' }
+. "$PSScriptRootpp-driver.ps1"
+Enter-AppDriver
 
 $screens = [System.Windows.Forms.Screen]::AllScreens
 $primaryIndex = [array]::IndexOf($screens, ($screens | Where-Object Primary))

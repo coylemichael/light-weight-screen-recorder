@@ -98,9 +98,8 @@ function Wait-LogLine([string]$dir, [datetime]$since, [string]$pattern, [int]$ti
 $Exe = (Resolve-Path $Exe).Path
 $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
-$gate = [Threading.Mutex]::new($false, 'Global\lwsr-app-driver')
-try { if (-not $gate.WaitOne([TimeSpan]::FromMinutes(30))) { throw 'Another script is still driving lwsr.exe.' } } catch [Threading.AbandonedMutexException] { }
-if (Get-Process lwsr -ErrorAction SilentlyContinue) { throw 'lwsr.exe is already running; close it first.' }
+. "$PSScriptRootpp-driver.ps1"
+Enter-AppDriver
 $ansi = [Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
 $saveDir = Join-Path $env:TEMP "lwsr-probe-$PID"
 $null = New-Item -ItemType Directory -Force $saveDir

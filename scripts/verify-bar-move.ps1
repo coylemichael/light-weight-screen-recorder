@@ -31,10 +31,6 @@ Add-Type -Namespace BarMove -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 [DllImport("user32.dll")] public static extern System.IntPtr WindowFromPoint(POINT p);
 [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
-[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
-[DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO ci);
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(System.IntPtr h, System.Text.StringBuilder s, int n);
-public struct CURSORINFO { public int cbSize; public int flags; public System.IntPtr hCursor; public POINT pos; }
 public delegate bool EnumProc(System.IntPtr h, System.IntPtr lp);
 public struct RECT { public int Left, Top, Right, Bottom; }
 public struct POINT { public int X, Y; }
@@ -67,21 +63,8 @@ function Find-AppWindow([int]$processId, [int]$controlId, [int]$timeoutMs = 8000
     }
     [IntPtr]::Zero
 }
-function Get-BusyReason {
-    $ci = [BarMove.U+CURSORINFO]::new(); $ci.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($ci)
-    if ([BarMove.U]::GetCursorInfo([ref]$ci) -and -not ($ci.flags -band 1)) { return 'the mouse cursor is hidden, which means a game is holding it' }
-    $fg = [BarMove.U]::GetForegroundWindow()
-    if ($fg -ne [IntPtr]::Zero) {
-        $cls = [Text.StringBuilder]::new(64); $null = [BarMove.U]::GetClassName($fg, $cls, 64)
-        $r = Get-Rect $fg; $b = [Windows.Forms.Screen]::FromHandle($fg).Bounds
-        if ($cls.ToString() -notin 'Progman', 'WorkerW' -and $r.Left -le $b.Left -and $r.Top -le $b.Top -and $r.Right -ge $b.Right -and $r.Bottom -ge $b.Bottom) {
-            return 'a full-screen window has focus'
-        }
-    }
-    ''
-}
 function Invoke-Drag([int]$x, [int]$y, [int]$dx, [int]$dy, [switch]$Ctrl) {
-    $busy = Get-BusyReason
+    $busy = Get-ScreenBusyReason
     if ($busy) { throw [OperationCanceledException]::new("$busy, so the mouse was not touched") }
     $origin = [BarMove.U+POINT]::new(); $null = [BarMove.U]::GetCursorPos([ref]$origin)
     $pressed = $false
@@ -156,11 +139,8 @@ function Open-Settings($p, [IntPtr]$bar) {
 $Exe = (Resolve-Path $Exe).Path
 $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
-$gate = [Threading.Mutex]::new($false, 'Global\lwsr-app-driver')
-try { if (-not $gate.WaitOne([TimeSpan]::FromMinutes(30))) { throw 'Another script is still driving lwsr.exe.' } } catch [Threading.AbandonedMutexException] { }
-if (Get-Process lwsr -ErrorAction SilentlyContinue) { throw 'lwsr.exe is already running; close it first.' }
-$busy = Get-BusyReason
-if ($busy) { "RESULT: INCONCLUSIVE ($busy; run this when you are not in a game. Nothing was started or touched)"; exit 2 }
+. "$PSScriptRootpp-driver.ps1"
+Enter-AppDriver
 $ansi = [Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
 $backup = "$ini.barmove-backup"
 Copy-Item $ini $backup -Force
