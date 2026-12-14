@@ -28,6 +28,28 @@ void Util_GetAspectRatioDimensions(int aspectIndex, int* ratioW, int* ratioH);
 void Util_GenerateRecordingFilename(char* buffer, size_t size, 
                                      const char* basePath, OutputFormat format);
 
+/* MFCreateSinkWriterFromURL picks MPEG-4 from a .mp4 extension. */
+#define UTIL_CLIP_PARTIAL_SUFFIX ".lwsr-partial.mp4"
+#define UTIL_CLIP_RECORDING_SUFFIX ".lwsr-recording.mp4"
+
+// Build the in-progress name for finalPath. suffix must itself end in .mp4.
+// Returns FALSE if the name does not fit; out is then empty.
+BOOL Util_ClipInProgressPath(const char* finalPath, const char* suffix,
+                             char* out, size_t outSize);
+
+// TRUE when path ends with suffix, compared case-insensitively.
+BOOL Util_ClipHasSuffix(const char* path, const char* suffix);
+
+// Rename an in-progress clip onto preferredFinal, or the next free name in
+// that folder. Never replaces an existing file. Writes the name used.
+// Retries for a few seconds while another process holds the file open.
+BOOL Util_ClipPublish(const char* inProgressPath, const char* preferredFinal,
+                      char* usedFinal, size_t usedSize);
+
+// Delete one in-progress clip. A missing file is success. A path without this
+// app's marker is left alone and the call fails.
+BOOL Util_ClipDiscardPartial(const char* inProgressPath);
+
 // ============================================================================
 // String Conversion Utilities
 // ============================================================================
@@ -62,6 +84,8 @@ BOOL Util_CreateDirectoryTree(const char* path);
 #define CLIP_WIN_NOACTIVATE 0x08u
 #define CLIP_WIN_CLOAKED    0x10u
 #define CLIP_WIN_SHELL      0x20u
+#define CLIP_WIN_UNTITLED   0x40u
+#define CLIP_WIN_CLICKTHRU  0x80u
 
 typedef struct {
     RECT frame;          // visible frame (DWMWA_EXTENDED_FRAME_BOUNDS)

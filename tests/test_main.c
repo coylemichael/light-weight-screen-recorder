@@ -207,6 +207,16 @@ static void test_config(const char* iniPath) {
     EXPECT(write_ini(iniPath, "Advanced", "FrameTiming", "nope"));
     Config_Load(&cfg);
     EXPECT(cfg.frameTimingMode == FRAME_TIMING_CFR);
+
+    EXPECT(write_ini(iniPath, "AutoClip", "CooldownSec", "99"));
+    EXPECT(WritePrivateProfileStringA("AutoClip", "CooldownSec", NULL, iniPath));
+    Config_Load(&cfg);
+    Config_Save(&cfg);
+    {
+        char left[16];
+        GetPrivateProfileStringA("AutoClip", "CooldownSec", "ABSENT", left, sizeof(left), iniPath);
+        EXPECT(strcmp(left, "ABSENT") == 0);
+    }
 }
 
 static int read_one_line(const char* path, char* buf, size_t bufSize, int* lineCount) {
@@ -284,6 +294,7 @@ static void test_markers(void) {
 
 static void test_profiles(const char* exeDir) {
     char marathonIni[MAX_PATH];
+    char userIni[MAX_PATH];
     GameProfile* hit;
     GameProfile* disabled;
 
@@ -311,6 +322,227 @@ static void test_profiles(const char* exeDir) {
     EXPECT(GameProfile_FindByExe("disabledgame.exe") == NULL);
     EXPECT(GameProfile_FindByExe("disabledgame") == NULL);
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
+
+    EXPECT(join_path(userIni, sizeof(userIni), exeDir, "lwsr_config.ini"));
+    EXPECT(write_ini(userIni, "AutoClip", "CooldownSec", "5"));
+    GameProfile_Shutdown();
+    EXPECT(GameProfile_LoadCatalog() == 2);
+    hit = GameProfile_FindById("marathon-test");
+    EXPECT(hit != NULL);
+    if (hit) {
+        EXPECT(GameProfile_GetActiveCooldownSec(hit) == 30);
+        hit->userCooldownSec = 12;
+        hit->userHasCooldown = TRUE;
+        GameProfile_SaveUserOverrides(hit);
+    }
+    GameProfile_Shutdown();
+    EXPECT(GameProfile_LoadCatalog() == 2);
+    hit = GameProfile_FindById("marathon-test");
+    EXPECT(hit != NULL);
+    if (hit) {
+        EXPECT(hit->userHasCooldown == TRUE);
+        EXPECT(hit->userCooldownSec == 12);
+        EXPECT(GameProfile_GetActiveCooldownSec(hit) == 12);
+    }
+    EXPECT(GetPrivateProfileIntA("AutoClip.marathon-test", "CooldownSec", -1, userIni) == 12);
+    EXPECT(GetPrivateProfileIntA("AutoClip", "CooldownSec", -1, userIni) == 5);
+}
+
+static int write_text(const char* path, const char* text) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    fputs(text, f);
+    fclose(f);
+    return 1;
+}
+
+static int read_text(const char* path, char* buf, size_t bufSize) {
+    FILE* f;
+    size_t n;
+    if (!buf || bufSize == 0) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    n = fread(buf, 1, bufSize - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return 1;
+}
+
+static int file_exists(const char* path) {
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void test_clip_names(void) {
+    char partial[MAX_PATH];
+    char tiny[8];
+    char longPath[MAX_PATH];
+
+    EXPECT(Util_ClipInProgressPath("C:\\clips\\Game_20261214_153140.mp4",
+                                   UTIL_CLIP_PARTIAL_SUFFIX, partial, sizeof(partial)));
+    EXPECT(strcmp(partial, "C:\\clips\\Game_20261214_153140.lwsr-partial.mp4") == 0);
+    EXPECT(Util_ClipHasSuffix(partial, UTIL_CLIP_PARTIAL_SUFFIX));
+    EXPECT(Util_ClipHasSuffix(partial, ".mp4"));
+    EXPECT(!Util_ClipHasSuffix("C:\\clips\\Game_20261214_153140.mp4", UTIL_CLIP_PARTIAL_SUFFIX));
+    EXPECT(!Util_ClipHasSuffix("C:\\clips\\notes.lwsr-partial.mp4.txt", UTIL_CLIP_PARTIAL_SUFFIX));
+    EXPECT(!Util_ClipHasSuffix("C:\\clips\\xlwsr-partial.mp4", UTIL_CLIP_PARTIAL_SUFFIX));
+
+    EXPECT(Util_ClipInProgressPath("D:\\v\\Clip.MP4", UTIL_CLIP_PARTIAL_SUFFIX,
+                                   partial, sizeof(partial)));
+    EXPECT(strcmp(partial, "D:\\v\\Clip.lwsr-partial.mp4") == 0);
+
+    EXPECT(Util_ClipInProgressPath("D:\\v\\Clip", UTIL_CLIP_RECORDING_SUFFIX,
+                                   partial, sizeof(partial)));
+    EXPECT(strcmp(partial, "D:\\v\\Clip.lwsr-recording.mp4") == 0);
+    EXPECT(!Util_ClipInProgressPath("D:\\v\\Clip.mp4", ".tmp", partial, sizeof(partial)));
+    EXPECT(partial[0] == '\0');
+
+    tiny[0] = 'x';
+    EXPECT(!Util_ClipInProgressPath("C:\\clips\\Game.mp4", UTIL_CLIP_PARTIAL_SUFFIX,
+                                    tiny, sizeof(tiny)));
+    EXPECT(tiny[0] == '\0');
+
+    memset(longPath, 'a', sizeof(longPath) - 1);
+    memcpy(longPath, "C:\\", 3);
+    memcpy(longPath + MAX_PATH - 5, ".mp4", 4);
+    longPath[MAX_PATH - 1] = '\0';
+    EXPECT(!Util_ClipInProgressPath(longPath, UTIL_CLIP_PARTIAL_SUFFIX,
+                                    partial, sizeof(partial)));
+    EXPECT(partial[0] == '\0');
+}
+
+static void test_clip_publish(void) {
+    char root[MAX_PATH];
+    char game[MAX_PATH];
+    char preferred[MAX_PATH];
+    char partial[MAX_PATH];
+    char taken[MAX_PATH];
+    char used[MAX_PATH];
+    char decoy[MAX_PATH];
+    char recording[MAX_PATH];
+    char body[16];
+    DWORD n;
+
+    n = GetTempPathA(MAX_PATH, root);
+    EXPECT(n > 0 && n < MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    if (root[strlen(root) - 1] != '\\') {
+        EXPECT(0);
+        return;
+    }
+    n = (DWORD)strlen(root);
+    EXPECT(snprintf(root + n, sizeof(root) - n, "lwsr-atomic-%lu", GetCurrentProcessId()) > 0);
+    CreateDirectoryA(root, NULL);
+    EXPECT(join_path(game, sizeof(game), root, "Game"));
+    CreateDirectoryA(game, NULL);
+    EXPECT(join_path(preferred, sizeof(preferred), game, "clip.mp4"));
+    EXPECT(join_path(partial, sizeof(partial), game, "clip.lwsr-partial.mp4"));
+    EXPECT(join_path(decoy, sizeof(decoy), game, "notes.lwsr-partial.mp4.txt"));
+    EXPECT(join_path(recording, sizeof(recording), root, "take.lwsr-recording.mp4"));
+
+    EXPECT(write_text(partial, "new"));
+    EXPECT(write_text(preferred, "old"));
+    EXPECT(write_text(decoy, "keep"));
+    EXPECT(write_text(recording, "recover"));
+    EXPECT(!Util_ClipPublish(preferred, partial, used, sizeof(used)));
+    EXPECT(file_exists(preferred));
+    EXPECT(!Util_ClipDiscardPartial(preferred));
+    EXPECT(file_exists(preferred));
+
+    EXPECT(Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(strstr(used, "clip_2.mp4") != NULL);
+    EXPECT(file_exists(preferred));
+    EXPECT(file_exists(used));
+    EXPECT(!file_exists(partial));
+    EXPECT(read_text(preferred, body, sizeof(body)));
+    EXPECT(strcmp(body, "old") == 0);
+    EXPECT(read_text(used, body, sizeof(body)));
+    EXPECT(strcmp(body, "new") == 0);
+
+    EXPECT(write_text(partial, "third"));
+    EXPECT(Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(strstr(used, "clip_3.mp4") != NULL);
+    EXPECT(join_path(taken, sizeof(taken), game, "clip_2.mp4"));
+    EXPECT(file_exists(taken));
+    EXPECT(file_exists(used));
+
+    DeleteFileA(preferred);
+    DeleteFileA(taken);
+    DeleteFileA(used);
+    DeleteFileA(decoy);
+    DeleteFileA(recording);
+    DeleteFileA(partial);
+    RemoveDirectoryA(game);
+    RemoveDirectoryA(root);
+}
+
+/* A reader that opens the file without FILE_SHARE_DELETE, as fopen and most
+ * scanners do, and closes it after holdMs. */
+typedef struct {
+    HANDLE file;
+    DWORD holdMs;
+} HeldReader;
+
+static HANDLE open_without_delete_sharing(const char* path) {
+    return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                       OPEN_EXISTING, 0, NULL);
+}
+
+static DWORD WINAPI release_after(LPVOID param) {
+    HeldReader* reader = (HeldReader*)param;
+    Sleep(reader->holdMs);
+    CloseHandle(reader->file);
+    return 0;
+}
+
+static void test_clip_publish_with_reader(void) {
+    char root[MAX_PATH];
+    char preferred[MAX_PATH];
+    char partial[MAX_PATH];
+    char used[MAX_PATH];
+    char body[16];
+    HeldReader reader;
+    HANDLE releaser;
+    ULONGLONG startMs;
+    DWORD n;
+
+    n = GetTempPathA(MAX_PATH, root);
+    EXPECT(n > 0 && n < MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    EXPECT(snprintf(root + n, sizeof(root) - n, "lwsr-reader-%lu", GetCurrentProcessId()) > 0);
+    CreateDirectoryA(root, NULL);
+    EXPECT(join_path(preferred, sizeof(preferred), root, "clip.mp4"));
+    EXPECT(join_path(partial, sizeof(partial), root, "clip.lwsr-partial.mp4"));
+
+    EXPECT(write_text(partial, "released"));
+    reader.file = open_without_delete_sharing(partial);
+    reader.holdMs = 500;
+    EXPECT(reader.file != INVALID_HANDLE_VALUE);
+    releaser = CreateThread(NULL, 0, release_after, &reader, 0, NULL);
+    EXPECT(releaser != NULL);
+    EXPECT(Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(strcmp(used, preferred) == 0);
+    EXPECT(!file_exists(partial));
+    EXPECT(read_text(preferred, body, sizeof(body)));
+    EXPECT(strcmp(body, "released") == 0);
+    if (releaser) {
+        WaitForSingleObject(releaser, INFINITE);
+        CloseHandle(releaser);
+    }
+    DeleteFileA(preferred);
+
+    EXPECT(write_text(partial, "held"));
+    reader.file = open_without_delete_sharing(partial);
+    EXPECT(reader.file != INVALID_HANDLE_VALUE);
+    startMs = GetTickCount64();
+    EXPECT(!Util_ClipPublish(partial, preferred, used, sizeof(used)));
+    EXPECT(GetTickCount64() - startMs >= 2500);
+    CloseHandle(reader.file);
+    EXPECT(!file_exists(preferred));
+    EXPECT(read_text(partial, body, sizeof(body)));
+    EXPECT(strcmp(body, "held") == 0);
+
+    DeleteFileA(partial);
+    RemoveDirectoryA(root);
 }
 
 static void test_create_directory_tree(void) {
@@ -369,6 +601,9 @@ static void test_clip_pick(void) {
                                  VIS | FG | CLIP_WIN_SHELL | CLIP_WIN_TOOL };
     const ClipWindow cloaked = { { 0, 0, 5120, 1392 }, 33, VIS | CLIP_WIN_CLOAKED };
     const ClipWindow tool = { { 1100, 200, 1800, 600 }, 44, VIS | CLIP_WIN_TOOL };
+    const ClipWindow untitled = { { 900, 0, 4200, 1440 }, 77, VIS | CLIP_WIN_UNTITLED };
+    const ClipWindow clickThrough = { { 900, 0, 4200, 1440 }, 88, VIS | CLIP_WIN_CLICKTHRU };
+    const ClipWindow untitledGameFg = { { 1000, 100, 3000, 1200 }, 11, VIS | FG | CLIP_WIN_UNTITLED };
     const ClipWindow ownedGameFg = { { 1000, 100, 3000, 1200 }, 55,
                                      VIS | FG | CLIP_WIN_TOOL | CLIP_WIN_NOACTIVATE };
     const ClipWindow titledBehind = { { 900, 50, 3500, 1300 }, 66, VIS };
@@ -384,6 +619,9 @@ static void test_clip_pick(void) {
         { "topmost tool window above the game", { chatInStrip, tool, game }, 3, 2 },
         { "focused frame ends exactly at the crop edge", { chatAtEdge, game }, 2, 1 },
         { "our own window focused over the game", { ourBarFg, game }, 2, 1 },
+        { "untitled window above the game", { chatInStrip, untitled, game }, 3, 2 },
+        { "click-through overlay above the game", { chatInStrip, clickThrough, game }, 3, 2 },
+        { "focused game without a title", { untitledGameFg, titledBehind }, 2, 0 },
         { "nothing eligible", { chatInStrip, cloaked, desktop }, 3, -1 },
     };
     int i;
@@ -412,6 +650,9 @@ int main(void) {
 
     printf("config ini: %s\n", iniPath);
     test_util();
+    test_clip_names();
+    test_clip_publish();
+    test_clip_publish_with_reader();
     test_config(iniPath);
     test_markers();
     test_profiles(exeDir);

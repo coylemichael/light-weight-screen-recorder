@@ -716,35 +716,36 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
     AddToSection(ctl, s_generalControls, &s_generalControlCount);
     layout->y += layout->rowH;
     
-    /* Cooldown label */
-    ctl = CreateWindowW(L"STATIC", L"Cooldown (sec)",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Cooldown value label */
     {
+        int cooldownSec = GameProfile_GetActiveCooldownSec(s_selectedProfile);
         char cdBuf[16];
-        snprintf(cdBuf, sizeof(cdBuf), "%d", g_config.autoClipCooldownSec);
+        BOOL hasGame = s_selectedProfile != NULL;
+        ctl = CreateWindowW(L"STATIC", L"Cooldown (sec)",
+            WS_CHILD | SS_CENTERIMAGE,
+            layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
+        CHECK_CTL(ctl);
+        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+        AddToSection(ctl, s_generalControls, &s_generalControlCount);
+
+        snprintf(cdBuf, sizeof(cdBuf), "%d", cooldownSec);
         ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | ES_NUMBER | ES_CENTER,
             layout->controlX + 155, layout->y + 2, 40, 20, hwnd, (HMENU)ID_LBL_AUTOCLIP_COOLDOWN, s_hInstance, NULL);
         CHECK_CTL(ctl);
         SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
         SetWindowTextA(ctl, cdBuf);
+        EnableWindow(ctl, hasGame);
+        AddToSection(ctl, s_generalControls, &s_generalControlCount);
+
+        ctl = CreateWindowW(TRACKBAR_CLASSW, L"",
+            WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
+            layout->controlX, layout->y, 150, 26, hwnd, (HMENU)ID_SLD_AUTOCLIP_COOLDOWN, s_hInstance, NULL);
+        CHECK_CTL(ctl);
+        SendMessage(ctl, TBM_SETRANGE, TRUE, MAKELPARAM(AUTOCLIP_COOLDOWN_MIN_SEC, AUTOCLIP_COOLDOWN_MAX_SEC));
+        SendMessage(ctl, TBM_SETPOS, TRUE, cooldownSec);
+        EnableWindow(ctl, hasGame);
         AddToSection(ctl, s_generalControls, &s_generalControlCount);
     }
-    
-    /* Cooldown slider */
-    ctl = CreateWindowW(TRACKBAR_CLASSW, L"",
-        WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
-        layout->controlX, layout->y, 150, 26, hwnd, (HMENU)ID_SLD_AUTOCLIP_COOLDOWN, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, TBM_SETRANGE, TRUE, MAKELPARAM(AUTOCLIP_COOLDOWN_MIN_SEC, AUTOCLIP_COOLDOWN_MAX_SEC));
-    SendMessage(ctl, TBM_SETPOS, TRUE, g_config.autoClipCooldownSec);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
     layout->y += layout->rowH;
     
     /* Save delay label */
@@ -1281,6 +1282,26 @@ static void ScheduleReplayPipelineReload(ReplayReloadReason reason) {
     ScheduleReplayReload(ReplayReloadReasonText(reason));
 }
 
+static void ShowSelectedCooldown(HWND hwnd, int sec) {
+    char buf[16];
+    HWND slider = GetDlgItem(hwnd, ID_SLD_AUTOCLIP_COOLDOWN);
+    HWND edit = GetDlgItem(hwnd, ID_LBL_AUTOCLIP_COOLDOWN);
+    snprintf(buf, sizeof(buf), "%d", sec);
+    if (slider) SendMessage(slider, TBM_SETPOS, TRUE, sec);
+    if (edit) SetWindowTextA(edit, buf);
+}
+
+static void CommitSelectedCooldown(HWND hwnd, int sec) {
+    if (!s_selectedProfile) return;
+    if (sec < AUTOCLIP_COOLDOWN_MIN_SEC) sec = AUTOCLIP_COOLDOWN_MIN_SEC;
+    if (sec > AUTOCLIP_COOLDOWN_MAX_SEC) sec = AUTOCLIP_COOLDOWN_MAX_SEC;
+    ShowSelectedCooldown(hwnd, sec);
+    if (GameProfile_GetActiveCooldownSec(s_selectedProfile) == sec) return;
+    s_selectedProfile->userCooldownSec = sec;
+    s_selectedProfile->userHasCooldown = TRUE;
+    GameProfile_SaveUserOverrides(s_selectedProfile);
+}
+
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
@@ -1590,6 +1611,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             CheckDlgButton(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED,
                                 p->userEnabled ? BST_CHECKED : BST_UNCHECKED);
                             EnableWindow(GetDlgItem(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED), TRUE);
+                            ShowSelectedCooldown(hwnd, GameProfile_GetActiveCooldownSec(p));
                             if (s_regionOverlayWnd) UpdateRegionOverlayBitmap();
                         }
                     }
@@ -1633,10 +1655,17 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     break;
                 
                 /* Value edit boxes - sync to slider on focus loss */
+                case ID_LBL_AUTOCLIP_COOLDOWN:
+                    if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        char buf[16];
+                        GetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_COOLDOWN), buf, sizeof(buf));
+                        CommitSelectedCooldown(hwnd, atoi(buf));
+                    }
+                    break;
+
                 case ID_LBL_AUDIO_VOL1:
                 case ID_LBL_AUDIO_VOL2:
                 case ID_LBL_AUDIO_VOL3:
-                case ID_LBL_AUTOCLIP_COOLDOWN:
                 case ID_LBL_AUTOCLIP_DELAY:
                     if (HIWORD(wParam) == EN_KILLFOCUS) {
                         int ctrlId = LOWORD(wParam);
@@ -1650,7 +1679,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             case ID_LBL_AUDIO_VOL1:        sliderId = ID_SLD_AUDIO_VOLUME1;     target = &g_config.audioVolume1; break;
                             case ID_LBL_AUDIO_VOL2:        sliderId = ID_SLD_AUDIO_VOLUME2;     target = &g_config.audioVolume2; break;
                             case ID_LBL_AUDIO_VOL3:        sliderId = ID_SLD_AUDIO_VOLUME3;     target = &g_config.audioVolume3; break;
-                            case ID_LBL_AUTOCLIP_COOLDOWN: sliderId = ID_SLD_AUTOCLIP_COOLDOWN; target = &g_config.autoClipCooldownSec; break;
                             default:                       sliderId = ID_SLD_AUTOCLIP_DELAY;    target = &g_config.autoClipDelaySec; break;
                         }
                         HWND slider = GetDlgItem(hwnd, sliderId);
@@ -1689,9 +1717,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 snprintf(buf, sizeof(buf), "%d", pos);
                 SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUDIO_VOL3), buf);
             } else if (ctrlId == ID_SLD_AUTOCLIP_COOLDOWN) {
-                g_config.autoClipCooldownSec = pos;
                 snprintf(buf, sizeof(buf), "%d", pos);
                 SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_COOLDOWN), buf);
+                if (LOWORD(wParam) != TB_THUMBTRACK) {
+                    CommitSelectedCooldown(hwnd, pos);
+                }
             } else if (ctrlId == ID_SLD_AUTOCLIP_DELAY) {
                 g_config.autoClipDelaySec = pos;
                 snprintf(buf, sizeof(buf), "%d", pos);

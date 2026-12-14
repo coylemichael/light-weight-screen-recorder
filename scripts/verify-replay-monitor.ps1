@@ -227,7 +227,7 @@ $log = Get-ChildItem (Join-Path $bin 'Debug') -Filter 'lwsr_log_*.txt' |
     Where-Object LastWriteTime -ge $started | Sort-Object LastWriteTime | Select-Object -Last 1
 if (-not $log) { throw 'No log written by this run.' }
 $lines = Get-Content $log.FullName
-$clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4')
+$clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4' | Where-Object Name -notmatch '\.lwsr-(partial|recording)\.mp4$')
 $clipCount = $clips.Count
 $streams = @($clips | Select-Object -First 1 | ForEach-Object { ffprobe -v error -show_entries stream=codec_type,duration -of csv=p=0 $_.FullName })
 $videoStreams = @($streams -match 'video').Count; $audioStreams = @($streams -match 'audio').Count

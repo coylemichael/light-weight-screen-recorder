@@ -1176,9 +1176,14 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
     return job;
 }
 
+/* Writes under a temporary name and renames once the file is closed, so a
+ * clip under its final name is always complete. Leaves job->path naming the
+ * file that holds the clip. */
 static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
     SaveJob* job = (SaveJob*)param;
     MuxerSample* samples = NULL;
+    char partial[MAX_PATH];
+    BOOL viaPartial;
     
     /* MP4Muxer_WriteFile needs COM and Media Foundation on the calling thread.
      * The thread's own MFStartup reference also keeps Media Foundation up if
@@ -1188,6 +1193,12 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
     if (FAILED(hrCom) || FAILED(hrMf)) {
         ReplayLog("Save worker: COM/MF init failed (0x%08X, 0x%08X)\n", hrCom, hrMf);
         goto cleanup;
+    }
+
+    viaPartial = Util_ClipInProgressPath(job->path, UTIL_CLIP_PARTIAL_SUFFIX,
+                                         partial, sizeof(partial));
+    if (!viaPartial) {
+        ReplayLog("Save worker: no room for a temporary name, writing %s directly\n", job->path);
     }
     
     samples = (MuxerSample*)malloc((size_t)job->frameCount * sizeof(MuxerSample));
@@ -1199,11 +1210,28 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         samples[i].duration = job->frames[i].duration;
         samples[i].isKeyframe = job->frames[i].isKeyframe;
     }
-    job->ok = MP4Muxer_WriteFile(job->path, samples, job->frameCount, &job->videoConfig,
-                                 job->tracks, job->trackCount);
+    job->ok = MP4Muxer_WriteFile(viaPartial ? partial : job->path, samples, job->frameCount,
+                                 &job->videoConfig, job->tracks, job->trackCount);
+    if (!job->ok) {
+        if (viaPartial) Util_ClipDiscardPartial(partial);
+    } else if (viaPartial) {
+        char used[MAX_PATH];
+        if (Util_ClipPublish(partial, job->path, used, sizeof(used))) {
+            if (strcmp(used, job->path) != 0) {
+                ReplayLog("Save worker: %s was taken\n", job->path);
+            }
+            strncpy(job->path, used, MAX_PATH - 1);
+        } else {
+            ReplayLog("Save worker: could not rename %s (error %lu); the clip is complete and kept under that name\n",
+                      partial, GetLastError());
+            strncpy(job->path, partial, MAX_PATH - 1);
+        }
+        job->path[MAX_PATH - 1] = '\0';
+    }
     
 cleanup:
     ReplayLog("SAVE %s\n", job->ok ? "OK" : "FAILED");
+    if (job->ok) ReplayLog("  Saved %s\n", job->path);
     SAFE_FREE(samples);
     SaveJob_ReleaseSamples(job);
     if (SUCCEEDED(hrMf)) MFShutdown();
@@ -1587,9 +1615,19 @@ static void BufferThread_FeedAutoClipSampler(CaptureState* capture,
     }
 }
 
-/* Every accepted save request ends here. The UI clears its in-flight flag only
- * on the posted message, so a request that skips it blocks all later saves. */
-static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULONGLONG clipMs) {
+/* Every accepted save request ends here, with the job that wrote the clip or
+ * NULL when nothing was saved. The UI clears its in-flight flag only on the
+ * posted message, so a request that skips it blocks all later saves. */
+static void BufferThread_CompleteSave(ReplayBufferState* state, const SaveJob* job) {
+    BOOL saveOk = job && job->ok;
+    ReplaySaveResult* result = NULL;
+    if (saveOk) {
+        result = (ReplaySaveResult*)malloc(sizeof(*result));
+        if (result) {
+            result->clipMs = job->clipMs;
+            memcpy(result->path, job->path, sizeof(result->path));
+        }
+    }
     InterlockedExchange(&state->saveSuccess, saveOk);
 
     /* Snapshot notification target before signaling/clearing so a fast
@@ -1602,10 +1640,12 @@ static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULO
 
     SetEvent(state->hSaveCompleteEvent);
 
-    if (notifyWnd && notifyMsg) {
-        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)clipMs);
+    if (notifyWnd && notifyMsg &&
+        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)result)) {
         ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
                   (void*)notifyWnd, notifyMsg, saveOk);
+    } else {
+        free(result);
     }
 
     InterlockedExchange(&state->savePending, 0);
@@ -1622,14 +1662,14 @@ static SaveJob* BufferThread_StartSave(ReplayBufferState* state, ReplayVideoStat
         SaveJob_ReleaseSamples(job);
         free(job);
     }
-    BufferThread_CompleteSave(state, FALSE, 0);
+    BufferThread_CompleteSave(state, NULL);
     return NULL;
 }
 
 /* Call once the job's worker has exited, which is after its file was closed */
 static void BufferThread_FinishSave(ReplayBufferState* state, SaveJob* job) {
     LWSR_ASSERT(WaitForSingleObject(job->worker, 0) == WAIT_OBJECT_0);
-    BufferThread_CompleteSave(state, job->ok, job->ok ? job->clipMs : 0);
+    BufferThread_CompleteSave(state, job);
     SAFE_CLOSE_HANDLE(job->worker);
     free(job);
 }
@@ -1647,7 +1687,7 @@ static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
     }
     if (stabilizeWait == WAIT_OBJECT_0 + 1) {
         ReplayLog("Save requested during reinit - rejecting (access lost)\n");
-        BufferThread_CompleteSave(state, FALSE, 0);
+        BufferThread_CompleteSave(state, NULL);
     }
 
     if (Capture_ReinitDuplication(capture)) {
