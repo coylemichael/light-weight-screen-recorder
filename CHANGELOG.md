@@ -6,6 +6,29 @@ Each entry: `**Title** — short description.`
 
 ## [Unreleased]
 
+### Added
+- **On-screen save notice** — A small notice on the replay monitor says that a clip saved, with its length and file name, or says why it did not: replay stopped, buffer not ready, a save already writing, no new frames from the screen, or a missing save folder. Auto-clip saves, dropped auto-clips and markers show it too. The window is click-through, never takes focus, and is excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), so it is not in clips. New module `src/notice.c`; `ReplayBuffer_SaveAsync` now returns a `ReplaySaveStatus`.
+- **"Open clips folder" in the tray menu** — Opens the save folder, creating it first when it is missing.
+- **CI build and unit tests** — `.github/workflows/ci.yml` builds every pull request and runs `build.bat test`, a CPU-only test exe (`tests/test_main.c`) for config clamps, game profiles, marker times, bitrate ceilings, clip file names and the clip naming rule.
+- **`scripts/probe-app.ps1`** — Starts the real exe, presses the save key and prints startup time, CPU, memory, save latency, clip bitrate and the longest gap between video frames. `-Stress` plays a noise window so runs can be compared.
+
+### Changed
+- **Bitrate is capped per quality preset** — The encoder used constant QP with no limit, so busy scenes reached 220 to 370 Mbps. It now uses capped VBR with the old QP as a floor: quiet scenes are the size they were, and busy scenes stop at the ceiling from `Util_VideoBitrateCeiling` in `src/util.c` (102 Mbps for High at 3360x1440, 60 fps). Clips declare HEVC High tier with the level chosen by the encoder. Measured with the stress probe: 359 to 369 Mbps before, 102 to 104 Mbps after; buffer peak 1.8 GB before, 0.49 GB after.
+- **Settings shows the real ceiling** — The RAM line used its own formula and showed "~415 MB RAM (~29 Mbps)" for a buffer that reached 1.8 GB. It now reads the same ceiling as the encoder and is worded as a maximum: "up to ~1.4 GB RAM (max 102 Mbps)". The Quality presets are named Good, High, Ultra and Maximum.
+- **New installs default to the High preset** — The default was the top preset, labelled "Lossless". Existing `Quality` values in `lwsr_config.ini` keep their meaning.
+- **Auto-clip cooldown slider edits the selected game** — The slider wrote `[AutoClip] CooldownSec`, which detection never read. It now shows and saves the cooldown of the game selected in the tab, and a change does not restart the replay buffer. The unread global setting is removed.
+- **A clip is filed under the game in the recorded region** — The folder and file prefix came from the topmost window on the monitor, which put gameplay clips in a `Discord` folder. `Util_PickClipWindow` now takes the focused window when it is inside the recorded crop, and otherwise the topmost real window inside the crop. The desktop, taskbars, tool, click-through, untitled and hidden windows never name a clip.
+
+### Fixed
+- **Saving a replay stopped capture** — The save copied every frame and wrote the MP4 on the capture thread, so each save left a hole in the next clip (1.5 to 1.6 s in the stress probe, and 186 s in one real session). Frames are now shared by reference count between the ring and the save, and a worker thread writes the file. Measured hole after a save: one frame (16.7 ms). Key press to closed file: 1.5 to 1.9 s before, 0.36 to 0.44 s after.
+- **A cut-off save left an unplayable file under the clip's name** — Replay saves and recordings are written under a temporary name (`.lwsr-partial.mp4`, `.lwsr-recording.mp4`) and renamed when the file is complete. The rename is retried for 3 s when another program holds the file, and a name that is already taken gets a `_2` suffix. The app never deletes a file it finished writing.
+- **Esc or Alt+F4 on the selection overlay quit the app** — Both now cancel the selection and leave the app and the replay buffer running.
+- **Closing Settings turned "no limit" into a 60 s recording limit** — A time limit of 0 now means no limit, survives Settings, and can be chosen.
+- **Release builds showed the generic tray icon** — The icon is loaded from the exe resource. It is added again when Explorer restarts (`TaskbarCreated`).
+- **A second launch exited silently** — It now brings back the running copy's control bar.
+- **A refused save left an empty game folder** — The folder is created only when the save is accepted.
+- **`scripts/verify-replay-monitor.ps1` did not parse** — The file had two byte-order marks.
+
 ## [1.5.0] - 2026-12-14
 
 ### Added
