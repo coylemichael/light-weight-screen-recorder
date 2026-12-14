@@ -527,9 +527,44 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config) {
     return state->isBuffering;
 }
 
+/* Seqlock: the sequence is odd while the buffer thread writes the rectangle. */
+void ReplayBuffer_SetRecordedRect(ReplayBufferState* state, RECT rect) {
+    if (!state) return;
+    InterlockedIncrement(&state->recordedRectSeq);
+    InterlockedExchange(&state->recordedLeft, rect.left);
+    InterlockedExchange(&state->recordedTop, rect.top);
+    InterlockedExchange(&state->recordedRight, rect.right);
+    InterlockedExchange(&state->recordedBottom, rect.bottom);
+    InterlockedIncrement(&state->recordedRectSeq);
+}
+
+void ReplayBuffer_ClearRecordedRect(ReplayBufferState* state) {
+    RECT none = {0};
+    ReplayBuffer_SetRecordedRect(state, none);
+}
+
+BOOL ReplayBuffer_CopyRecordedRect(ReplayBufferState* state, RECT* out) {
+    RECT rect;
+    LONG seq;
+    if (!state || !out) return FALSE;
+    seq = InterlockedCompareExchange(&state->recordedRectSeq, 0, 0);
+    if (seq & 1) return FALSE;
+    rect.left = InterlockedCompareExchange(&state->recordedLeft, 0, 0);
+    rect.top = InterlockedCompareExchange(&state->recordedTop, 0, 0);
+    rect.right = InterlockedCompareExchange(&state->recordedRight, 0, 0);
+    rect.bottom = InterlockedCompareExchange(&state->recordedBottom, 0, 0);
+    if (InterlockedCompareExchange(&state->recordedRectSeq, 0, 0) != seq) return FALSE;
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return FALSE;
+    *out = rect;
+    return TRUE;
+}
+
 BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
     if (!state) return FALSE;
-    if (!state->isBuffering) return TRUE;
+    if (!state->isBuffering) {
+        ReplayBuffer_ClearRecordedRect(state);
+        return TRUE;
+    }
     
     /* Log final leak tracker status before shutdown */
     LeakTracker_LogStatusForced();
@@ -575,6 +610,7 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
     state->isBuffering = FALSE;
     InterlockedExchange(&state->bufferReady, FALSE);
     InterlockedExchange(&state->state, REPLAY_STATE_UNINITIALIZED);
+    ReplayBuffer_ClearRecordedRect(state);
     return TRUE;
 }
 
@@ -1157,9 +1193,14 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
     return job;
 }
 
+/* Writes under a temporary name and renames once the file is closed, so a
+ * clip under its final name is always complete. Leaves job->path naming the
+ * file that holds the clip. */
 static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
     SaveJob* job = (SaveJob*)param;
     MuxerSample* samples = NULL;
+    char partial[MAX_PATH];
+    BOOL viaPartial;
     
     /* MP4Muxer_WriteFile needs COM and Media Foundation on the calling thread.
      * The thread's own MFStartup reference also keeps Media Foundation up if
@@ -1169,6 +1210,12 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
     if (FAILED(hrCom) || FAILED(hrMf)) {
         ReplayLog("Save worker: COM/MF init failed (0x%08X, 0x%08X)\n", hrCom, hrMf);
         goto cleanup;
+    }
+
+    viaPartial = Util_ClipInProgressPath(job->path, UTIL_CLIP_PARTIAL_SUFFIX,
+                                         partial, sizeof(partial));
+    if (!viaPartial) {
+        ReplayLog("Save worker: no room for a temporary name, writing %s directly\n", job->path);
     }
     
     samples = (MuxerSample*)malloc((size_t)job->frameCount * sizeof(MuxerSample));
@@ -1180,11 +1227,28 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         samples[i].duration = job->frames[i].duration;
         samples[i].isKeyframe = job->frames[i].isKeyframe;
     }
-    job->ok = MP4Muxer_WriteFile(job->path, samples, job->frameCount, &job->videoConfig,
-                                 job->tracks, job->trackCount);
+    job->ok = MP4Muxer_WriteFile(viaPartial ? partial : job->path, samples, job->frameCount,
+                                 &job->videoConfig, job->tracks, job->trackCount);
+    if (!job->ok) {
+        if (viaPartial) Util_ClipDiscardPartial(partial);
+    } else if (viaPartial) {
+        char used[MAX_PATH];
+        if (Util_ClipPublish(partial, job->path, used, sizeof(used))) {
+            if (strcmp(used, job->path) != 0) {
+                ReplayLog("Save worker: %s was taken\n", job->path);
+            }
+            strncpy(job->path, used, MAX_PATH - 1);
+        } else {
+            ReplayLog("Save worker: could not rename %s (error %lu); the clip is complete and kept under that name\n",
+                      partial, GetLastError());
+            strncpy(job->path, partial, MAX_PATH - 1);
+        }
+        job->path[MAX_PATH - 1] = '\0';
+    }
     
 cleanup:
     ReplayLog("SAVE %s\n", job->ok ? "OK" : "FAILED");
+    if (job->ok) ReplayLog("  Saved %s\n", job->path);
     SAFE_FREE(samples);
     SaveJob_ReleaseSamples(job);
     if (SUCCEEDED(hrMf)) MFShutdown();
@@ -1280,6 +1344,7 @@ static BOOL BufferThread_SetupCaptureRegion(ReplayBufferState* state, CaptureSta
      * capture's actual dimensions guarantees zero resizing in the pipeline. */
     width = capture->captureWidth;
     height = capture->captureHeight;
+    ReplayBuffer_SetRecordedRect(state, capture->captureRect);
 
     int fps = g_config.replayFPS;
     if (fps < MIN_FPS) fps = MIN_FPS;
@@ -1567,9 +1632,19 @@ static void BufferThread_FeedAutoClipSampler(CaptureState* capture,
     }
 }
 
-/* Every accepted save request ends here. The UI clears its in-flight flag only
- * on the posted message, so a request that skips it blocks all later saves. */
-static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULONGLONG clipMs) {
+/* Every accepted save request ends here, with the job that wrote the clip or
+ * NULL when nothing was saved. The UI clears its in-flight flag only on the
+ * posted message, so a request that skips it blocks all later saves. */
+static void BufferThread_CompleteSave(ReplayBufferState* state, const SaveJob* job) {
+    BOOL saveOk = job && job->ok;
+    ReplaySaveResult* result = NULL;
+    if (saveOk) {
+        result = (ReplaySaveResult*)malloc(sizeof(*result));
+        if (result) {
+            result->clipMs = job->clipMs;
+            memcpy(result->path, job->path, sizeof(result->path));
+        }
+    }
     InterlockedExchange(&state->saveSuccess, saveOk);
 
     /* Snapshot notification target before signaling/clearing so a fast
@@ -1582,10 +1657,12 @@ static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULO
 
     SetEvent(state->hSaveCompleteEvent);
 
-    if (notifyWnd && notifyMsg) {
-        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)clipMs);
+    if (notifyWnd && notifyMsg &&
+        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)result)) {
         ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
                   (void*)notifyWnd, notifyMsg, saveOk);
+    } else {
+        free(result);
     }
 
     InterlockedExchange(&state->savePending, 0);
@@ -1602,14 +1679,14 @@ static SaveJob* BufferThread_StartSave(ReplayBufferState* state, ReplayVideoStat
         SaveJob_ReleaseSamples(job);
         free(job);
     }
-    BufferThread_CompleteSave(state, FALSE, 0);
+    BufferThread_CompleteSave(state, NULL);
     return NULL;
 }
 
 /* Call once the job's worker has exited, which is after its file was closed */
 static void BufferThread_FinishSave(ReplayBufferState* state, SaveJob* job) {
     LWSR_ASSERT(WaitForSingleObject(job->worker, 0) == WAIT_OBJECT_0);
-    BufferThread_CompleteSave(state, job->ok, job->ok ? job->clipMs : 0);
+    BufferThread_CompleteSave(state, job);
     SAFE_CLOSE_HANDLE(job->worker);
     free(job);
 }
@@ -1627,10 +1704,11 @@ static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
     }
     if (stabilizeWait == WAIT_OBJECT_0 + 1) {
         ReplayLog("Save requested during reinit - rejecting (access lost)\n");
-        BufferThread_CompleteSave(state, FALSE, 0);
+        BufferThread_CompleteSave(state, NULL);
     }
 
     if (Capture_ReinitDuplication(capture)) {
+        ReplayBuffer_SetRecordedRect(state, capture->captureRect);
         ReplayLog("Duplication reinitialized successfully\n");
         *captureNullCount = 0;
     } else {
@@ -1897,6 +1975,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
         return 1;
     }
 
+    ReplayBuffer_ClearRecordedRect(state);
     BufferThread_ResetPerRunState();
 
     ReplayLog("BufferThread started (ShadowPlay RAM mode)\n");

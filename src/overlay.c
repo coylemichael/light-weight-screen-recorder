@@ -15,6 +15,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <mmsystem.h>  /* For PlaySound */
+#include <shellapi.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -83,6 +84,7 @@ extern HWND g_controlWnd;
 // System tray menu IDs (WM_TRAYICON is defined in tray_icon.h)
 #define ID_TRAY_SHOW       6001
 #define ID_TRAY_EXIT       6002
+#define ID_TRAY_OPEN_CLIPS 6003
 
 // Selection states
 typedef enum {
@@ -157,6 +159,7 @@ static InteractionState g_interaction = {0};
 
 /* Current capture mode selection (simple enough to leave as scalar) */
 static CaptureMode g_currentMode = MODE_NONE;
+static UINT g_taskbarCreatedMsg = 0;
 
 /* Use SELECTION_HANDLE_SIZE from constants.h instead of local define */
 #define HANDLE_SIZE SELECTION_HANDLE_SIZE
@@ -413,14 +416,49 @@ static void ActionToolbar_OnRecord(void) {
     Overlay_StartRecording();
 }
 
-static void ActionToolbar_OnClose(void) {
-    // Cancel selection and return to control panel
+static void DismissCaptureSelection(void) {
     ActionToolbar_Hide();
-    ShowWindow(g_overlayWnd, SW_HIDE);
+    if (g_overlayWnd) ShowWindow(g_overlayWnd, SW_HIDE);
     g_selection.state = SEL_NONE;
     SetRectEmpty(&g_selection.selectedRect);
     InterlockedExchange(&g_isSelecting, FALSE);
-    ShowWindow(g_controlWnd, SW_SHOW);
+    g_currentMode = MODE_NONE;
+    if (g_controlWnd) {
+        ShowWindow(g_controlWnd, SW_SHOW);
+        InvalidateRect(GetDlgItem(g_controlWnd, ID_MODE_AREA), NULL, TRUE);
+        InvalidateRect(GetDlgItem(g_controlWnd, ID_MODE_WINDOW), NULL, TRUE);
+        InvalidateRect(GetDlgItem(g_controlWnd, ID_MODE_MONITOR), NULL, TRUE);
+    }
+    Logger_Log("cancelled capture selection\n");
+}
+
+static void HandleOverlayCancel(void) {
+    if (InterlockedCompareExchange(&g_isRecording, 0, 0)) {
+        Overlay_StopRecording();
+        return;
+    }
+    if (g_selection.state == SEL_DRAWING ||
+        g_selection.state == SEL_MOVING ||
+        g_selection.state == SEL_RESIZING) {
+        ReleaseCapture();
+        g_selection.state = SEL_NONE;
+        SetRectEmpty(&g_selection.selectedRect);
+        UpdateOverlayBitmap();
+        ShowActionToolbar(FALSE);
+        return;
+    }
+    if (g_selection.state == SEL_COMPLETE) {
+        g_selection.state = SEL_NONE;
+        SetRectEmpty(&g_selection.selectedRect);
+        UpdateOverlayBitmap();
+        ShowActionToolbar(FALSE);
+        return;
+    }
+    DismissCaptureSelection();
+}
+
+static void ActionToolbar_OnClose(void) {
+    DismissCaptureSelection();
 }
 
 static void ActionToolbar_OnSettings(void) {
@@ -450,11 +488,9 @@ static char g_timerText[64] = "00:00";
 
 // Replay save context for sidecar writing
 static ULONGLONG g_replaySaveRequestMs = 0;
-static char g_replaySavePath[MAX_PATH] = {0};
 
 // Auto-clip save context
 static ULONGLONG g_autoClipSaveRequestMs = 0;
-static char g_autoClipSavePath[MAX_PATH] = {0};
 static char g_autoClipGameName[64] = {0};  // Foreground process at kill time
 
 // Debounce flag: gates both F5 (HOTKEY_REPLAY_SAVE) and auto-clip save paths
@@ -462,19 +498,10 @@ static char g_autoClipGameName[64] = {0};  // Foreground process at kill time
 // Set before SaveAsync, cleared on WM_REPLAY_SAVE_COMPLETE / WM_AUTOCLIP_SAVE_COMPLETE.
 static volatile LONG g_replaySaveInFlight = 0;
 
-/*
- * Get the foreground window's process name (without .exe extension).
- * Writes to outBuf. Returns TRUE if a name was found.
- */
-static BOOL GetForegroundGameName(char* outBuf, int outSize)
+static BOOL ProcessBaseNameFromPid(DWORD pid, char* outBuf, int outSize)
 {
     outBuf[0] = '\0';
-    HWND fgWnd = GetForegroundWindow();
-    if (!fgWnd) return FALSE;
-    
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fgWnd, &pid);
-    if (!pid) return FALSE;
+    if (!pid || pid == GetCurrentProcessId()) return FALSE;
     
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) return FALSE;
@@ -496,129 +523,127 @@ static BOOL GetForegroundGameName(char* outBuf, int outSize)
     return TRUE;
 }
 
-/*
- * Find the topmost visible window whose center sits on the given monitor.
- * EnumWindows iterates in Z-order top-to-bottom, so the first match is the
- * frontmost. Skips tool windows, hidden windows, minimized windows, and
- * windows with no title (overlays, etc.).
- *
- * Used by ResolveClipGameName to figure out what was actually visible on
- * the replay buffer's capture monitor — which is what the buffered frames
- * actually contain.
- */
-typedef struct {
-    RECT monRect;
-    HWND foundHwnd;
-} TopWindowFinder_;
-
-static BOOL CALLBACK FindTopWindow_Callback(HWND hwnd, LPARAM lParam)
+static BOOL IsShellWindowClass(const char* cls)
 {
-    TopWindowFinder_* f = (TopWindowFinder_*)lParam;
-
-    if (!IsWindowVisible(hwnd)) return TRUE;
-    if (IsIconic(hwnd)) return TRUE;
-    if (GetWindowTextLengthW(hwnd) == 0) return TRUE;
-
-    RECT wr;
-    if (!GetWindowRect(hwnd, &wr)) return TRUE;
-    if (IsRectEmpty(&wr)) return TRUE;
-
-    POINT center = { (wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2 };
-    if (!PtInRect(&f->monRect, center)) return TRUE;
-
-    f->foundHwnd = hwnd;
-    return FALSE;  /* stop — topmost found */
+    static const char* const SHELL_CLASSES[] = {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof(SHELL_CLASSES) / sizeof(SHELL_CLASSES[0])); i++) {
+        if (strcmp(cls, SHELL_CLASSES[i]) == 0) return TRUE;
+    }
+    return FALSE;
 }
 
-static BOOL FindTopWindowProcessOnMonitor(const RECT* monRect, char* outProc, int outProcSize)
+static void FillClipWindow(HWND hwnd, HWND foreground, ClipWindow* win)
 {
-    if (outProc && outProcSize > 0) outProc[0] = '\0';
-    if (!monRect) return FALSE;
+    char cls[64];
+    DWORD cloaked = 0;
+    LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
 
-    TopWindowFinder_ finder = { *monRect, NULL };
-    EnumWindows(FindTopWindow_Callback, (LPARAM)&finder);
-    if (!finder.foundHwnd) return FALSE;
+    ZeroMemory(win, sizeof(*win));
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                     &win->frame, sizeof(win->frame)))) {
+        GetWindowRect(hwnd, &win->frame);
+    }
+    GetWindowThreadProcessId(hwnd, &win->processId);
+    if (hwnd == foreground) win->flags |= CLIP_WIN_FOREGROUND;
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) win->flags |= CLIP_WIN_VISIBLE;
+    if (ex & WS_EX_TOOLWINDOW) win->flags |= CLIP_WIN_TOOL;
+    if (ex & WS_EX_NOACTIVATE) win->flags |= CLIP_WIN_NOACTIVATE;
+    if (ex & WS_EX_TRANSPARENT) win->flags |= CLIP_WIN_CLICKTHRU;
+    if (GetWindowTextLengthW(hwnd) == 0) win->flags |= CLIP_WIN_UNTITLED;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked) {
+        win->flags |= CLIP_WIN_CLOAKED;
+    }
+    if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0 && IsShellWindowClass(cls)) {
+        win->flags |= CLIP_WIN_SHELL;
+    }
+}
 
-    DWORD pid = 0;
-    GetWindowThreadProcessId(finder.foundHwnd, &pid);
-    if (!pid) return FALSE;
+typedef struct {
+    ClipWindow* wins;
+    int count;
+    int cap;
+    HWND foreground;
+    BOOL truncated;
+} ClipWindowList;
 
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return FALSE;
-
-    char exePath[MAX_PATH];
-    DWORD pathSize = MAX_PATH;
-    BOOL ok = QueryFullProcessImageNameA(hProc, 0, exePath, &pathSize);
-    CloseHandle(hProc);
-    if (!ok) return FALSE;
-
-    char* slash = strrchr(exePath, '\\');
-    char* base = slash ? slash + 1 : exePath;
-    char* dot = strrchr(base, '.');
-    int len = dot ? (int)(dot - base) : (int)strlen(base);
-    if (len <= 0 || len >= outProcSize) return FALSE;
-
-    memcpy(outProc, base, len);
-    outProc[len] = '\0';
+static BOOL CALLBACK CollectClipWindows(HWND hwnd, LPARAM lp)
+{
+    ClipWindowList* list = (ClipWindowList*)lp;
+    if (list->count == list->cap) {
+        int cap = list->cap ? list->cap * 2 : 512;
+        ClipWindow* grown = (ClipWindow*)realloc(list->wins, (size_t)cap * sizeof(ClipWindow));
+        if (!grown) {
+            list->truncated = TRUE;
+            return FALSE;
+        }
+        list->wins = grown;
+        list->cap = cap;
+    }
+    FillClipWindow(hwnd, list->foreground, &list->wins[list->count]);
+    list->count++;
     return TRUE;
 }
 
-/*
- * Resolve the game name for a manual replay clip.
- *
- * The replay buffer captures a fixed monitor — it does not follow specific
- * windows. So the tag must reflect what was visible on THAT monitor, not
- * whichever process happens to be in the global foreground (which may be on
- * a different monitor) and not just any profile game that happens to be
- * running (which may not be visible).
- *
- * Strategy: find the topmost visible window on the buffer's capture monitor
- * (a good proxy for what the buffered frames actually show). If that
- * window's process is a catalog profile, use the profile's display name;
- * otherwise use the raw process basename. Falls back to the global
- * foreground only when the buffer's monitor can't be resolved.
- */
 static void ResolveClipGameName(char* outBuf, int outSize)
 {
+    RECT capture;
+    ClipWindowList list = {0};
+    char fgBase[64] = {0};
+    char topBase[64] = {0};
+    char chosenBase[64] = {0};
+    int bufMonIdx = g_replayBuffer.monitorIndex;
+    int fgIndex = -1;
+    int top;
+    int chosen;
+    int i;
+
+    if (!outBuf || outSize <= 0) return;
     outBuf[0] = '\0';
 
-    int bufMonIdx = g_replayBuffer.monitorIndex;
-    RECT bufMonRect = {0};
-    BOOL haveBufMon = Capture_GetMonitorBoundsByIndex(bufMonIdx, &bufMonRect);
-
-    if (!haveBufMon) {
-        /* Buffer monitor unresolvable — fall back to legacy foreground tag. */
-        GetForegroundGameName(outBuf, outSize);
-        Logger_Log("Manual clip tag: '%s' (fallback: buffer monitor idx=%d unresolved)\n",
-                   outBuf[0] ? outBuf : "<none>", bufMonIdx);
+    if (!ReplayBuffer_CopyRecordedRect(&g_replayBuffer, &capture)) {
+        Logger_Log("Manual clip resolve: buffer_monitor=%d capture=none chosen='<none>'\n", bufMonIdx);
         return;
     }
 
-    char topProc[64] = {0};
-    BOOL gotTop = FindTopWindowProcessOnMonitor(&bufMonRect, topProc, sizeof(topProc));
+    list.foreground = GetForegroundWindow();
+    EnumWindows(CollectClipWindows, (LPARAM)&list);
+    if (list.truncated) {
+        Logger_Log("Manual clip resolve: window list truncated at %d\n", list.count);
+    }
 
-    /* Diagnostic context — log foreground vs. buffer-monitor top so post-hoc
-     * analysis of a mislabeled or empty-tag clip can find the disagreement. */
-    char fgBase[64] = {0};
-    BOOL gotFg = GetForegroundGameName(fgBase, sizeof(fgBase));
-    Logger_Log("Manual clip resolve: buffer_monitor=%d foreground='%s' buffer_monitor_top='%s'\n",
+    chosen = Util_PickClipWindow(list.wins, list.count, capture, GetCurrentProcessId());
+    for (i = 0; i < list.count; i++) {
+        if (list.wins[i].flags & CLIP_WIN_FOREGROUND) {
+            fgIndex = i;
+            list.wins[i].flags &= ~CLIP_WIN_FOREGROUND;
+        }
+    }
+    top = Util_PickClipWindow(list.wins, list.count, capture, GetCurrentProcessId());
+
+    if (fgIndex >= 0) ProcessBaseNameFromPid(list.wins[fgIndex].processId, fgBase, sizeof(fgBase));
+    if (top >= 0) ProcessBaseNameFromPid(list.wins[top].processId, topBase, sizeof(topBase));
+    if (chosen >= 0) ProcessBaseNameFromPid(list.wins[chosen].processId, chosenBase, sizeof(chosenBase));
+    free(list.wins);
+
+    Logger_Log("Manual clip resolve: buffer_monitor=%d capture=%ld,%ld,%ld,%ld foreground='%s' top='%s' chosen='%s' source=%s\n",
                bufMonIdx,
-               gotFg ? fgBase : "<none>",
-               gotTop ? topProc : "<none>");
+               capture.left, capture.top, capture.right, capture.bottom,
+               fgBase[0] ? fgBase : "<none>",
+               topBase[0] ? topBase : "<none>",
+               chosenBase[0] ? chosenBase : "<none>",
+               chosen < 0 ? "none" : (chosen == fgIndex ? "foreground" : "visible-window"));
 
-    if (!gotTop) {
-        Logger_Log("Manual clip tag: <none> (no visible window on buffer monitor %d)\n", bufMonIdx);
-        return;
+    if (chosenBase[0]) {
+        GameProfile* profile = GameProfile_FindByExe(chosenBase);
+        const char* tag = profile ? profile->displayName : chosenBase;
+        strncpy(outBuf, tag, outSize - 1);
+        outBuf[outSize - 1] = '\0';
+        Logger_Log("Manual clip tag: '%s'%s\n", outBuf, profile ? " (profile match)" : "");
     }
-
-    /* Prefer profile display name when the top window's process is a known game. */
-    GameProfile* p = GameProfile_FindByExe(topProc);
-    const char* tag = p ? p->displayName : topProc;
-    strncpy(outBuf, tag, outSize - 1);
-    outBuf[outSize - 1] = '\0';
-
-    Logger_Log("Manual clip tag: '%s' (top window on buffer monitor %d%s)\n",
-               outBuf, bufMonIdx, p ? ", profile match" : "");
 }
 
 /*
@@ -721,6 +746,7 @@ static void UpdateTimerDisplay(void) {
 BOOL Overlay_Create(HINSTANCE hInstance) {
     if (!hInstance) return FALSE;
     
+    g_taskbarCreatedMsg = RegisterWindowMessageA("TaskbarCreated");
     g_windows.hInstance = hInstance;
     Recording_Init(&g_recording);
     
@@ -1376,29 +1402,17 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_KEYDOWN:
             // Check for configurable cancel key
             if (wParam == (WPARAM)g_config.cancelKey) {
-                if (InterlockedCompareExchange(&g_isRecording, 0, 0)) {
-                    Overlay_StopRecording();
-                } else if (g_selection.state == SEL_DRAWING || g_selection.state == SEL_MOVING || g_selection.state == SEL_RESIZING) {
-                    ReleaseCapture();
-                    g_selection.state = SEL_NONE;
-                    SetRectEmpty(&g_selection.selectedRect);
-                    UpdateOverlayBitmap();
-                    ShowActionToolbar(FALSE);
-                } else if (g_selection.state == SEL_COMPLETE) {
-                    // Cancel selection
-                    g_selection.state = SEL_NONE;
-                    SetRectEmpty(&g_selection.selectedRect);
-                    UpdateOverlayBitmap();
-                    ShowActionToolbar(FALSE);
-                } else {
-                    PostQuitMessage(0);
-                }
+                HandleOverlayCancel();
             } else if (wParam == VK_RETURN && g_selection.state == SEL_COMPLETE) {
                 // Enter key starts recording
                 Overlay_StartRecording();
             }
             return 0;
             
+        case WM_CLOSE:
+            HandleOverlayCancel();
+            return 0;
+
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -1648,8 +1662,36 @@ static void DrawRecordingPanel(LPDRAWITEMSTRUCT dis, const char* timerText) {
     DrawTextA(dis->hDC, "Stop", -1, &stopTextRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
 
+static void OpenClipsFolder(HWND hwnd) {
+    char message[MAX_PATH + 64];
+    INT_PTR launched;
+    if (!Util_CreateDirectoryTree(g_config.savePath)) {
+        Logger_Log("Open clips folder: could not create '%s' err=%lu\n",
+                   g_config.savePath, GetLastError());
+        snprintf(message, sizeof(message), "Could not create the clips folder:\n%s", g_config.savePath);
+        MessageBoxA(hwnd, message, "Open clips folder", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    launched = (INT_PTR)ShellExecuteA(hwnd, "open", g_config.savePath, NULL, NULL, SW_SHOWNORMAL);
+    if (launched <= 32) {
+        Logger_Log("Open clips folder: ShellExecuteA('%s') failed code=%ld\n",
+                   g_config.savePath, (long)launched);
+        snprintf(message, sizeof(message), "Could not open the clips folder:\n%s", g_config.savePath);
+        MessageBoxA(hwnd, message, "Open clips folder", MB_OK | MB_ICONWARNING);
+    }
+}
+
 // Control panel window procedure
 static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_taskbarCreatedMsg != 0 && msg == g_taskbarCreatedMsg) {
+        if (TrayIcon_Add(hwnd)) {
+            Logger_Log("TaskbarCreated: tray icon added again\n");
+        } else {
+            Logger_Log("TaskbarCreated: tray icon add failed err=%lu\n", GetLastError());
+        }
+        return 0;
+    }
+
     switch (msg) {
         case WM_CREATE: {
             // Create UI fonts
@@ -1780,6 +1822,16 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
+                case ID_TRAY_SHOW:
+                    TrayIcon_Restore(g_controlWnd, g_overlayWnd, g_windows.settingsWnd);
+                    break;
+                case ID_TRAY_OPEN_CLIPS:
+                    OpenClipsFolder(hwnd);
+                    break;
+                case ID_TRAY_EXIT:
+                    TrayIcon_Remove();
+                    PostQuitMessage(0);
+                    break;
                 case ID_MODE_AREA:
                     /* If settings open, toggle General tab; else switch capture mode */
                     if (SettingsDialog_IsVisible()) {
@@ -2179,9 +2231,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     return 0;
                 }
                 
-                // Generate filename with game subfolder, biased toward
-                // catalog profiles so a launcher stealing focus over the
-                // configured game doesn't misfile the clip.
                 char gameName[64];
                 ResolveClipGameName(gameName, sizeof(gameName));
                 char filename[MAX_PATH];
@@ -2198,8 +2247,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 
                 // Capture save context for sidecar writing
                 g_replaySaveRequestMs = GetTickCount64();
-                strncpy(g_replaySavePath, filename, MAX_PATH - 1);
-                g_replaySavePath[MAX_PATH - 1] = '\0';
                 
                 result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename, hwnd, WM_REPLAY_SAVE_COMPLETE);
                 if (result == REPLAY_SAVE_STARTED) {
@@ -2217,16 +2264,17 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_REPLAY_SAVE_COMPLETE: {
             // Async save completed - wParam contains success status
             BOOL success = (BOOL)wParam;
+            ReplaySaveResult* result = (ReplaySaveResult*)lParam;
             Logger_Log("WM_REPLAY_SAVE_COMPLETE received: success=%d\n", success);
             InterlockedExchange(&g_replaySaveInFlight, 0);
             
             if (success) {
                 // Write marker sidecar file for replay if any markers exist
-                if (Markers_GetCount(&g_replayBuffer.markers) > 0 && g_replaySavePath[0]) {
-                    ULONGLONG clipMs = (ULONGLONG)lParam;
+                if (Markers_GetCount(&g_replayBuffer.markers) > 0 && result) {
+                    ULONGLONG clipMs = result->clipMs;
                     ULONGLONG startMs = (g_replaySaveRequestMs > clipMs)
                                         ? (g_replaySaveRequestMs - clipMs) : 0;
-                    Markers_WriteSidecar(&g_replayBuffer.markers, g_replaySavePath,
+                    Markers_WriteSidecar(&g_replayBuffer.markers, result->path,
                                         startMs, g_replaySaveRequestMs);
                 }
                 
@@ -2242,6 +2290,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
                 Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_SAVE_FAILED);
             }
+            free(result);
             return 0;
         }
         
@@ -2294,8 +2343,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             
             g_autoClipSaveRequestMs = GetTickCount64();
-            strncpy(g_autoClipSavePath, filename, MAX_PATH - 1);
-            g_autoClipSavePath[MAX_PATH - 1] = '\0';
             
             result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename, hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
             if (result == REPLAY_SAVE_STARTED) {
@@ -2313,15 +2360,16 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         
         case WM_AUTOCLIP_SAVE_COMPLETE: {
             BOOL success = (BOOL)wParam;
+            ReplaySaveResult* result = (ReplaySaveResult*)lParam;
             Logger_Log("WM_AUTOCLIP_SAVE_COMPLETE: success=%d\n", success);
             InterlockedExchange(&g_replaySaveInFlight, 0);
             DebugConsole_Print("SAVE %s\n", success ? "COMPLETE - clip saved!" : "FAILED");
             if (success) {
                 /* Write companion .txt and .bmp next to the clip (debug mode only) */
-                if (DebugConsole_IsOpen()) {
+                if (DebugConsole_IsOpen() && result) {
                     KillFeedSampler* kfs = (KillFeedSampler*)g_replayBuffer.killFeedSampler;
                     if (kfs) {
-                        KillFeedSampler_WriteTriggerContext(kfs, g_autoClipSavePath, TRUE);
+                        KillFeedSampler_WriteTriggerContext(kfs, result->path, TRUE);
                     }
                 }
                 PlaySound(TEXT("SystemNotification"), NULL, SND_ALIAS | SND_ASYNC);
@@ -2330,6 +2378,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
                 Notice_Show(NOTICE_FAILURE, NOTICE_TEXT_AUTOCLIP_FAILED);
             }
+            free(result);
             return 0;
         }
         
@@ -2344,6 +2393,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 
                 HMENU hMenu = CreatePopupMenu();
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_SHOW, "Show");
+                AppendMenuA(hMenu, MF_STRING, ID_TRAY_OPEN_CLIPS, "Open clips folder");
                 AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_EXIT, "Exit");
                 
@@ -2352,11 +2402,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                                          pt.x, pt.y, 0, hwnd, NULL);
                 DestroyMenu(hMenu);
                 
-                if (cmd == ID_TRAY_SHOW) {
-                    TrayIcon_Restore(g_controlWnd, g_overlayWnd, g_windows.settingsWnd);
-                } else if (cmd == ID_TRAY_EXIT) {
-                    TrayIcon_Remove();
-                    PostQuitMessage(0);
+                if (cmd != 0) {
+                    PostMessage(hwnd, WM_COMMAND, (WPARAM)cmd, 0);
                 }
             }
             return 0;

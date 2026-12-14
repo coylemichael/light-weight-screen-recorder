@@ -3,16 +3,19 @@
  * Shared calculations and helpers used across modules
  *
  * ERROR HANDLING PATTERN:
- * - Pure computation functions - no external resources
+ * - Computation helpers return safe defaults and do not touch the disk
+ * - Clip publish helpers are the one place a finished file gets its name
  * - Input validation via early return with safe defaults
- * - No HRESULT usage - these are pure C helper functions
+ * - No HRESULT usage - these are plain C helper functions
  */
 
 #include "util.h"
 #include "config.h"      // For Config_GetFormatExtension()
 #include "constants.h"   // For MAX_BITRATE_BPS
+#include <shlobj.h>       // For SHCreateDirectoryExA()
 #include <time.h>        // For time(), localtime(), strftime()
 #include <stdio.h>       // For snprintf()
+#include <string.h>
 
 /*
  * One row per QualityPreset. qp is the quantiser every preset used under
@@ -174,4 +177,199 @@ LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGE
     LONGLONG seconds   = delta / freq.QuadPart;
     LONGLONG remainder = delta - seconds * freq.QuadPart;
     return seconds * 10000000LL + (remainder * 10000000LL) / freq.QuadPart;
+}
+
+BOOL Util_CreateDirectoryTree(const char* path) {
+    DWORD attrs;
+    if (!path || !path[0]) return FALSE;
+    SHCreateDirectoryExA(NULL, path, NULL);
+    attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL ClipWindowCanName(const ClipWindow* win, const RECT* crop, DWORD ownProcessId) {
+    RECT hit;
+    if (win->processId == ownProcessId) return FALSE;
+    if (win->flags & CLIP_WIN_SHELL) return FALSE;
+    return IntersectRect(&hit, &win->frame, crop);
+}
+
+/*
+ * The focused window is what the user is playing, whatever its styles, so it
+ * wins when it shows in the clip. Otherwise the topmost real window in the
+ * crop stands in for it; tool, no-activate, click-through, untitled and
+ * cloaked windows are overlays or invisible. The desktop and taskbars are
+ * never the game.
+ */
+int Util_PickClipWindow(const ClipWindow* zOrder, int count, RECT crop, DWORD ownProcessId) {
+    int i;
+    if (!zOrder || count <= 0 || IsRectEmpty(&crop)) return -1;
+
+    for (i = 0; i < count; i++) {
+        if ((zOrder[i].flags & CLIP_WIN_FOREGROUND) &&
+            ClipWindowCanName(&zOrder[i], &crop, ownProcessId)) {
+            return i;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        const ClipWindow* win = &zOrder[i];
+        if (!(win->flags & CLIP_WIN_VISIBLE)) continue;
+        if (win->flags & (CLIP_WIN_CLOAKED | CLIP_WIN_TOOL | CLIP_WIN_NOACTIVATE |
+                          CLIP_WIN_UNTITLED | CLIP_WIN_CLICKTHRU)) continue;
+        if (ClipWindowCanName(win, &crop, ownProcessId)) return i;
+    }
+    return -1;
+}
+
+static BOOL NameFits(int written, size_t size) {
+    return written > 0 && (size_t)written < size;
+}
+
+BOOL Util_ClipHasSuffix(const char* path, const char* suffix) {
+    size_t pathLen;
+    size_t suffixLen;
+
+    if (!path || !suffix || !suffix[0]) return FALSE;
+    pathLen = strlen(path);
+    suffixLen = strlen(suffix);
+    if (pathLen < suffixLen) return FALSE;
+    return _stricmp(path + pathLen - suffixLen, suffix) == 0;
+}
+
+static BOOL IsReplayOrRecordingPartial(const char* path) {
+    return Util_ClipHasSuffix(path, UTIL_CLIP_PARTIAL_SUFFIX) ||
+           Util_ClipHasSuffix(path, UTIL_CLIP_RECORDING_SUFFIX);
+}
+
+BOOL Util_ClipInProgressPath(const char* finalPath, const char* suffix,
+                             char* out, size_t outSize) {
+    const char* slash;
+    const char* base;
+    const char* dot;
+    size_t dirLen;
+    size_t stemLen;
+    int written;
+
+    LWSR_ASSERT(finalPath != NULL);
+    LWSR_ASSERT(suffix != NULL);
+    LWSR_ASSERT(out != NULL);
+    LWSR_ASSERT(outSize > 0);
+
+    if (out && outSize > 0) out[0] = '\0';
+    if (!finalPath || !finalPath[0] || !suffix || !out || outSize == 0) return FALSE;
+    if (suffix[0] != '.' || !Util_ClipHasSuffix(suffix, ".mp4")) return FALSE;
+
+    slash = strrchr(finalPath, '\\');
+    base = slash ? slash + 1 : finalPath;
+    dot = strrchr(base, '.');
+    dirLen = slash ? (size_t)(slash - finalPath) : 0;
+
+    if (dot && _stricmp(dot, ".mp4") == 0) {
+        stemLen = (size_t)(dot - base);
+        written = snprintf(out, outSize, "%.*s%s%.*s%s",
+                           (int)dirLen, finalPath,
+                           dirLen ? "\\" : "",
+                           (int)stemLen, base,
+                           suffix);
+    } else {
+        written = snprintf(out, outSize, "%s%s", finalPath, suffix);
+    }
+    if (!NameFits(written, outSize)) {
+        out[0] = '\0';
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL ClipFreeName(const char* preferred, int index, char* out, size_t outSize) {
+    const char* slash;
+    const char* base;
+    const char* dot;
+    const char* ext;
+    size_t dirLen;
+    size_t stemLen;
+    int written;
+
+    if (index == 0) {
+        written = snprintf(out, outSize, "%s", preferred);
+        return NameFits(written, outSize);
+    }
+
+    slash = strrchr(preferred, '\\');
+    base = slash ? slash + 1 : preferred;
+    dot = strrchr(base, '.');
+    dirLen = slash ? (size_t)(slash - preferred) : 0;
+    stemLen = dot ? (size_t)(dot - base) : strlen(base);
+    ext = dot ? dot : "";
+    written = snprintf(out, outSize, "%.*s%s%.*s_%d%s",
+                       (int)dirLen, preferred,
+                       dirLen ? "\\" : "",
+                       (int)stemLen, base,
+                       index + 1,
+                       ext);
+    return NameFits(written, outSize);
+}
+
+/* Scanners, indexers and thumbnailers open a new .mp4 for a moment without
+ * FILE_SHARE_DELETE, and the rename fails until they let go. */
+#define CLIP_PUBLISH_RETRY_MS      3000
+#define CLIP_PUBLISH_RETRY_STEP_MS 100
+
+static BOOL IsRenameBlockedByReader(DWORD err) {
+    return err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED ||
+           err == ERROR_LOCK_VIOLATION;
+}
+
+BOOL Util_ClipPublish(const char* inProgressPath, const char* preferredFinal,
+                      char* usedFinal, size_t usedSize) {
+    char candidate[MAX_PATH];
+    ULONGLONG deadline;
+    int i;
+
+    LWSR_ASSERT(inProgressPath != NULL);
+    LWSR_ASSERT(preferredFinal != NULL);
+    LWSR_ASSERT(usedFinal != NULL);
+    LWSR_ASSERT(usedSize > 0);
+
+    if (usedFinal && usedSize > 0) usedFinal[0] = '\0';
+    if (!inProgressPath || !preferredFinal || !preferredFinal[0] ||
+        !usedFinal || usedSize == 0) {
+        return FALSE;
+    }
+    if (!IsReplayOrRecordingPartial(inProgressPath)) return FALSE;
+    if (IsReplayOrRecordingPartial(preferredFinal)) return FALSE;
+    if (GetFileAttributesA(inProgressPath) == INVALID_FILE_ATTRIBUTES) return FALSE;
+
+    deadline = GetTickCount64() + CLIP_PUBLISH_RETRY_MS;
+    for (i = 0; i < 100; ) {
+        DWORD err;
+        if (!ClipFreeName(preferredFinal, i, candidate, sizeof(candidate))) return FALSE;
+        if (strlen(candidate) + 1 > usedSize) return FALSE;
+        if (MoveFileExA(inProgressPath, candidate, MOVEFILE_WRITE_THROUGH)) {
+            memcpy(usedFinal, candidate, strlen(candidate) + 1);
+            return TRUE;
+        }
+        err = GetLastError();
+        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
+            i++;
+        } else if (IsRenameBlockedByReader(err) && GetTickCount64() < deadline) {
+            Sleep(CLIP_PUBLISH_RETRY_STEP_MS);
+        } else {
+            SetLastError(err);
+            return FALSE;
+        }
+    }
+    return FALSE;
+}
+
+BOOL Util_ClipDiscardPartial(const char* inProgressPath) {
+    DWORD attrs;
+
+    if (!inProgressPath || !inProgressPath[0]) return FALSE;
+    if (!IsReplayOrRecordingPartial(inProgressPath)) return FALSE;
+
+    attrs = GetFileAttributesA(inProgressPath);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return TRUE;
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
+    return DeleteFileA(inProgressPath) ? TRUE : FALSE;
 }

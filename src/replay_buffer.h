@@ -88,6 +88,12 @@ typedef struct {
     
     // Kill feed sampler instance (created by buffer thread)
     void* killFeedSampler;  /* KillFeedSampler* — opaque to avoid header dependency */
+
+    volatile LONG recordedLeft;
+    volatile LONG recordedTop;
+    volatile LONG recordedRight;
+    volatile LONG recordedBottom;
+    volatile LONG recordedRectSeq;
 } ReplayBufferState;
 
 BOOL ReplayBuffer_Init(ReplayBufferState* state);
@@ -114,5 +120,16 @@ typedef enum {
 /* Returns immediately. Posts notifyMessage when a started save finishes. */
 ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage);
 
+/* lParam of a successful save's completion message, or NULL if it could not be
+ * allocated. path names the file that holds the clip. The receiver frees it. */
+typedef struct ReplaySaveResult {
+    ULONGLONG clipMs;
+    char path[MAX_PATH];
+} ReplaySaveResult;
+
 int ReplayBuffer_EstimateRAMUsage(int durationSeconds, int width, int height, int fps, QualityPreset quality);
+
+void ReplayBuffer_SetRecordedRect(ReplayBufferState* state, RECT rect);
+void ReplayBuffer_ClearRecordedRect(ReplayBufferState* state);
+BOOL ReplayBuffer_CopyRecordedRect(ReplayBufferState* state, RECT* out);
 #endif

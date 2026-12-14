@@ -74,6 +74,7 @@
 #include "mem_utils.h"
 #include "debug_console.h"
 #include "game_profile.h"
+#include "tray_icon.h"
 
 #include "constants.h"
 
@@ -151,6 +152,22 @@ static HANDLE g_mutex = NULL;
  */
 static const char* const MUTEX_NAME = "LightweightScreenRecorderMutex";
 
+static void ActivateExistingInstance(void) {
+    for (int attempt = 0; attempt < 20; attempt++) {
+        HWND existing = FindWindowA("LWSRControl", NULL);
+        if (existing) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(existing, &pid);
+            if (pid != 0) {
+                AllowSetForegroundWindow(pid);
+            }
+            PostMessage(existing, WM_TRAYICON, 0, WM_LBUTTONUP);
+            return;
+        }
+        Sleep(50);
+    }
+}
+
 static void DeleteOldLogs(const char* debugFolder) {
     char pattern[MAX_PATH];
     char path[MAX_PATH];
@@ -209,6 +226,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     g_mutex = OpenMutexA(MUTEX_ALL_ACCESS, FALSE, MUTEX_NAME);
     if (g_mutex) {
         SAFE_CLOSE_HANDLE(g_mutex);
+        ActivateExistingInstance();
         exitCode = 0;
         goto cleanup;
     }
@@ -218,6 +236,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     if (!g_mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         // Another instance won the race between OpenMutex and CreateMutex
         SAFE_CLOSE_HANDLE(g_mutex);
+        ActivateExistingInstance();
         exitCode = 0;
         goto cleanup;
     }
@@ -320,6 +339,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
         }
         loggerInited = TRUE;
         Logger_Log("Debug logging enabled\n");
+        TrayIcon_LogIconSource();
     }
 
     // Start replay buffer if enabled in config
