@@ -161,9 +161,8 @@ $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
 $gamesDir = Join-Path $bin 'games'
 $profileIni = Join-Path $gamesDir 'foreground.ini'
-$gate = [Threading.Mutex]::new($false, 'Global\lwsr-app-driver')
-try { if (-not $gate.WaitOne([TimeSpan]::FromMinutes(30))) { throw 'Another script is still driving lwsr.exe.' } } catch [Threading.AbandonedMutexException] { }
-if (Get-Process lwsr -ErrorAction SilentlyContinue) { throw 'lwsr.exe is already running; close it first.' }
+. "$PSScriptRoot\app-driver.ps1"
+Enter-AppDriver
 if (-not (Test-Path $ini)) { throw "Missing $ini" }
 if (-not (Test-Path $gamesDir)) { throw "Missing $gamesDir" }
 
