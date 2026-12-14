@@ -71,6 +71,7 @@ extern HWND g_controlWnd;
 /* ID_MODE_AREA, ID_MODE_WINDOW, ID_MODE_MONITOR, ID_BTN_SETTINGS in overlay.h */
 #define ID_BTN_CLOSE       1005
 #define ID_BTN_MINIMIZE    1020
+#define ID_BTN_CLIPS       1021
 
 #define ID_BTN_RECORD      1015
 #define ID_RECORDING_PANEL 1019  // Inline timer + stop button
@@ -1706,7 +1707,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
             
             // Create mode buttons (owner-drawn for Snipping Tool style)
-            // Layout: [Capture Area][Capture Window][Capture Monitor] ... [Settings - O X]
+            // Layout: [Capture Area][Capture Window][Capture Monitor] ... [Clips Settings - O X]
             int btnX = CONTROL_PANEL_PADDING;
             int btnWidth = CAPTURE_BTN_WIDTH;
             int btnHeight = CAPTURE_BTN_HEIGHT;
@@ -1753,6 +1754,12 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             CreateWindowW(L"BUTTON", L"",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 rightX, iconBtnY, iconBtnSize, iconBtnSize, hwnd, (HMENU)ID_BTN_SETTINGS, g_windows.hInstance, NULL);
+            rightX -= iconBtnSize + 4;
+            
+            // Clips folder button - left of settings
+            CreateWindowW(L"BUTTON", L"",
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                rightX, iconBtnY, iconBtnSize, iconBtnSize, hwnd, (HMENU)ID_BTN_CLIPS, g_windows.hInstance, NULL);
             
             // No mode selected by default
             g_currentMode = MODE_NONE;
@@ -1825,6 +1832,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 case ID_TRAY_SHOW:
                     TrayIcon_Restore(g_controlWnd, g_overlayWnd, g_windows.settingsWnd);
                     break;
+                case ID_BTN_CLIPS:
                 case ID_TRAY_OPEN_CLIPS:
                     OpenClipsFolder(hwnd);
                     break;
@@ -1979,6 +1987,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 GetCursorPos(&pt);
                 
                 HWND iconBtns[] = {
+                    GetDlgItem(hwnd, ID_BTN_CLIPS),
                     GetDlgItem(hwnd, ID_BTN_SETTINGS),
                     GetDlgItem(hwnd, ID_BTN_MINIMIZE),
                     GetDlgItem(hwnd, ID_BTN_RECORD),
@@ -1986,7 +1995,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 };
                 
                 HWND currentHovered = NULL;
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < (int)(sizeof(iconBtns) / sizeof(iconBtns[0])); i++) {
                     if (iconBtns[i]) {
                         RECT rc;
                         GetWindowRect(iconBtns[i], &rc);
@@ -2075,7 +2084,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             BOOL isModeButton = (ctlId >= ID_MODE_AREA && ctlId <= ID_MODE_MONITOR);
             
             // Check if this is an icon button (no visible border, transparent bg)
-            BOOL isIconButton = (ctlId == ID_BTN_SETTINGS || ctlId == ID_BTN_MINIMIZE || 
+            BOOL isIconButton = (ctlId == ID_BTN_CLIPS || ctlId == ID_BTN_SETTINGS || ctlId == ID_BTN_MINIMIZE || 
                                  ctlId == ID_BTN_RECORD || ctlId == ID_BTN_CLOSE);
             
             // Check actual mouse position for hover (more reliable than ODS_HOTLIGHT)
@@ -2155,6 +2164,11 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             // Minimize button - use Segoe MDL2 Assets icon font
             if (ctlId == ID_BTN_MINIMIZE) {
                 DrawMDL2IconButton(dis, L"\uE921", 12);  /* ChromeMinimize */
+                return TRUE;
+            }
+            
+            if (ctlId == ID_BTN_CLIPS) {
+                DrawMDL2IconButton(dis, L"\uED25", 14);  /* OpenFolderHorizontal */
                 return TRUE;
             }
             
