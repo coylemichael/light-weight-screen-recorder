@@ -2183,7 +2183,9 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     ULONGLONG clipMs = (ULONGLONG)lParam;
                     ULONGLONG startMs = (g_replaySaveRequestMs > clipMs)
                                         ? (g_replaySaveRequestMs - clipMs) : 0;
-                    Markers_WriteSidecar(&g_replayBuffer.markers, g_replaySavePath,
+                    const char* clipPath = g_replayBuffer.savePath[0]
+                                           ? g_replayBuffer.savePath : g_replaySavePath;
+                    Markers_WriteSidecar(&g_replayBuffer.markers, clipPath,
                                         startMs, g_replaySaveRequestMs);
                 }
                 
@@ -2276,7 +2278,9 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (DebugConsole_IsOpen()) {
                     KillFeedSampler* kfs = (KillFeedSampler*)g_replayBuffer.killFeedSampler;
                     if (kfs) {
-                        KillFeedSampler_WriteTriggerContext(kfs, g_autoClipSavePath, TRUE);
+                        const char* clipPath = g_replayBuffer.savePath[0]
+                                               ? g_replayBuffer.savePath : g_autoClipSavePath;
+                        KillFeedSampler_WriteTriggerContext(kfs, clipPath, TRUE);
                     }
                 }
                 PlaySound(TEXT("SystemNotification"), NULL, SND_ALIAS | SND_ASYNC);

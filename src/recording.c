@@ -17,6 +17,7 @@
 #include "mem_utils.h"
 #include "leak_tracker.h"
 #include "logger.h"
+#include "util.h"
 #include "main.h"
 
 #pragma comment(lib, "winmm.lib")
@@ -27,6 +28,8 @@
 /* Global replay buffer (defined in main.c) — checked at Recording_Start to
  * enforce the "never start recording while replay buffer is running" rule. */
 extern ReplayBufferState g_replayBuffer;
+
+static char g_recordingPartial[MAX_PATH];
 
 /* Context passed to NVENC callback */
 typedef struct {
@@ -159,13 +162,17 @@ BOOL Recording_Start(RecordingState* state, CaptureState* capture,
         .seqHeaderSize = state->seqHeaderSize
     };
 
-    // Create streaming muxer (video only)
-    state->muxer = StreamingMuxer_Create(outputPath, &muxConfig);
+    if (!Util_ClipInProgressPath(state->outputPath, UTIL_CLIP_RECORDING_SUFFIX,
+                                 g_recordingPartial, sizeof(g_recordingPartial))) {
+        RecLog("Recording_Start: in-progress path does not fit for %s\n", state->outputPath);
+        goto cleanup;
+    }
+    state->muxer = StreamingMuxer_Create(g_recordingPartial, &muxConfig);
     if (!state->muxer) {
         RecLog("Recording_Start: StreamingMuxer_Create failed\n");
         goto cleanup;
     }
-    RecLog("Recording_Start: Streaming muxer ready\n");
+    RecLog("Recording_Start: Streaming muxer ready (%s)\n", g_recordingPartial);
 
     // Set up encoder callback context
     LONGLONG frameDuration = MF_UNITS_PER_SECOND / state->fps;
@@ -208,6 +215,10 @@ cleanup:
     if (state->muxer) {
         StreamingMuxer_Abort(state->muxer);
         state->muxer = NULL;
+    }
+    if (g_recordingPartial[0]) {
+        Util_ClipDiscardPartial(g_recordingPartial);
+        g_recordingPartial[0] = '\0';
     }
     if (state->encoder) {
         NVENCEncoder_Destroy(state->encoder);
@@ -263,7 +274,21 @@ void Recording_Stop(RecordingState* state) {
     // Close muxer (finalizes MP4)
     if (state->muxer) {
         BOOL muxOk = StreamingMuxer_Close(state->muxer);
+        char used[MAX_PATH];
         state->muxer = NULL;
+        if (muxOk && g_recordingPartial[0] &&
+            Util_ClipPublish(g_recordingPartial, state->outputPath, used, sizeof(used))) {
+            strncpy(state->outputPath, used, MAX_PATH - 1);
+            state->outputPath[MAX_PATH - 1] = '\0';
+            g_recordingPartial[0] = '\0';
+            RecLog("Recording_Stop: Published %s\n", state->outputPath);
+        } else if (g_recordingPartial[0]) {
+            RecLog("Recording_Stop: left at %s\n", g_recordingPartial);
+            strncpy(state->outputPath, g_recordingPartial, MAX_PATH - 1);
+            state->outputPath[MAX_PATH - 1] = '\0';
+            g_recordingPartial[0] = '\0';
+            muxOk = FALSE;
+        }
         RecLog("Recording_Stop: Muxer finalized %s\n", muxOk ? "OK" : "FAILED");
     }
 

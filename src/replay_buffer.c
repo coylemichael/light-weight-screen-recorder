@@ -1140,9 +1140,24 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
     return job;
 }
 
+static void SweepClipFolder(const char* filePath) {
+    char folder[MAX_PATH];
+    const char* slash = strrchr(filePath, '\\');
+    size_t n;
+    if (!slash || slash == filePath) return;
+    n = (size_t)(slash - filePath);
+    if (n >= sizeof(folder)) return;
+    memcpy(folder, filePath, n);
+    folder[n] = '\0';
+    Util_ClipSweepReplayPartials(folder);
+}
+
 static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
     SaveJob* job = (SaveJob*)param;
     MuxerSample* samples = NULL;
+    char preferred[MAX_PATH];
+    char partial[MAX_PATH];
+    BOOL partialReady = FALSE;
     
     /* MP4Muxer_WriteFile needs COM and Media Foundation on the calling thread.
      * The thread's own MFStartup reference also keeps Media Foundation up if
@@ -1153,6 +1168,15 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         ReplayLog("Save worker: COM/MF init failed (0x%08X, 0x%08X)\n", hrCom, hrMf);
         goto cleanup;
     }
+
+    strncpy(preferred, job->path, MAX_PATH - 1);
+    preferred[MAX_PATH - 1] = '\0';
+    if (!Util_ClipInProgressPath(preferred, UTIL_CLIP_PARTIAL_SUFFIX, partial, sizeof(partial))) {
+        ReplayLog("Save worker: in-progress path does not fit for %s\n", preferred);
+        goto cleanup;
+    }
+    partialReady = TRUE;
+    SweepClipFolder(preferred);
     
     samples = (MuxerSample*)malloc((size_t)job->frameCount * sizeof(MuxerSample));
     if (!samples) goto cleanup;
@@ -1163,11 +1187,27 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         samples[i].duration = job->frames[i].duration;
         samples[i].isKeyframe = job->frames[i].isKeyframe;
     }
-    job->ok = MP4Muxer_WriteFile(job->path, samples, job->frameCount, &job->videoConfig,
+    job->ok = MP4Muxer_WriteFile(partial, samples, job->frameCount, &job->videoConfig,
                                  job->tracks, job->trackCount);
+    if (job->ok) {
+        char used[MAX_PATH];
+        if (!Util_ClipPublish(partial, preferred, used, sizeof(used))) {
+            ReplayLog("Save worker: could not publish %s (error %lu)\n", partial, GetLastError());
+            job->ok = FALSE;
+        } else {
+            strncpy(job->path, used, MAX_PATH - 1);
+            job->path[MAX_PATH - 1] = '\0';
+            partialReady = FALSE;
+            if (strcmp(used, preferred) != 0) {
+                ReplayLog("Save worker: %s was taken, published %s\n", preferred, used);
+            }
+        }
+    }
     
 cleanup:
+    if (!job->ok && partialReady) Util_ClipDiscardPartial(partial);
     ReplayLog("SAVE %s\n", job->ok ? "OK" : "FAILED");
+    if (job->ok) ReplayLog("  Published %s\n", job->path);
     SAFE_FREE(samples);
     SaveJob_ReleaseSamples(job);
     if (SUCCEEDED(hrMf)) MFShutdown();
@@ -1592,6 +1632,10 @@ static SaveJob* BufferThread_StartSave(ReplayBufferState* state, ReplayVideoStat
 /* Call once the job's worker has exited, which is after its file was closed */
 static void BufferThread_FinishSave(ReplayBufferState* state, SaveJob* job) {
     LWSR_ASSERT(WaitForSingleObject(job->worker, 0) == WAIT_OBJECT_0);
+    if (job->ok && job->path[0]) {
+        strncpy(state->savePath, job->path, MAX_PATH - 1);
+        state->savePath[MAX_PATH - 1] = '\0';
+    }
     BufferThread_CompleteSave(state, job->ok, job->ok ? job->clipMs : 0);
     SAFE_CLOSE_HANDLE(job->worker);
     free(job);

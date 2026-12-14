@@ -67,6 +67,7 @@
 #include "logger.h"
 #include "crash_handler.h"
 #include "leak_tracker.h"
+#include "util.h"
 #include "gdiplus_api.h"
 #include "audio_device.h"
 #include "audio_capture.h"
@@ -321,6 +322,8 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
         loggerInited = TRUE;
         Logger_Log("Debug logging enabled\n");
     }
+
+    Util_ClipSweepReplayPartials(g_config.savePath);
 
     // Start replay buffer if enabled in config
     if (g_config.replayEnabled) {
