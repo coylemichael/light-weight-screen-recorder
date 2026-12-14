@@ -17,6 +17,7 @@
 #include "mem_utils.h"
 #include "leak_tracker.h"
 #include "logger.h"
+#include "main.h"
 
 #pragma comment(lib, "winmm.lib")
 
@@ -362,6 +363,7 @@ static DWORD WINAPI RecordingThread(LPVOID param) {
 
     UINT64 frameCount = 0;
     int failedFrames = 0;
+    BOOL gaveUp = FALSE;
 
     RecLog("RecordingThread: Started (fps=%d, interval=%.2fms)\n", fps, frameIntervalMs);
 
@@ -387,6 +389,7 @@ static DWORD WINAPI RecordingThread(LPVOID param) {
                 failedFrames = 0;
             } else if (++failedFrames >= 300) {
                 RecLog("RecordingThread: %d consecutive frames failed, exiting\n", failedFrames);
+                gaveUp = TRUE;
                 break;
             }
 
@@ -421,6 +424,9 @@ static DWORD WINAPI RecordingThread(LPVOID param) {
 
     LONG captured = InterlockedCompareExchange(&state->framesCaptured, 0, 0);
     RecLog("RecordingThread: Exiting after %d frames\n", captured);
+
+    // Let the UI run its normal stop path; it still shows recording otherwise
+    if (gaveUp && g_overlayWnd) PostMessage(g_overlayWnd, WM_STOP_RECORDING_SIGNAL, 0, 0);
 
     return 0;
 }

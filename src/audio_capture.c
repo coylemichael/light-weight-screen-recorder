@@ -21,6 +21,7 @@
 #include "mem_utils.h"
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <math.h>
 
 /* Individual audio source capture */
 struct AudioCaptureSource {
@@ -56,6 +57,10 @@ struct AudioCaptureSource {
     
     /* Recovery tracking */
     LARGE_INTEGER lastRecoveryAttempt;
+    DWORD recoveryFailures;
+
+    /* Fractional source position of the next output sample, carried across packets */
+    double resamplePos;
 
     /* IAudioClient::Initialize succeeds at most once; reused across Stop/Start */
     BOOL initialized;
@@ -116,8 +121,23 @@ static AudioCaptureSource* CreateSource(const char* deviceId) {
     WCHAR wideId[256];
     Util_Utf8ToWide(deviceId, wideId, 256);
     
+    // Set up target format (what we want)
+    src->targetFormat.wFormatTag = WAVE_FORMAT_PCM;
+    src->targetFormat.nChannels = AUDIO_CHANNELS;
+    src->targetFormat.nSamplesPerSec = AUDIO_SAMPLE_RATE;
+    src->targetFormat.wBitsPerSample = AUDIO_BITS_PER_SAMPLE;
+    src->targetFormat.nBlockAlign = AUDIO_BLOCK_ALIGN;
+    src->targetFormat.nAvgBytesPerSec = AUDIO_BYTES_PER_SEC;
+    src->targetFormat.cbSize = 0;
+    QueryPerformanceFrequency(&src->perfFreq);
+    
+    // Allocate buffer
+    src->bufferSize = SOURCE_BUFFER_SIZE;
+    src->buffer = (BYTE*)malloc(src->bufferSize);
+    if (!src->buffer) goto cleanup;
+    
     hr = enumerator->lpVtbl->GetDevice(enumerator, wideId, &src->device);
-    if (FAILED(hr)) goto cleanup;
+    if (FAILED(hr)) goto device_missing;
     
     // Activate audio client
     hr = src->device->lpVtbl->Activate(
@@ -127,11 +147,11 @@ static AudioCaptureSource* CreateSource(const char* deviceId) {
         NULL,
         (void**)&src->audioClient
     );
-    if (FAILED(hr)) goto cleanup;
+    if (FAILED(hr)) goto device_missing;
     
     // Get device format
     hr = src->audioClient->lpVtbl->GetMixFormat(src->audioClient, &src->deviceFormat);
-    if (FAILED(hr)) goto cleanup;
+    if (FAILED(hr)) goto device_missing;
     
     // Log device format for debugging
     Logger_Log("Audio device format: %d Hz, %d ch, %d bit, tag=%d (target: %d Hz)\n",
@@ -141,21 +161,16 @@ static AudioCaptureSource* CreateSource(const char* deviceId) {
         src->deviceFormat->wFormatTag,
         AUDIO_SAMPLE_RATE);
     
-    // Set up target format (what we want)
-    src->targetFormat.wFormatTag = WAVE_FORMAT_PCM;
-    src->targetFormat.nChannels = AUDIO_CHANNELS;
-    src->targetFormat.nSamplesPerSec = AUDIO_SAMPLE_RATE;
-    src->targetFormat.wBitsPerSample = AUDIO_BITS_PER_SAMPLE;
-    src->targetFormat.nBlockAlign = AUDIO_BLOCK_ALIGN;
-    src->targetFormat.nAvgBytesPerSec = AUDIO_BYTES_PER_SEC;
-    src->targetFormat.cbSize = 0;
-    
-    // Allocate buffer
-    src->bufferSize = SOURCE_BUFFER_SIZE;
-    src->buffer = (BYTE*)malloc(src->bufferSize);
-    if (!src->buffer) goto cleanup;
-    
     // Success - return the source
+    return src;
+    
+device_missing:
+    // Keep the slot so the mix thread's recovery path picks the device up later
+    Logger_Log("CreateSource: device '%s' unavailable (0x%08X), will retry\n", deviceId, hr);
+    SAFE_COTASKMEM_FREE(src->deviceFormat);
+    SAFE_RELEASE(src->audioClient);
+    SAFE_RELEASE(src->device);
+    InterlockedExchange(&src->deviceInvalidated, TRUE);
     return src;
     
 cleanup:
@@ -208,8 +223,10 @@ static BOOL TryRecoverSource(AudioCaptureSource* src) {
     
     HRESULT hr;
     BOOL audioStarted = FALSE;
+    BOOL logIt = (src->recoveryFailures % 60) == 0;
     
-    Logger_Log("Audio source '%s' attempting recovery...\n", src->deviceId);
+    if (logIt) Logger_Log("Audio source '%s' attempting recovery (failures so far: %lu)...\n",
+        src->deviceId, src->recoveryFailures);
     
     // Release old COM objects (they're invalid anyway)
     // SAFE_* macros handle NULL and set to NULL after release
@@ -227,8 +244,15 @@ static BOOL TryRecoverSource(AudioCaptureSource* src) {
     
     hr = enumerator->lpVtbl->GetDevice(enumerator, wideId, &src->device);
     if (FAILED(hr)) {
-        Logger_Log("Audio source '%s' recovery failed: device not found (0x%08X)\n", src->deviceId, hr);
+        if (logIt) Logger_Log("Audio source '%s' recovery failed: device not found (0x%08X)\n", src->deviceId, hr);
         goto cleanup;
+    }
+    
+    // Type is unknown if the device was missing when the source was created
+    AudioDeviceInfo info;
+    if (AudioDevice_GetById(src->deviceId, &info)) {
+        src->type = info.type;
+        src->isLoopback = (info.type == AUDIO_DEVICE_OUTPUT);
     }
     
     // Activate audio client
@@ -240,27 +264,27 @@ static BOOL TryRecoverSource(AudioCaptureSource* src) {
         (void**)&src->audioClient
     );
     if (FAILED(hr)) {
-        Logger_Log("Audio source '%s' recovery failed: Activate (0x%08X)\n", src->deviceId, hr);
+        if (logIt) Logger_Log("Audio source '%s' recovery failed: Activate (0x%08X)\n", src->deviceId, hr);
         goto cleanup;
     }
     
     // Get device format
     hr = src->audioClient->lpVtbl->GetMixFormat(src->audioClient, &src->deviceFormat);
     if (FAILED(hr)) {
-        Logger_Log("Audio source '%s' recovery failed: GetMixFormat (0x%08X)\n", src->deviceId, hr);
+        if (logIt) Logger_Log("Audio source '%s' recovery failed: GetMixFormat (0x%08X)\n", src->deviceId, hr);
         goto cleanup;
     }
     
     // Initialize capture (creates captureClient)
     if (!InitSourceCapture(src)) {
-        Logger_Log("Audio source '%s' recovery failed: InitSourceCapture\n", src->deviceId);
+        if (logIt) Logger_Log("Audio source '%s' recovery failed: InitSourceCapture\n", src->deviceId);
         goto cleanup;
     }
     
     // Start the audio client
     hr = src->audioClient->lpVtbl->Start(src->audioClient);
     if (FAILED(hr)) {
-        Logger_Log("Audio source '%s' recovery failed: Start (0x%08X)\n", src->deviceId, hr);
+        if (logIt) Logger_Log("Audio source '%s' recovery failed: Start (0x%08X)\n", src->deviceId, hr);
         goto cleanup;
     }
     audioStarted = TRUE;
@@ -269,6 +293,7 @@ static BOOL TryRecoverSource(AudioCaptureSource* src) {
     InterlockedExchange(&src->deviceInvalidated, FALSE);
     src->consecutiveErrors = 0;
     src->hasReceivedPacket = FALSE;
+    src->resamplePos = 0.0;
     
     // Clear buffer (protected by critical section)
     EnterCriticalSection(&src->lock);
@@ -286,9 +311,11 @@ static BOOL TryRecoverSource(AudioCaptureSource* src) {
     }
     
     Logger_Log("Audio source '%s' recovered successfully!\n", src->deviceId);
+    src->recoveryFailures = 0;
     return TRUE;
     
 cleanup:
+    src->recoveryFailures++;
     // Release in reverse order of acquisition
     if (audioStarted && src->audioClient) {
         HRESULT stopHr = src->audioClient->lpVtbl->Stop(src->audioClient);
@@ -371,6 +398,20 @@ static BOOL InitSourceCapture(AudioCaptureSource* src) {
 static const GUID KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_Local = 
     {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 
+// Output sample count for srcSamples input samples when the next output sample
+// sits at source position pos within this packet.
+static int ResampleCount(int srcSamples, int srcRate, int dstRate, double pos) {
+    double step = (double)srcRate / dstRate;
+    double n = ceil((srcSamples - pos) / step);
+    return n > 0 ? (int)n : 0;
+}
+
+// Carry the fractional position past this packet so output over time is input * dstRate / srcRate
+static void ResampleAdvance(double* pos, int dstSamples, int srcSamples, int srcRate, int dstRate) {
+    double next = *pos + dstSamples * ((double)srcRate / dstRate) - srcSamples;
+    *pos = next > 0.0 ? next : 0.0;
+}
+
 // Convert audio samples to target format WITH RESAMPLING
 // Uses linear interpolation for sample rate conversion
 // outUnsupported (optional): set to TRUE if srcFmt is not 16-bit PCM, 24-bit PCM,
@@ -379,7 +420,7 @@ static const GUID KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_Local =
 static int ConvertSamples(
     const BYTE* srcData, int srcSamples, const WAVEFORMATEX* srcFmt,
     BYTE* dstData, int dstMaxBytes, const WAVEFORMATEX* dstFmt,
-    BOOL* outUnsupported
+    double* srcPosCarry, BOOL* outUnsupported
 ) {
     if (outUnsupported) *outUnsupported = FALSE;
     if (!srcData || !dstData || srcSamples == 0) return 0;
@@ -415,11 +456,13 @@ static int ConvertSamples(
     int dstRate = dstFmt->nSamplesPerSec;
     
     // Calculate output sample count based on sample rate ratio
-    int dstSamples = (int)((double)srcSamples * dstRate / srcRate);
+    double startPos = *srcPosCarry;
+    int dstSamples = ResampleCount(srcSamples, srcRate, dstRate, startPos);
     if (dstSamples * dstFmt->nBlockAlign > dstMaxBytes) {
         dstSamples = dstMaxBytes / dstFmt->nBlockAlign;
     }
     if (dstSamples <= 0) return 0;
+    ResampleAdvance(srcPosCarry, dstSamples, srcSamples, srcRate, dstRate);
 
     /* Validate that we actually support this source format. If not, still emit
      * silence so the timeline stays paced and let the caller log + recover. */
@@ -461,7 +504,7 @@ static int ConvertSamples(
     } while(0)
     
     // Resample using linear interpolation
-    double srcPos = 0.0;
+    double srcPos = startPos;
     double srcStep = (double)srcRate / dstRate;
     
     for (int i = 0; i < dstSamples; i++) {
@@ -573,11 +616,13 @@ static DWORD WINAPI SourceCaptureThread(LPVOID param) {
                     // numFrames is in source sample rate, convert to target rate
                     int srcRate = src->deviceFormat->nSamplesPerSec;
                     int dstRate = src->targetFormat.nSamplesPerSec;
-                    int dstFrames = (int)((double)numFrames * dstRate / srcRate);
+                    int dstFrames = ResampleCount((int)numFrames, srcRate, dstRate, src->resamplePos);
                     convertedBytes = dstFrames * src->targetFormat.nBlockAlign;
                     if (convertedBytes > SOURCE_BUFFER_SIZE) {
                         convertedBytes = SOURCE_BUFFER_SIZE;
                     }
+                    ResampleAdvance(&src->resamplePos, convertedBytes / src->targetFormat.nBlockAlign,
+                        (int)numFrames, srcRate, dstRate);
                     memset(convBuffer, 0, convertedBytes);
                 } else {
                     // Convert to target format
@@ -585,7 +630,7 @@ static DWORD WINAPI SourceCaptureThread(LPVOID param) {
                     convertedBytes = ConvertSamples(
                         data, numFrames, src->deviceFormat,
                         convBuffer, SOURCE_BUFFER_SIZE, &src->targetFormat,
-                        &unsupported
+                        &src->resamplePos, &unsupported
                     );
                     if (unsupported && !src->formatWarned) {
                         src->formatWarned = TRUE;
@@ -1204,6 +1249,7 @@ BOOL AudioCapture_StartAt(AudioCaptureContext* ctx, LARGE_INTEGER t0) {
         QueryPerformanceFrequency(&src->perfFreq);
         QueryPerformanceCounter(&src->lastPacketTime);
         src->hasReceivedPacket = FALSE;
+        src->resamplePos = 0.0;
         
         // Start audio client
         HRESULT hr = src->audioClient->lpVtbl->Start(src->audioClient);

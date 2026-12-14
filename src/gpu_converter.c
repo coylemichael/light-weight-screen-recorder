@@ -81,6 +81,20 @@ BOOL GPUConverter_Init(GPUConverter* conv, ID3D11Device* device, int width, int 
         goto fail;
     }
     
+    // Explicit so the output matches the BT.709 limited range VUI tags NVENC writes
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs = {0};
+    inCs.Usage = 0;          // playback
+    inCs.RGB_Range = 0;      // full range RGB 0-255
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs = {0};
+    outCs.Usage = 0;         // playback
+    outCs.YCbCr_Matrix = 1;  // BT.709
+    outCs.YCbCr_xvYCC = 0;   // conventional YCbCr
+    outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    conv->videoContext->lpVtbl->VideoProcessorSetStreamColorSpace(
+        conv->videoContext, conv->videoProcessor, 0, &inCs);
+    conv->videoContext->lpVtbl->VideoProcessorSetOutputColorSpace(
+        conv->videoContext, conv->videoProcessor, &outCs);
+    
     // Create NV12 output texture
     D3D11_TEXTURE2D_DESC texDesc = {0};
     texDesc.Width = width;

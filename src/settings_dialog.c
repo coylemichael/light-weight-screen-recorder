@@ -278,9 +278,15 @@ static void UpdateReplayRAMEstimate(HWND hwnd) {
         int sel = (int)SendMessage(cmbAspect, CB_GETCURSEL, 0, 0);
         int aspectIdx = (int)SendMessage(cmbAspect, CB_GETITEMDATA, sel, 0);
         
-        /* Default to primary monitor dimensions */
-        width = GetSystemMetrics(SM_CXSCREEN);
-        height = GetSystemMetrics(SM_CYSCREEN);
+        /* Selected monitor's dimensions, primary as fallback */
+        RECT mon;
+        if (srcIdx >= 0 && Capture_GetMonitorBoundsByIndex(srcIdx, &mon)) {
+            width = mon.right - mon.left;
+            height = mon.bottom - mon.top;
+        } else {
+            width = GetSystemMetrics(SM_CXSCREEN);
+            height = GetSystemMetrics(SM_CYSCREEN);
+        }
         
         /* Apply aspect ratio if not native */
         if (aspectIdx > 0) {
@@ -1772,6 +1778,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             s_replayDurationAtOpen = -1;
             SaveAreaSelectorPosition();
             AreaSelector_Hide();
+            AutoClipRegionOverlay_Hide();
             
             /* Save time limit */
             int hours = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_HOURS), CB_GETCURSEL, 0, 0);
@@ -1999,8 +2006,12 @@ static void UpdateRegionOverlayBitmap(void)
 {
     if (!s_regionOverlayWnd) return;
     
-    int monW = GetSystemMetrics(SM_CXSCREEN);
-    int monH = GetSystemMetrics(SM_CYSCREEN);
+    RECT mon;
+    if (!Capture_GetMonitorBoundsByIndex(g_config.replayMonitorIndex, &mon)) {
+        SetRect(&mon, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    }
+    int monW = mon.right - mon.left;
+    int monH = mon.bottom - mon.top;
     
     LayeredBitmap lb = {0};
     if (!LayeredBitmap_Create(&lb, monW, monH)) return;
@@ -2042,7 +2053,7 @@ static void UpdateRegionOverlayBitmap(void)
         DrawLabelOnBitmap(&lb, lx, ly, lw, lh, label, r, g, b);
     }
 
-    LayeredBitmap_Apply(&lb, s_regionOverlayWnd, 0, 0);
+    LayeredBitmap_Apply(&lb, s_regionOverlayWnd, mon.left, mon.top);
     LayeredBitmap_Destroy(&lb);
 }
 
@@ -2077,14 +2088,16 @@ static void AutoClipRegionOverlay_Show(void)
     wc.lpszClassName = REGION_OVERLAY_CLASS;
     RegisterClassExA(&wc);
     
-    int monW = GetSystemMetrics(SM_CXSCREEN);
-    int monH = GetSystemMetrics(SM_CYSCREEN);
+    RECT mon;
+    if (!Capture_GetMonitorBoundsByIndex(g_config.replayMonitorIndex, &mon)) {
+        SetRect(&mon, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    }
     
     s_regionOverlayWnd = CreateWindowExA(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         REGION_OVERLAY_CLASS, NULL,
         WS_POPUP,
-        0, 0, monW, monH,
+        mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top,
         NULL, NULL, s_hInstance, NULL);
     
     if (!s_regionOverlayWnd) {

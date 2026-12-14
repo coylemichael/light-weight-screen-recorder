@@ -239,7 +239,6 @@ if ($Scenario -eq 'Color' -and $clips) {
         $colorError = [math]::Max($colorError, [math]::Max([math]::Abs($c.R - $got[$o]), [math]::Max([math]::Abs($c.G - $got[$o+1]), [math]::Abs($c.B - $got[$o+2])))) }
 }
 $clipMb = [int](($clips | Measure-Object Length -Sum).Sum / 1MB)
-if ($env:LWSR_KEEP) { Copy-Item $clips[0].FullName (Join-Path $env:TEMP "lwsr-keep.mp4") -Force }
 Remove-Item $saveDir -Recurse -Force
 
 "scenario       : $Scenario (start index $startIndex, expected final index $finalIndex)"

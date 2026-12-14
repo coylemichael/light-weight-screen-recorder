@@ -90,7 +90,7 @@ ID3D11Texture2D* Capture_GetFrameTexture(CaptureState* state, UINT64* timestamp)
 BOOL Capture_GetWindowRect(HWND hwnd, RECT* rect);
 
 // Helper: Get monitor rect from point
-BOOL Capture_GetMonitorFromPoint(POINT pt, RECT* monitorRect, int* monitorIndex);
+BOOL Capture_GetMonitorFromPoint(POINT pt, RECT* monitorRect);
 
 // Helper: Get all monitors bounding rect
 BOOL Capture_GetAllMonitorsBounds(RECT* bounds);
