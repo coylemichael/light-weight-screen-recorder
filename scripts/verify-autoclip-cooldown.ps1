@@ -161,7 +161,7 @@ $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
 $gamesDir = Join-Path $bin 'games'
 $profileIni = Join-Path $gamesDir 'foreground.ini'
-. "$PSScriptRootpp-driver.ps1"
+. "$PSScriptRoot\app-driver.ps1"
 Enter-AppDriver
 if (-not (Test-Path $ini)) { throw "Missing $ini" }
 if (-not (Test-Path $gamesDir)) { throw "Missing $gamesDir" }

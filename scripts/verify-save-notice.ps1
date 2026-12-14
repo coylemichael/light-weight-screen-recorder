@@ -314,7 +314,7 @@ $Exe = (Resolve-Path $Exe).Path
 $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
 $debugDir = Join-Path $bin 'Debug'
-. "$PSScriptRootpp-driver.ps1"
+. "$PSScriptRoot\app-driver.ps1"
 Enter-AppDriver
 
 $ansi = [Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
