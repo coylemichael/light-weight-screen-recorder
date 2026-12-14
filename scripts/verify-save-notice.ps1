@@ -337,10 +337,12 @@ try {
     $saveKey = [int]([regex]::Match($text, '(?m)^SaveKey=(.*)$').Groups[1].Value.Trim())
     if (-not $saveKey) { $saveKey = 0x74 }
     $markerKey = [int]([regex]::Match($text, '(?ms)^\[Markers\].*?^Key=(\d+)').Groups[1].Value)
-    $newKey = 0x76
-    foreach ($candidate in @(0x76, 0x77, 0x78, 0x79)) {
-        if ($candidate -ne $saveKey -and $candidate -ne $markerKey) { $newKey = $candidate; break }
+    $newKey = 0
+    foreach ($candidate in @(0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B)) {
+        if ($candidate -eq $saveKey -or $candidate -eq $markerKey) { continue }
+        if ([NoticeInput]::TryClaim([uint32]$candidate) -eq 0) { $newKey = $candidate; break }
     }
+    if (-not $newKey) { throw 'No free key for the rebind check.' }
     $screens = [System.Windows.Forms.Screen]::AllScreens
     $small = $screens | Where-Object { -not $_.Primary } | Select-Object -First 1
     if (-not $small) { $small = $screens[0] }
