@@ -24,7 +24,6 @@
 // Alias for logging
 #define BufLog Logger_Log
 
-// Drop one reference; the last one frees the bytes
 static void ReleasePayload(FramePayload* payload) {
     if (payload && InterlockedDecrement(&payload->refs) == 0) {
         LEAK_TRACK_FRAME_BUFFER_FREE();
@@ -33,7 +32,6 @@ static void ReleasePayload(FramePayload* payload) {
     }
 }
 
-// Drop the ring's reference to a frame and clear its slot
 static void ReleaseFrame(BufferedFrame* frame) {
     LWSR_ASSERT(frame != NULL);
     ReleasePayload(frame->payload);
@@ -197,7 +195,6 @@ BOOL FrameBuffer_Add(FrameBuffer* buf, EncodedFrame* frame) {
     LWSR_ASSERT(buf->count == 0 ||
                 frame->timestamp >= buf->frames[(buf->head - 1 + buf->capacity) % buf->capacity].timestamp);
     
-    // Wrap NVENC's allocation instead of copying it: ownership moves to the payload
     FramePayload* payload = (FramePayload*)malloc(sizeof(FramePayload));
     LEAK_TRACK_NVENC_FRAME_FREE();
     if (!payload) {
@@ -220,9 +217,7 @@ BOOL FrameBuffer_Add(FrameBuffer* buf, EncodedFrame* frame) {
     EvictOldFrames(buf, frame->timestamp);
     
     BufferedFrame* slot = &buf->frames[buf->head];
-    
-    // Release anything left in the slot (shouldn't happen after eviction)
-    ReleaseFrame(slot);
+    LWSR_ASSERT(slot->payload == NULL);
     
     slot->payload = payload;
     slot->timestamp = frame->timestamp;
@@ -293,9 +288,6 @@ size_t FrameBuffer_GetMemoryUsage(FrameBuffer* buf) {
     return total;
 }
 
-// Reference frames for external muxing; release with FrameBuffer_ReleaseFrames.
-// Takes a reference per frame instead of copying its bytes, so the producer is
-// held for pointer work only and eviction cannot free what the caller holds.
 // CRITICAL: Always starts from the first keyframe to ensure valid HEVC decoding
 BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, BufferedFrame** outFrames, int* outCount,
                                     LONGLONG* outOriginTimestamp) {
@@ -354,7 +346,6 @@ BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, BufferedFrame** outFrames,
         return FALSE;
     }
     
-    // Normalize to the keyframe we're starting at
     LONGLONG firstTimestamp = buf->frames[(buf->tail + startOffset) % buf->capacity].timestamp;
     if (outOriginTimestamp) *outOriginTimestamp = firstTimestamp;
     

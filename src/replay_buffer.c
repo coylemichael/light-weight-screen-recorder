@@ -37,7 +37,7 @@
 #include "leak_tracker.h"
 #include "mem_utils.h"
 #include "debug_console.h"  /* For CaptureStats heartbeat gating */
-#include <mfapi.h>     /* For the save worker's MFStartup */
+#include <mfapi.h>
 #include <mmsystem.h>  /* For timeBeginPeriod/timeEndPeriod */
 #include <stdio.h>     /* For snprintf */
 
@@ -1015,28 +1015,23 @@ static void AlignAudioToVideoWindow(MuxerAudioSample* audio, int* audioCount,
     *audioCount = writeIdx;
 }
 
-/*
- * SaveJob - one replay save. The buffer thread builds it from frame references
- * and audio copies, and a worker thread writes the file, so capture never waits
- * for the disk. The job owns everything the write reads, so the run can shut
- * its encoders and frame buffer down while the file is still being written.
- */
+/* One save, written by a worker thread so capture never waits for the disk.
+ * It owns copies of everything the write reads, so the run can stop while the
+ * file is still being written. */
 typedef struct SaveJob {
-    HANDLE worker;                                  /* exits after the file is closed */
+    HANDLE worker;
     char path[MAX_PATH];
-    BufferedFrame* frames;                          /* each holds a payload reference */
+    BufferedFrame* frames;
     int frameCount;
-    MuxerConfig videoConfig;                        /* seqHeader points at seqHeader below */
+    MuxerConfig videoConfig;
     BYTE seqHeader[MAX_SEQ_HEADER_SIZE];
-    MuxerAudioTrack tracks[1 + MAX_AUDIO_SOURCES];  /* track 0 = mixed; samples and configs are owned */
+    MuxerAudioTrack tracks[1 + MAX_AUDIO_SOURCES];
     int trackCount;
     ULONGLONG clipMs;
-    BOOL ok;                                        /* written by the worker */
+    BOOL ok;
 } SaveJob;
 
-/* Takes ownership of samples and copies the codec config, which the encoder frees
- * when the run stops. If that copy fails the track is dropped, like a failed
- * sample copy. */
+/* Takes ownership of samples. A track whose codec config cannot be copied is dropped. */
 static void SaveJob_AddTrack(SaveJob* job, const ReplayAudioTrackBuffer* source,
                              MuxerAudioSample* samples, int sampleCount) {
     BYTE* config = samples ? (BYTE*)malloc((size_t)source->configSize) : NULL;
@@ -1066,8 +1061,7 @@ static void SaveJob_ReleaseSamples(SaveJob* job) {
 }
 
 /**
- * Build a save from what the buffers hold now. Runs on the buffer thread, so it
- * copies only audio and takes references to the video.
+ * Build a save from what the buffers hold now, on the buffer thread.
  * 
  * @param state      Replay buffer state with output path
  * @param video      Video state with sample buffer
@@ -1132,7 +1126,6 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
         }
     }
     
-    /* Track 0 = mixed, tracks 1..N = per-source */
     SaveJob_AddTrack(job, &audio->mixed, audioCopy, audioCount);
     for (int i = 0; i < audio->perSourceCount; i++) {
         SaveJob_AddTrack(job, &audio->perSource[i], perSourceCopies[i], perSourceCounts[i]);
@@ -1142,15 +1135,13 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
     return job;
 }
 
-/* Writes the file on its own thread and touches nothing but the job, so the
- * buffer thread keeps capturing. Exits once the file is closed. */
 static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
     SaveJob* job = (SaveJob*)param;
     MuxerSample* samples = NULL;
     
     /* MP4Muxer_WriteFile needs COM and Media Foundation on the calling thread.
-     * Our own MFStartup reference also keeps Media Foundation up if WinMain
-     * shuts it down while a stuck write outlives ReplayBuffer_Stop. */
+     * The thread's own MFStartup reference also keeps Media Foundation up if
+     * WinMain shuts down while a stuck write outlives ReplayBuffer_Stop. */
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     if (FAILED(hrCom) || FAILED(hrMf)) {
@@ -1792,8 +1783,8 @@ static void BufferThread_CleanupRun(ReplayBufferState* state,
     }
     ShutdownVideoPipeline(video, gpuConverter);
 
-    /* Wait only after the pipelines are down: Stop gives up on this thread after
-     * 10 s and drops its encoder pointer, so a slow save must not keep NVENC open. */
+    /* After the teardown: if Stop gives up on this thread, it drops the encoder
+     * pointer, so a save still writing must not keep NVENC open. */
     if (save) {
         ReplayLog("Waiting for the save in flight to finish\n");
         WaitForSingleObject(save->worker, INFINITE);

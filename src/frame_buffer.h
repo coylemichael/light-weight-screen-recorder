@@ -15,12 +15,12 @@
 #include "config.h"
 #include "constants.h"
 
-// An encoded frame's bytes. The ring and a save each hold a reference, so
-// eviction never frees bytes a save is still writing.
+// An encoded frame's bytes. The ring and a save each hold a reference, and the
+// last release frees them, so eviction never frees bytes a save is writing.
 typedef struct {
     volatile LONG refs;
     DWORD size;
-    BYTE* data;             // HEVC NAL unit data, freed with the last reference
+    BYTE* data;             // HEVC NAL unit data
 } FramePayload;
 
 // Stored frame in the buffer
