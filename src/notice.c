@@ -36,6 +36,7 @@ typedef struct {
     NoticeKind kind;
     char text[NOTICE_TEXT_MAX];
     BOOL affinityTried;
+    BOOL affinityOk;
 } NoticeWindow;
 
 static NoticeWindow g_notice;
@@ -108,13 +109,17 @@ static BOOL EnsureNoticeWindow(void) {
     return TRUE;
 }
 
-static void ExcludeFromCapture(void) {
-    if (g_notice.affinityTried || !g_notice.wnd) return;
-    g_notice.affinityTried = TRUE;
-    if (!SetWindowDisplayAffinity(g_notice.wnd, WDA_EXCLUDEFROMCAPTURE)) {
-        Logger_Log("Notice: SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (%lu); showing the notice anyway\n",
-                   GetLastError());
+static BOOL ExcludeFromCapture(void) {
+    if (!g_notice.wnd) return FALSE;
+    if (!g_notice.affinityTried) {
+        g_notice.affinityTried = TRUE;
+        g_notice.affinityOk = SetWindowDisplayAffinity(g_notice.wnd, WDA_EXCLUDEFROMCAPTURE);
+        if (!g_notice.affinityOk) {
+            Logger_Log("Notice: SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (%lu)\n",
+                       GetLastError());
+        }
     }
+    return g_notice.affinityOk;
 }
 
 static void NoticeRect(int width, int height, int* x, int* y) {
@@ -174,6 +179,7 @@ void Notice_Show(NoticeKind kind, const char* text) {
         Logger_Log("Notice: window create failed (%lu)\n", GetLastError());
         return;
     }
+    if (!ExcludeFromCapture()) return;
 
     g_notice.kind = kind;
     strncpy(g_notice.text, text, NOTICE_TEXT_MAX - 1);
@@ -182,7 +188,6 @@ void Notice_Show(NoticeKind kind, const char* text) {
 
     width = NoticeWidth(g_notice.text);
     NoticeRect(width, NOTICE_HEIGHT, &x, &y);
-    ExcludeFromCapture();
     KillTimer(g_notice.wnd, NOTICE_TIMER_ID);
     SetWindowPos(g_notice.wnd, HWND_TOPMOST, x, y, width, NOTICE_HEIGHT,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -205,6 +210,7 @@ void Notice_Shutdown(void) {
         g_notice.bg = NULL;
     }
     g_notice.affinityTried = FALSE;
+    g_notice.affinityOk = FALSE;
     g_notice.text[0] = '\0';
 }
 
