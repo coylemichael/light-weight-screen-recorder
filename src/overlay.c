@@ -155,6 +155,7 @@ static InteractionState g_interaction = {0};
 
 /* Current capture mode selection (simple enough to leave as scalar) */
 static CaptureMode g_currentMode = MODE_NONE;
+static UINT g_taskbarCreatedMsg = 0;
 
 /* Use SELECTION_HANDLE_SIZE from constants.h instead of local define */
 #define HANDLE_SIZE SELECTION_HANDLE_SIZE
@@ -679,7 +680,8 @@ static void UpdateTimerDisplay(void) {
 
 BOOL Overlay_Create(HINSTANCE hInstance) {
     if (!hInstance) return FALSE;
-    
+
+    g_taskbarCreatedMsg = RegisterWindowMessageA("TaskbarCreated");
     g_windows.hInstance = hInstance;
     Recording_Init(&g_recording);
     
@@ -1618,6 +1620,15 @@ static void DrawRecordingPanel(LPDRAWITEMSTRUCT dis, const char* timerText) {
 
 // Control panel window procedure
 static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_taskbarCreatedMsg != 0 && msg == g_taskbarCreatedMsg) {
+        if (TrayIcon_Add(hwnd)) {
+            Logger_Log("TaskbarCreated: tray icon added again\n");
+        } else {
+            Logger_Log("TaskbarCreated: tray icon add failed err=%lu\n", GetLastError());
+        }
+        return 0;
+    }
+
     switch (msg) {
         case WM_CREATE: {
             // Create UI fonts
