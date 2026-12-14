@@ -249,319 +249,14 @@ static void NotifyStreamEnded(IMFSinkWriter* writer, DWORD streamIndex, const ch
     }
 }
 
-BOOL MP4Muxer_WriteFile(
-    const char* outputPath,
-    const MuxerSample* samples,
-    int sampleCount,
-    const MuxerConfig* config)
-{
-    // Preconditions
-    LWSR_ASSERT(outputPath != NULL);
-    LWSR_ASSERT(samples != NULL);
-    LWSR_ASSERT(sampleCount > 0);
-    LWSR_ASSERT(config != NULL);
-    LWSR_ASSERT(config->width > 0);
-    LWSR_ASSERT(config->height > 0);
-    LWSR_ASSERT(config->fps > 0);
-    
-    BOOL result = FALSE;
-    IMFSinkWriter* writer = NULL;
-    IMFAttributes* attrs = NULL;
-    IMFMediaType* outputType = NULL;
-    DWORD streamIndex = 0;
-    BOOL beginWritingCalled = FALSE;
-    
-    if (!outputPath || !samples || sampleCount <= 0 || !config) {
-        MuxLog("MP4Muxer: Invalid parameters\n");
-        return FALSE;
-    }
-    
-    MuxLog("MP4Muxer: Writing %d samples to %s\n", sampleCount, outputPath);
-    
-    // Paths are ANSI (CP_ACP) app-wide: INI, SHGetFolderPathA, folder picker
-    WCHAR wPath[MAX_PATH];
-    if (MultiByteToWideChar(CP_ACP, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
-        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid ANSI)\n");
-        return FALSE;
-    }
-    
-    // Create SinkWriter with hardware acceleration enabled
-    HRESULT hr = MFCreateAttributes(&attrs, 2);
-    CHECK_HR_LOG(hr, cleanup, "MP4Muxer: MFCreateAttributes");
-    
-    attrs->lpVtbl->SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-    attrs->lpVtbl->SetUINT32(attrs, &MF_LOW_LATENCY, TRUE);
-    
-    hr = MFCreateSinkWriterFromURL(wPath, NULL, attrs, &writer);
-    CHECK_HR_LOG(hr, cleanup, "MP4Muxer: MFCreateSinkWriterFromURL");
-    
-    // Create HEVC media type using helper
-    outputType = CreateHEVCMediaType(config);
-    if (!outputType) goto cleanup;
-    
-    MuxLog("MP4Muxer: %dx%d @ %d fps\n", config->width, config->height, config->fps);
-    
-    // Add stream
-    hr = writer->lpVtbl->AddStream(writer, outputType, &streamIndex);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: AddStream failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    
-    // For HEVC passthrough, use the SAME type for input as output
-    // This triggers passthrough mode - no transcoding
-    hr = writer->lpVtbl->SetInputMediaType(writer, streamIndex, outputType, NULL);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: SetInputMediaType failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    
-    // Begin writing
-    hr = writer->lpVtbl->BeginWriting(writer);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: BeginWriting failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    beginWritingCalled = TRUE;
-    
-    // Write all samples using helper function
-    int samplesWritten = 0;
-    int keyframeCount = 0;
-    
-    // VERIFY: First sample must be a keyframe for valid HEVC decoding
-    if (sampleCount > 0 && !samples[0].isKeyframe) {
-        MuxLog("MP4Muxer: WARNING - First sample is NOT a keyframe! POC errors likely.\n");
-    } else if (sampleCount > 0) {
-        MuxLog("MP4Muxer: First sample is keyframe (good)\n");
-    }
-    
-    for (int i = 0; i < sampleCount; i++) {
-        const MuxerSample* sample = &samples[i];
-        
-        if (WriteVideoSampleToWriter(writer, streamIndex, sample)) {
-            samplesWritten++;
-            if (sample->isKeyframe) keyframeCount++;
-        }
-    }
-    
-    // Log final stats - use last sample's actual timestamp for accurate duration
-    LONGLONG finalDuration = (sampleCount > 0) ? samples[sampleCount-1].timestamp + samples[sampleCount-1].duration : 0;
-    MuxLog("MP4Muxer: Wrote %d/%d samples (%.3fs real-time), keyframes: %d\n", 
-           samplesWritten, sampleCount, (double)finalDuration / (double)MF_UNITS_PER_SECOND, keyframeCount);
-    
-    // Finalize - can be slow on cloud/network drives
-    {
-        DWORD finalizeStart = GetTickCount();
-        hr = writer->lpVtbl->Finalize(writer);
-        DWORD finalizeTime = GetTickCount() - finalizeStart;
-        
-        if (FAILED(hr)) {
-            MuxLog("MP4Muxer: Finalize failed with HRESULT 0x%08X after %u ms\n", hr, finalizeTime);
-        } else if (finalizeTime > 2000) {
-            MuxLog("MP4Muxer: Finalize took %u ms (slow disk/network?)\n", finalizeTime);
-        }
-    }
-    
-    result = SUCCEEDED(hr) && samplesWritten > 0;
-    MuxLog("MP4Muxer: Finalize %s\n", result ? "OK" : "FAILED");
-    
-cleanup:
-    SAFE_RELEASE(outputType);
-    SAFE_RELEASE(attrs);
-    SAFE_RELEASE(writer);
-    
-    return result;
-}
-
-// Write video and audio to MP4 file
-BOOL MP4Muxer_WriteFileWithAudio(
-    const char* outputPath,
-    const MuxerSample* videoSamples,
-    int videoSampleCount,
-    const MuxerConfig* videoConfig,
-    const MuxerAudioSample* audioSamples,
-    int audioSampleCount,
-    const MuxerAudioConfig* audioConfig)
-{
-    // Preconditions (video is required, audio is optional)
-    LWSR_ASSERT(outputPath != NULL);
-    LWSR_ASSERT(videoSamples != NULL);
-    LWSR_ASSERT(videoSampleCount > 0);
-    LWSR_ASSERT(videoConfig != NULL);
-    
-    BOOL result = FALSE;
-    IMFSinkWriter* writer = NULL;
-    IMFAttributes* attrs = NULL;
-    IMFMediaType* videoType = NULL;
-    IMFMediaType* audioType = NULL;
-    BOOL beginWritingCalled = FALSE;
-    DWORD videoStreamIndex = 0;
-    DWORD audioStreamIndex = 0;
-    
-    if (!outputPath || !videoSamples || videoSampleCount <= 0 || !videoConfig) {
-        MuxLog("MP4Muxer: Invalid video parameters\n");
-        return FALSE;
-    }
-    
-    // If no audio, fall back to video-only
-    if (!audioSamples || audioSampleCount <= 0 || !audioConfig) {
-        return MP4Muxer_WriteFile(outputPath, videoSamples, videoSampleCount, videoConfig);
-    }
-    
-    MuxLog("MP4Muxer: Writing %d video + %d audio samples to %s\n", 
-           videoSampleCount, audioSampleCount, outputPath);
-    
-    // Paths are ANSI (CP_ACP) app-wide: INI, SHGetFolderPathA, folder picker
-    WCHAR wPath[MAX_PATH];
-    if (MultiByteToWideChar(CP_ACP, 0, outputPath, -1, wPath, MAX_PATH) == 0) {
-        MuxLog("MP4Muxer: MultiByteToWideChar failed (path too long or invalid ANSI)\n");
-        return FALSE;
-    }
-    
-    // Create SinkWriter
-    HRESULT hr = MFCreateAttributes(&attrs, 2);
-    CHECK_HR_LOG(hr, cleanup, "MP4Muxer: MFCreateAttributes");
-    
-    attrs->lpVtbl->SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-    attrs->lpVtbl->SetUINT32(attrs, &MF_LOW_LATENCY, TRUE);
-    
-    hr = MFCreateSinkWriterFromURL(wPath, NULL, attrs, &writer);
-    CHECK_HR_LOG(hr, cleanup, "MP4Muxer: MFCreateSinkWriterFromURL");
-    
-    // === VIDEO STREAM (using helper) ===
-    videoType = CreateHEVCMediaType(videoConfig);
-    if (!videoType) goto cleanup;
-    
-    hr = writer->lpVtbl->AddStream(writer, videoType, &videoStreamIndex);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: AddStream (video) failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    
-    hr = writer->lpVtbl->SetInputMediaType(writer, videoStreamIndex, videoType, NULL);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: SetInputMediaType (video) failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    
-    // === AUDIO STREAM (using helper) ===
-    audioType = CreateAACMediaType(audioConfig);
-    if (!audioType) goto cleanup;
-    
-    hr = writer->lpVtbl->AddStream(writer, audioType, &audioStreamIndex);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: AddStream (audio) failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    
-    hr = writer->lpVtbl->SetInputMediaType(writer, audioStreamIndex, audioType, NULL);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: SetInputMediaType (audio) failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    
-    // Begin writing
-    hr = writer->lpVtbl->BeginWriting(writer);
-    if (FAILED(hr)) {
-        MuxLog("MP4Muxer: BeginWriting failed 0x%08X\n", hr);
-        goto cleanup;
-    }
-    beginWritingCalled = TRUE;
-    
-    // === INTERLEAVED WRITING ===
-    // Write samples in timestamp order for proper interleaving
-    int videoIdx = 0;
-    int audioIdx = 0;
-    int videoWritten = 0;
-    int audioWritten = 0;
-    BOOL videoEnded = FALSE;
-    BOOL audioEnded = FALSE;
-    int totalSamples = videoSampleCount + audioSampleCount;
-    int samplesProcessed = 0;
-    int lastProgressPercent = -1;
-    
-    while (videoIdx < videoSampleCount || audioIdx < audioSampleCount) {
-        // Log progress every 10%
-        samplesProcessed++;
-        int progressPercent = (samplesProcessed * 100) / totalSamples;
-        if (progressPercent >= lastProgressPercent + 10) {
-            lastProgressPercent = progressPercent;
-            MuxLog("MP4Muxer: Progress %d%% (%d/%d samples)\n", 
-                   progressPercent, samplesProcessed, totalSamples);
-        }
-        
-        BOOL writeVideo = FALSE;
-        
-        if (videoIdx >= videoSampleCount) {
-            writeVideo = FALSE;
-        } else if (audioIdx >= audioSampleCount) {
-            writeVideo = TRUE;
-        } else {
-            // Compare timestamps - write whichever is earlier
-            writeVideo = (videoSamples[videoIdx].timestamp <= audioSamples[audioIdx].timestamp);
-        }
-        
-        if (writeVideo && videoIdx < videoSampleCount) {
-            const MuxerSample* sample = &videoSamples[videoIdx++];
-            if (sample->data && sample->size > 0) {
-                if (WriteVideoSampleToWriter(writer, videoStreamIndex, sample)) {
-                    videoWritten++;
-                }
-            }
-            if (videoIdx >= videoSampleCount && !videoEnded) {
-                NotifyStreamEnded(writer, videoStreamIndex, "video", -1);
-                videoEnded = TRUE;
-            }
-        } else if (audioIdx < audioSampleCount) {
-            const MuxerAudioSample* sample = &audioSamples[audioIdx++];
-            if (sample->data && sample->size > 0) {
-                if (WriteAudioSampleToWriter(writer, audioStreamIndex, sample)) {
-                    audioWritten++;
-                }
-            }
-            if (audioIdx >= audioSampleCount && !audioEnded) {
-                NotifyStreamEnded(writer, audioStreamIndex, "audio", 0);
-                audioEnded = TRUE;
-            }
-        }
-    }
-    
-    MuxLog("MP4Muxer: Wrote %d/%d video, %d/%d audio samples\n",
-           videoWritten, videoSampleCount, audioWritten, audioSampleCount);
-    
-    // Finalize - this can be VERY slow on cloud/network drives
-    // because it rewrites the MP4 header (moov atom) with final timing info
-    {
-        DWORD finalizeStart = GetTickCount();
-        hr = writer->lpVtbl->Finalize(writer);
-        DWORD finalizeTime = GetTickCount() - finalizeStart;
-        
-        if (FAILED(hr)) {
-            MuxLog("MP4Muxer: Finalize failed with HRESULT 0x%08X after %u ms\n", hr, finalizeTime);
-        } else if (finalizeTime > 2000) {
-            MuxLog("MP4Muxer: Finalize took %u ms (slow disk/network?)\n", finalizeTime);
-        }
-    }
-    
-    result = SUCCEEDED(hr) && videoWritten > 0;
-    MuxLog("MP4Muxer: Finalize %s\n", result ? "OK" : "FAILED");
-    
-cleanup:
-    SAFE_RELEASE(audioType);
-    SAFE_RELEASE(videoType);
-    SAFE_RELEASE(attrs);
-    SAFE_RELEASE(writer);
-    
-    return result;
-}
-
 /* ============================================================================
- * MULTI-TRACK AUDIO BATCH WRITE
+ * BATCH WRITE
  * ============================================================================
- * Write video + N audio tracks to MP4. Track 0 = mixed, 1..N = individual.
+ * Write video + 0..N audio tracks to MP4. Track 0 = mixed, 1..N = individual.
+ * Tracks without samples are skipped.
  */
 
-BOOL MP4Muxer_WriteFileWithMultiAudio(
+BOOL MP4Muxer_WriteFile(
     const char* outputPath,
     const MuxerSample* videoSamples,
     int videoSampleCount,
@@ -577,17 +272,10 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
     if (!outputPath || !videoSamples || videoSampleCount <= 0 || !videoConfig)
         return FALSE;
 
-    /* Fall back if no audio tracks */
-    if (!audioTracks || audioTrackCount <= 0)
-        return MP4Muxer_WriteFile(outputPath, videoSamples, videoSampleCount, videoConfig);
-
-    /* Fall back to single-track path if only 1 track */
-    if (audioTrackCount == 1 && audioTracks[0].samples && audioTracks[0].sampleCount > 0)
-        return MP4Muxer_WriteFileWithAudio(outputPath, videoSamples, videoSampleCount, videoConfig,
-                                           audioTracks[0].samples, audioTracks[0].sampleCount,
-                                           &audioTracks[0].config);
+    if (!audioTracks) audioTrackCount = 0;
 
     BOOL result = FALSE;
+    int videoWritten = 0;
     IMFSinkWriter* writer = NULL;
     IMFAttributes* attrs = NULL;
     IMFMediaType* videoType = NULL;
@@ -596,7 +284,6 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
     DWORD audioStreamIndices[MAX_AUDIO_TRACKS] = {0};
     int trackForIdx[MAX_AUDIO_TRACKS] = {0};  /* maps actualTrack -> original track index */
     int actualTrackCount = 0;
-    BOOL beginWritingCalled = FALSE;
 
     if (audioTrackCount > MAX_AUDIO_TRACKS) audioTrackCount = MAX_AUDIO_TRACKS;
 
@@ -648,18 +335,9 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
         actualTrackCount++;
     }
 
-    if (actualTrackCount == 0) {
-        MuxLog("MP4Muxer: No valid audio tracks, falling back to video-only\n");
-        SAFE_RELEASE(videoType);
-        SAFE_RELEASE(attrs);
-        SAFE_RELEASE(writer);
-        return MP4Muxer_WriteFile(outputPath, videoSamples, videoSampleCount, videoConfig);
-    }
-
     /* Begin writing */
     hr = writer->lpVtbl->BeginWriting(writer);
     if (FAILED(hr)) { MuxLog("MP4Muxer: BeginWriting failed 0x%08X\n", hr); goto cleanup; }
-    beginWritingCalled = TRUE;
 
     /* === INTERLEAVED WRITING ===
      * Write all streams interleaved by timestamp for proper MP4 structure.
@@ -667,7 +345,6 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
     {
         int videoIdx = 0;
         int audioIdx[MAX_AUDIO_TRACKS] = {0};
-        int videoWritten = 0;
         int audioWritten[MAX_AUDIO_TRACKS] = {0};
         BOOL videoEnded = FALSE;
         BOOL audioEnded[MAX_AUDIO_TRACKS] = {0};
@@ -753,7 +430,7 @@ BOOL MP4Muxer_WriteFileWithMultiAudio(
             MuxLog("MP4Muxer: Finalize took %u ms (slow disk?)\n", finalizeTime);
     }
 
-    result = SUCCEEDED(hr);
+    result = SUCCEEDED(hr) && videoWritten > 0;
     MuxLog("MP4Muxer: Finalize %s\n", result ? "OK" : "FAILED");
 
 cleanup:

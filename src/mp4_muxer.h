@@ -52,27 +52,6 @@ typedef struct {
     int configSize;
 } MuxerAudioConfig;
 
-// Write an array of samples to an MP4 file (video only)
-// Uses HEVC passthrough muxing (no re-encoding)
-// Returns TRUE on success
-BOOL MP4Muxer_WriteFile(
-    const char* outputPath,
-    const MuxerSample* samples,
-    int sampleCount,
-    const MuxerConfig* config
-);
-
-// Write video and audio to MP4 file
-BOOL MP4Muxer_WriteFileWithAudio(
-    const char* outputPath,
-    const MuxerSample* videoSamples,
-    int videoSampleCount,
-    const MuxerConfig* videoConfig,
-    const MuxerAudioSample* audioSamples,
-    int audioSampleCount,
-    const MuxerAudioConfig* audioConfig
-);
-
 // Multi-track audio: each track has its own samples + config
 typedef struct {
     const MuxerAudioSample* samples;
@@ -80,9 +59,9 @@ typedef struct {
     MuxerAudioConfig config;
 } MuxerAudioTrack;
 
-// Write video + multiple audio tracks to MP4 file
-// Track 0 = mixed, tracks 1..N = individual sources
-BOOL MP4Muxer_WriteFileWithMultiAudio(
+// Write video and 0..N audio tracks to an MP4 file (HEVC passthrough, no re-encoding).
+// Track 0 = mixed, tracks 1..N = individual sources. Tracks without samples are skipped.
+BOOL MP4Muxer_WriteFile(
     const char* outputPath,
     const MuxerSample* videoSamples,
     int videoSampleCount,
