@@ -31,6 +31,119 @@ public struct RECT { public int Left, Top, Right, Bottom; }
 '@
 $null = [NoticeCheck.U32]::SetProcessDPIAware()
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NoticeInput {
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT {
+        public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public UIntPtr dwExtraInfo;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public MOUSEINPUT mi; }
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int n);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindowDC(IntPtr h);
+    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int cb);
+    public static int TryClaim(uint vk) {
+        bool ok = RegisterHotKey(IntPtr.Zero, 0xB015, 0, vk);
+        int err = Marshal.GetLastWin32Error();
+        if (ok) UnregisterHotKey(IntPtr.Zero, 0xB015);
+        return ok ? 0 : (err == 0 ? 1 : err);
+    }
+    public static uint ClickAt(int x, int y, POINT back) {
+        INPUT[] batch = new INPUT[4];
+        batch[0] = Move(x, y);
+        batch[1] = Button(0x0002);
+        batch[2] = Button(0x0004);
+        batch[3] = Move(back.X, back.Y);
+        return SendInput(4, batch, Marshal.SizeOf(typeof(INPUT)));
+    }
+    static INPUT Button(uint flags) {
+        INPUT i = new INPUT();
+        i.type = 0;
+        i.mi.dwFlags = flags;
+        return i;
+    }
+    static INPUT Move(int x, int y) {
+        int vx = GetSystemMetrics(76); int vy = GetSystemMetrics(77);
+        int vw = GetSystemMetrics(78); int vh = GetSystemMetrics(79);
+        INPUT i = new INPUT();
+        i.type = 0;
+        i.mi.dx = (int)(((long)(x - vx) * 65536 + vw / 2) / vw);
+        i.mi.dy = (int)(((long)(y - vy) * 65536 + vh / 2) / vh);
+        i.mi.dwFlags = 0x0001 | 0x8000 | 0x4000;
+        return i;
+    }
+}
+public class ClickPatch {
+    public int Clicks;
+    public IntPtr Handle;
+    public int Left, Top, Right, Bottom;
+    public bool IsDisposed { get { return Handle == IntPtr.Zero; } }
+    static ClickPatch s_live;
+    static WndProc s_proc;
+    delegate IntPtr WndProc(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    struct WNDCLASS {
+        public uint style; public WndProc lpfnWndProc; public int cbClsExtra; public int cbWndExtra;
+        public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground;
+        public string lpszMenuName; public string lpszClassName;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x; public int y; }
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)] static extern ushort RegisterClassA(ref WNDCLASS wc);
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)] static extern IntPtr CreateWindowExA(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProcA(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool PeekMessageA(out MSG msg, IntPtr h, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageA(ref MSG msg);
+    [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr h, IntPtr rect, bool erase);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(uint color);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandleA(string name);
+    public static ClickPatch Show(int x, int y, int w, int h) {
+        s_live = new ClickPatch();
+        s_proc = Proc;
+        WNDCLASS wc = new WNDCLASS();
+        wc.lpfnWndProc = s_proc;
+        wc.hInstance = GetModuleHandleA(null);
+        wc.hbrBackground = CreateSolidBrush((uint)(220 | (20 << 8) | (20 << 16)));
+        wc.lpszClassName = "LwsrNoticeClickPatch";
+        RegisterClassA(ref wc);
+        s_live.Left = x; s_live.Top = y; s_live.Right = x + w; s_live.Bottom = y + h;
+        s_live.Handle = CreateWindowExA(0x00000008 | 0x08000000 | 0x00000080, wc.lpszClassName, null, 0x80000000, x, y, w, h, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+        ShowWindow(s_live.Handle, 8);
+        s_live.Pump(80);
+        return s_live;
+    }
+    static IntPtr Proc(IntPtr h, uint m, IntPtr w, IntPtr l) {
+        if (m == 0x201 && s_live != null) { s_live.Clicks++; return IntPtr.Zero; }
+        if (m == 0x21) return (IntPtr)3;
+        return DefWindowProcA(h, m, w, l);
+    }
+    public void Pump(int ms) {
+        int end = Environment.TickCount + ms;
+        MSG msg;
+        while (unchecked(end - Environment.TickCount) > 0) {
+            while (PeekMessageA(out msg, IntPtr.Zero, 0, 0, 1)) {
+                TranslateMessage(ref msg);
+                DispatchMessageA(ref msg);
+            }
+            System.Threading.Thread.Sleep(5);
+        }
+    }
+    public void Refresh() { if (Handle != IntPtr.Zero) { InvalidateRect(Handle, IntPtr.Zero, true); Pump(40); } }
+    public void Close() { if (Handle != IntPtr.Zero) { DestroyWindow(Handle); Handle = IntPtr.Zero; } }
+}
+'@
+
 $WS_EX_TOPMOST = 0x00000008
 $WS_EX_TRANSPARENT = 0x00000020
 $WS_EX_NOACTIVATE = 0x08000000
@@ -125,37 +238,57 @@ function Save-ScreenRect($rect, [string]$path) {
     $bmp.Save($path, [Drawing.Imaging.ImageFormat]::Png)
     $g.Dispose(); $bmp.Dispose()
 }
-function Save-PrintWindow([IntPtr]$hwnd, [string]$path) {
-    $r = [NoticeCheck.U32+RECT]::new()
-    $null = [NoticeCheck.U32]::GetWindowRect($hwnd, [ref]$r)
-    $w = [math]::Max(1, $r.Right - $r.Left)
-    $h = [math]::Max(1, $r.Bottom - $r.Top)
-    foreach ($flags in @(0, 2)) {
-        $bmp = [Drawing.Bitmap]::new($w, $h)
-        $g = [Drawing.Graphics]::FromImage($bmp)
-        $hdc = $g.GetHdc()
-        $printed = [NoticeCheck.U32]::PrintWindow($hwnd, $hdc, [uint32]$flags)
-        $g.ReleaseHdc($hdc)
-        $c = $bmp.GetPixel([int]($w / 2), [int]($h / 2))
-        $g.Dispose()
-        $drawn = $printed -and $c.R -gt 10 -and $c.G -gt 10 -and $c.B -gt 10
-        if ($drawn) {
-            $bmp.Save($path, [Drawing.Imaging.ImageFormat]::Png)
-            $bmp.Dispose()
-            Write-Output "PrintWindow flags=$flags center=$($c.R),$($c.G),$($c.B)"
-            return
-        }
-        $bmp.Dispose()
-        Write-Output "PrintWindow flags=$flags returned $printed center=$($c.R),$($c.G),$($c.B)"
-    }
-    $blank = [Drawing.Bitmap]::new($w, $h)
-    $blank.Save($path, [Drawing.Imaging.ImageFormat]::Png)
-    $blank.Dispose()
-}
 function Get-CenterColor([string]$path) {
     $bmp = [Drawing.Bitmap]::FromFile($path)
     try { return $bmp.GetPixel([int]($bmp.Width / 2), [int]($bmp.Height / 2)) }
     finally { $bmp.Dispose() }
+}
+function Restore-Cursor {
+    if ($script:cursorSaved) {
+        $null = [NoticeInput]::SetCursorPos($script:cursorSaved.X, $script:cursorSaved.Y)
+        $script:cursorSaved = $null
+    }
+}
+function Test-NoticeColor($c) {
+    return $c.R -gt 15 -and $c.R -lt 90 -and $c.G -gt 15 -and $c.G -lt 90 -and $c.B -gt 15 -and $c.B -lt 90
+}
+function Save-NoticeFromDc([IntPtr]$hwnd, [string]$path) {
+    $r = [NoticeCheck.U32+RECT]::new()
+    $null = [NoticeCheck.U32]::GetWindowRect($hwnd, [ref]$r)
+    $w = [math]::Max(1, $r.Right - $r.Left)
+    $h = [math]::Max(1, $r.Bottom - $r.Top)
+    $bmp = [Drawing.Bitmap]::new($w, $h)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $dst = $g.GetHdc()
+    $src = [NoticeInput]::GetWindowDC($hwnd)
+    $null = [NoticeInput]::BitBlt($dst, 0, 0, $w, $h, $src, 0, 0, 0x00CC0020)
+    $g.ReleaseHdc($dst)
+    $null = [NoticeInput]::ReleaseDC($hwnd, $src)
+    $c = $bmp.GetPixel([int]($w / 2), [int]($h / 2))
+    [Console]::Out.WriteLine("window dc    : center=$($c.R),$($c.G),$($c.B)")
+    if (Test-NoticeColor $c) {
+        $bmp.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose(); $bmp.Dispose()
+        return $true
+    }
+    $g.Dispose(); $bmp.Dispose()
+    foreach ($flags in @(2, 0)) {
+        $printed = [Drawing.Bitmap]::new($w, $h)
+        $pg = [Drawing.Graphics]::FromImage($printed)
+        $pg.Clear([Drawing.Color]::FromArgb(255, 0, 255))
+        $hdc = $pg.GetHdc()
+        $okPrint = [NoticeCheck.U32]::PrintWindow($hwnd, $hdc, [uint32]$flags)
+        $pg.ReleaseHdc($hdc)
+        $pc = $printed.GetPixel([int]($w / 2), [int]($h / 2))
+        [Console]::Out.WriteLine("PrintWindow flags=$flags returned $okPrint center=$($pc.R),$($pc.G),$($pc.B)")
+        if ($okPrint -and (Test-NoticeColor $pc)) {
+            $printed.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+            $pg.Dispose(); $printed.Dispose()
+            return $true
+        }
+        $pg.Dispose(); $printed.Dispose()
+    }
+    return $false
 }
 function Get-MeanAbsDiff([string]$pathA, [string]$pathB) {
     $a = [Drawing.Bitmap]::FromFile($pathA)
@@ -202,6 +335,11 @@ try {
     $text = if ($hadIni) { [IO.File]::ReadAllText($ini, $ansi) } else { '' }
     $saveKey = [int]([regex]::Match($text, '(?m)^SaveKey=(.*)$').Groups[1].Value.Trim())
     if (-not $saveKey) { $saveKey = 0x74 }
+    $markerKey = [int]([regex]::Match($text, '(?ms)^\[Markers\].*?^Key=(\d+)').Groups[1].Value)
+    $newKey = 0x76
+    foreach ($candidate in @(0x76, 0x77, 0x78, 0x79)) {
+        if ($candidate -ne $saveKey -and $candidate -ne $markerKey) { $newKey = $candidate; break }
+    }
     $screens = [System.Windows.Forms.Screen]::AllScreens
     $small = $screens | Where-Object { -not $_.Primary } | Select-Object -First 1
     if (-not $small) { $small = $screens[0] }
@@ -226,6 +364,9 @@ try {
     $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
     $ready = Wait-Log $debugDir $started 'ready for saves' 45000
     if (-not $ready) { throw 'Replay buffer did not become ready within 45 s.' }
+    $held = [NoticeInput]::TryClaim([uint32]$saveKey)
+    $ok = (Assert-Check ($held -ne 0) 'save key held while replay is on' "RegisterHotKey error=$held") -and $ok
+    if ($held -eq 0) { throw 'Save key was free while replay was on; not pressing it.' }
     $bound = [regex]::Match($ready, 'bounds=\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\).*\[BOUND\]')
     if (-not $bound.Success) { throw 'No [BOUND] monitor line in the log.' }
     $cap = [NoticeCheck.U32+RECT]::new()
@@ -236,16 +377,7 @@ try {
     Write-Output "capture bounds: $($cap.Left),$($cap.Top)-$($cap.Right),$($cap.Bottom)"
 
     $patchW = 720; $patchH = 220
-    $patch = [Windows.Forms.Form]@{
-        FormBorderStyle = 'None'; StartPosition = 'Manual'; TopMost = $true; ShowInTaskbar = $false
-        BackColor = [Drawing.Color]::FromArgb(220, 20, 20)
-        Location = [Drawing.Point]::new($cap.Right - $patchW, $cap.Bottom - $patchH)
-        Size = [Drawing.Size]::new($patchW, $patchH)
-    }
-    $fgPatch = [NoticeCheck.U32]::GetForegroundWindow()
-    $patch.Show()
-    [Windows.Forms.Application]::DoEvents()
-    $null = [NoticeCheck.U32]::SetForegroundWindow($fgPatch)
+    $patch = [ClickPatch]::Show(($cap.Right - $patchW), ($cap.Bottom - $patchH), $patchW, $patchH)
     Start-Sleep -Milliseconds 200
 
     $fgBefore = [NoticeCheck.U32]::GetForegroundWindow()
@@ -291,40 +423,46 @@ try {
     if ($copySawNotice) {
         Copy-Item $liveShot $ShotPath -Force
         Write-Output "screenshot    : CopyFromScreen saw the notice center $($live.R),$($live.G),$($live.B); saved $ShotPath"
+    } elseif (Save-NoticeFromDc $notice $ShotPath) {
+        Write-Output "screenshot    : CopyFromScreen omitted the notice (center $($live.R),$($live.G),$($live.B))"
     } else {
-        Save-PrintWindow $notice $ShotPath
-        $printed = Get-CenterColor $ShotPath
-        $printShowsNotice = $printed.R -gt 10 -and $printed.R -lt 80 -and $printed.G -gt 10 -and $printed.B -gt 10
-        Write-Output "screenshot    : CopyFromScreen omitted the notice (center $($live.R),$($live.G),$($live.B)); PrintWindow center $($printed.R),$($printed.G),$($printed.B); saved $ShotPath"
-        if (-not $printShowsNotice) {
-            $noticeLine = ''
-            $logFile = Get-LatestLog $debugDir $started
-            if ($logFile) {
-                $noticeLine = ([regex]::Match((Read-SharedText $logFile.FullName), 'Notice: (.+)')).Groups[1].Value
-            }
-            Write-Output "screenshot    : PrintWindow did not draw the notice. Describing it instead. class=$NoticeClass rect=$($rect.Left),$($rect.Top)-$($rect.Right),$($rect.Bottom) text='$noticeLine'"
-        }
+        Write-Output "screenshot    : CopyFromScreen omitted the notice (center $($live.R),$($live.G),$($live.B)); no notice pixels saved"
     }
+
+    $null = [NoticeInput]::SetWindowPos($notice, [IntPtr](-1), 0, 0, 0, 0, 0x0013)
+    $centreX = [int](($rect.Left + $rect.Right) / 2)
+    $centreY = [int](($rect.Top + $rect.Bottom) / 2)
+    $patchCovers = $centreX -ge $patch.Left -and $centreX -lt $patch.Right -and $centreY -ge $patch.Top -and $centreY -lt $patch.Bottom
+    $clicksBefore = $patch.Clicks
+    $cursor = [NoticeInput+POINT]::new()
+    $null = [NoticeInput]::GetCursorPos([ref]$cursor)
+    $script:cursorSaved = $cursor
+    $sent = [NoticeInput]::ClickAt($centreX, $centreY, $cursor)
+    $patch.Pump(400)
+    Restore-Cursor
+    $clickReached = $patchCovers -and ($patch.Clicks -gt $clicksBefore)
+    $ok = (Assert-Check $clickReached 'click reached the window below' "sent=$sent clicks=$($patch.Clicks) covers=$patchCovers centre=$centreX,$centreY") -and $ok
 
     $secondAt = $appeared.AddSeconds(1)
     while ((Get-Date) -lt $secondAt) { Start-Sleep -Milliseconds 20 }
     $startsBefore = ([regex]::Matches((Read-SharedText (Get-LatestLog $debugDir $started).FullName), 'Async save started')).Count
     Send-SaveKey $saveKey
-    Start-Sleep -Milliseconds 400
-    $startsAfter = ([regex]::Matches((Read-SharedText (Get-LatestLog $debugDir $started).FullName), 'Async save started')).Count
+    $startsAfter = $startsBefore
+    $noticeDeadline = $appeared.AddMilliseconds(2300)
+    while ((Get-Date) -lt $noticeDeadline) {
+        $startsAfter = ([regex]::Matches((Read-SharedText (Get-LatestLog $debugDir $started).FullName), 'Async save started')).Count
+        if ($startsAfter -gt $startsBefore) { break }
+        Start-Sleep -Milliseconds 40
+    }
+    $secondDuringNotice = $startsAfter -gt $startsBefore
     Write-Output "second press  : $([int]((Get-Date) - $appeared).TotalMilliseconds) ms after notice; save starts $startsBefore -> $startsAfter"
+    $ok = (Assert-Check $secondDuringNotice 'save started while notice was up' "starts $startsBefore -> $startsAfter") -and $ok
 
     $goneAt = $appeared.AddSeconds(5)
     while ((Get-Date) -lt $goneAt) { Start-Sleep -Milliseconds 40 }
     $still = Find-Notice $proc.Id
     $ok = (Assert-Check ($still -eq [IntPtr]::Zero) 'notice gone 5s later' "hwnd=$still") -and $ok
 
-    $logNow = Read-SharedText (Get-LatestLog $debugDir $started).FullName
-    if ($startsAfter -le $startsBefore) {
-        $null = Wait-Log $debugDir $started 'SAVE OK|SAVE FAILED' 30000
-        Send-SaveKey $saveKey
-        Write-Output "follow-up press: first save still in flight at +1 s, pressed again after it finished"
-    }
     $clipWait = [Diagnostics.Stopwatch]::StartNew()
     $clips = @()
     while ($clipWait.ElapsedMilliseconds -lt 30000) {
@@ -369,11 +507,7 @@ try {
             $frameColor = Get-CenterColor $framePng
             $hiddenColor = Get-CenterColor $hiddenPng
             Write-Output "clip compare  : mean abs diff $mad; frame center $($frameColor.R),$($frameColor.G),$($frameColor.B); hidden screen $($hiddenColor.R),$($hiddenColor.G),$($hiddenColor.B)"
-            $secondStartedDuringNotice = $startsAfter -gt $startsBefore
-            if (-not $secondStartedDuringNotice) {
-                Write-Output "clip timing   : second press did not start a save; compared the last frame of the later clip"
-            }
-            $ok = (Assert-Check ($mad -le 40) 'notice absent from clip' "mean abs diff $mad (want <= 40)") -and $ok
+            $ok = (Assert-Check ($secondDuringNotice -and $mad -le 40) 'notice absent from clip' "mean abs diff $mad (want <= 40); save during notice=$secondDuringNotice") -and $ok
         }
     }
 
@@ -387,30 +521,42 @@ try {
     [IO.File]::WriteAllText($ini, $text, $ansi)
     $startedOff = Get-Date
     $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
-    $offLog = Wait-Log $debugDir $startedOff 'buffer off' 20000
-    $ok = (Assert-Check ($null -ne $offLog) 'hotkey registered while replay is off' '') -and $ok
-    $fgBefore = [NoticeCheck.U32]::GetForegroundWindow()
-    $pressAt = Get-Date
-    Send-SaveKey $saveKey
-    $notice = [IntPtr]::Zero
-    while (((Get-Date) - $pressAt).TotalSeconds -lt 5) {
-        $notice = Find-Notice $proc.Id
-        if ($notice -ne [IntPtr]::Zero) { break }
-        Start-Sleep -Milliseconds 40
+    $offReady = Wait-Log $debugDir $startedOff 'WM_DEFERRED_INIT: complete' 20000
+    if (-not $offReady) { throw 'Deferred init did not finish within 20 s.' }
+    Start-Sleep -Milliseconds 300
+    $free = [NoticeInput]::TryClaim([uint32]$saveKey)
+    $ok = (Assert-Check ($free -eq 0) 'save key free while replay is off' "RegisterHotKey error=$free") -and $ok
+
+    $control = Find-Control $proc.Id
+    if ($control -eq [IntPtr]::Zero) { throw 'Control window not found.' }
+    $null = [NoticeCheck.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]1013, [IntPtr]::Zero)
+    $settings = [IntPtr]::Zero
+    $settingsWait = [Diagnostics.Stopwatch]::StartNew()
+    while ($settings -eq [IntPtr]::Zero -and $settingsWait.ElapsedMilliseconds -lt 8000) {
+        foreach ($h in (Get-ProcessWindows $proc.Id)) {
+            if ([NoticeCheck.U32]::GetDlgItem($h, 4006) -ne [IntPtr]::Zero) { $settings = $h; break }
+        }
+        Start-Sleep -Milliseconds 50
     }
-    $fgAfter = [NoticeCheck.U32]::GetForegroundWindow()
-    $ok = (Assert-Check ($notice -ne [IntPtr]::Zero) 'refusal notice' "hwnd=$notice") -and $ok
-    $ok = (Assert-Check ($fgBefore -eq $fgAfter) 'refusal did not steal focus' "before=$fgBefore after=$fgAfter") -and $ok
-    Start-Sleep -Seconds 2
-    $refuseClips = @(Get-ChildItem $refuseDir -Recurse -Filter '*.mp4' -ErrorAction SilentlyContinue)
-    $offText = ''
-    $offFile = Get-LatestLog $debugDir $startedOff
-    if ($offFile) { $offText = Read-SharedText $offFile.FullName }
-    $saidOff = $offText -match 'Notice: Replay is off'
-    $ok = (Assert-Check $saidOff 'refusal text is replay off' '') -and $ok
-    $ok = (Assert-Check ($refuseClips.Count -eq 0) 'refusal wrote no clip' "count=$($refuseClips.Count)") -and $ok
+    if ($settings -eq [IntPtr]::Zero) { throw 'Settings window not found.' }
+    $null = [NoticeInput]::SendMessage($settings, $WM_COMMAND, [IntPtr]4006, [IntPtr]::Zero)
+    $null = [NoticeInput]::SendMessage($settings, 0x100, [IntPtr]$newKey, [IntPtr]::Zero)
+    $rebindPattern = "Hotkey changed to VK=0x$('{0:X2}' -f $newKey)"
+    $rebindLog = Wait-Log $debugDir $startedOff $rebindPattern 5000
+    $null = [NoticeCheck.U32]::PostMessage($settings, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $oldAfter = [NoticeInput]::TryClaim([uint32]$saveKey)
+    $ok = (Assert-Check ($null -ne $rebindLog -and $oldAfter -eq 0) 'old save key free after rebind' "log=$($null -ne $rebindLog) RegisterHotKey error=$oldAfter") -and $ok
+
+    if ($markerKey) {
+        Send-SaveKey $markerKey
+        $markerLog = Wait-Log $debugDir $startedOff 'Notice: Nothing is recording or buffering' 5000
+        $ok = (Assert-Check ($null -ne $markerLog) 'marker notice when nothing is active' '') -and $ok
+    } else {
+        $ok = (Assert-Check $false 'marker notice when nothing is active' 'no marker key in ini') -and $ok
+    }
 }
 finally {
+    Restore-Cursor
     if ($patch) { $patch.Close() }
     Stop-App $proc
     if ($hadIni) { Copy-Item $backup $ini -Force; Remove-Item $backup -ErrorAction SilentlyContinue }
