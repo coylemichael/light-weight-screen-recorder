@@ -1,10 +1,11 @@
 @echo off
 REM Ultra Lightweight Screen Recorder - Build Script
-REM Usage: build.bat [debug|release|analyze]
+REM Usage: build.bat [debug|release|analyze|test]
 REM   build.bat         - Release build (optimized)
 REM   build.bat debug   - Debug build (symbols, no optimization)
 REM   build.bat release - Release build (explicit)
 REM   build.bat analyze - Static analysis build (requires VS Enterprise or additional tools)
+REM   build.bat test    - Compile and run the CPU test exe
 
 setlocal enabledelayedexpansion
 
@@ -61,6 +62,8 @@ if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\
 
 REM Create output directory
 if not exist "bin" mkdir bin
+
+if /i "%1"=="test" goto :unit_tests
 
 REM Compile resource file (icon)
 rc.exe /nologo /fo "bin\lwsr.res" "src\lwsr.rc"
@@ -153,3 +156,54 @@ echo   - ESC to cancel selection
 echo.
 
 endlocal
+exit /b 0
+
+:unit_tests
+REM Config_Load and GameProfile_LoadCatalog name lwsr_config.ini from the exe
+REM directory. bin\ already holds the owner's copy, so the exe in bin\ is not
+REM the process that runs. A copy runs from a folder that holds only fixtures.
+echo Building unit tests...
+if not exist "bin\test" mkdir "bin\test"
+cl.exe /nologo /Od /Zi /MDd ^
+    /W4 /WX /wd4201 ^
+    /D "WIN32" /D "_WINDOWS" /D "_CRT_SECURE_NO_WARNINGS" ^
+    /I "src" ^
+    /Fe"bin\lwsr_tests.exe" ^
+    /Fd"bin\lwsr_tests.pdb" ^
+    /Fo"bin\test\\" ^
+    tests\test_main.c src\util.c src\config.c src\markers.c src\game_profile.c src\logger.c ^
+    /link /DEBUG /SUBSYSTEM:CONSOLE ^
+    user32.lib shell32.lib ole32.lib psapi.lib
+if errorlevel 1 (
+    echo Test build failed!
+    endlocal
+    exit /b 1
+)
+
+if exist "bin\lwsr_tests_sandbox" rmdir /s /q "bin\lwsr_tests_sandbox"
+mkdir "bin\lwsr_tests_sandbox"
+mkdir "bin\lwsr_tests_sandbox\games"
+copy /Y "bin\lwsr_tests.exe" "bin\lwsr_tests_sandbox\lwsr_tests.exe" >nul
+if errorlevel 1 (
+    echo Failed to stage the test exe.
+    endlocal
+    exit /b 1
+)
+copy /Y "tests\fixtures\lwsr_config.ini" "bin\lwsr_tests_sandbox\lwsr_config.ini" >nul
+if errorlevel 1 (
+    echo Failed to stage the config fixture.
+    endlocal
+    exit /b 1
+)
+copy /Y "tests\fixtures\games\*.ini" "bin\lwsr_tests_sandbox\games\" >nul
+if errorlevel 1 (
+    echo Failed to stage game-profile fixtures.
+    endlocal
+    exit /b 1
+)
+echo sandbox> "bin\lwsr_tests_sandbox\LWSR_TEST_SANDBOX"
+
+echo Running bin\lwsr_tests_sandbox\lwsr_tests.exe
+"bin\lwsr_tests_sandbox\lwsr_tests.exe"
+set TEST_EXIT=%ERRORLEVEL%
+endlocal & exit /b %TEST_EXIT%
