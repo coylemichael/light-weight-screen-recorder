@@ -498,29 +498,28 @@ static char g_autoClipGameName[64] = {0};  // Foreground process at kill time
 // Set before SaveAsync, cleared on WM_REPLAY_SAVE_COMPLETE / WM_AUTOCLIP_SAVE_COMPLETE.
 static volatile LONG g_replaySaveInFlight = 0;
 
-static BOOL ProcessBaseNameFromPid(DWORD pid, char* out, int outSize)
+static BOOL ProcessBaseNameFromPid(DWORD pid, char* outBuf, int outSize)
 {
-    if (!out || outSize <= 0) return FALSE;
-    out[0] = '\0';
+    outBuf[0] = '\0';
     if (!pid || pid == GetCurrentProcessId()) return FALSE;
-
+    
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) return FALSE;
-
+    
     char exePath[MAX_PATH];
     DWORD pathSize = MAX_PATH;
     BOOL ok = QueryFullProcessImageNameA(hProc, 0, exePath, &pathSize);
     CloseHandle(hProc);
     if (!ok) return FALSE;
-
+    
     char* slash = strrchr(exePath, '\\');
     char* base = slash ? slash + 1 : exePath;
     char* dot = strrchr(base, '.');
     int len = dot ? (int)(dot - base) : (int)strlen(base);
     if (len <= 0 || len >= outSize) return FALSE;
-
-    memcpy(out, base, (size_t)len);
-    out[len] = '\0';
+    
+    memcpy(outBuf, base, len);
+    outBuf[len] = '\0';
     return TRUE;
 }
 
@@ -705,7 +704,7 @@ static void UpdateTimerDisplay(void) {
 
 BOOL Overlay_Create(HINSTANCE hInstance) {
     if (!hInstance) return FALSE;
-
+    
     g_taskbarCreatedMsg = RegisterWindowMessageA("TaskbarCreated");
     g_windows.hInstance = hInstance;
     Recording_Init(&g_recording);
@@ -1359,13 +1358,15 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
         
         case WM_KEYDOWN:
+            // Check for configurable cancel key
             if (wParam == (WPARAM)g_config.cancelKey) {
                 HandleOverlayCancel();
             } else if (wParam == VK_RETURN && g_selection.state == SEL_COMPLETE) {
+                // Enter key starts recording
                 Overlay_StartRecording();
             }
             return 0;
-
+            
         case WM_CLOSE:
             HandleOverlayCancel();
             return 0;
@@ -2350,9 +2351,10 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_EXIT, "Exit");
                 
                 SetForegroundWindow(hwnd);
-                int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY,
+                int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, 
                                          pt.x, pt.y, 0, hwnd, NULL);
                 DestroyMenu(hMenu);
+                
                 if (cmd != 0) {
                     PostMessage(hwnd, WM_COMMAND, (WPARAM)cmd, 0);
                 }

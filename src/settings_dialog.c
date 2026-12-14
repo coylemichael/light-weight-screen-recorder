@@ -482,6 +482,7 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
     SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
     AddToSection(ctl, s_generalControls, &s_generalControlCount);
     
+    /* Calculate time from seconds */
     int totalSecs = g_config.maxRecordingSeconds;
     if (totalSecs < 0) totalSecs = 0;
     int hours = totalSecs / 3600;

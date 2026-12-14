@@ -38,7 +38,7 @@ BOOL TrayIcon_Add(HWND controlWnd) {
     g_iconData.uID = 1;
     g_iconData.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_iconData.uCallbackMessage = WM_TRAYICON;
-
+    
     if (!g_trayHIcon) {
         g_trayHIcon = LoadTrayIconFromResource();
         g_iconSource = g_trayHIcon ? TRAY_ICON_SOURCE_RESOURCE : TRAY_ICON_SOURCE_STOCK;
