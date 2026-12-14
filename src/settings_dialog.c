@@ -1744,29 +1744,18 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 
                 int oldKey = g_config.replaySaveKey;
-                BOOL replayHotkeyActive = g_config.replayEnabled;
 
-                if (replayHotkeyActive) {
-                    Logger_Log("Unregistering old hotkey (key change)\n");
-                    UnregisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE);
-                }
-
-                BOOL accepted = TRUE;
-                if (replayHotkeyActive) {
-                    BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, vk);
-                    Logger_Log("RegisterHotKey (key change): %s (key=0x%02X)\n", ok ? "OK" : "FAILED", vk);
-                    if (!ok) {
-                        DWORD err = GetLastError();
-                        Logger_Log("RegisterHotKey replay key failed (GetLastError=%lu); keeping old key=0x%02X\n", err, oldKey);
-                        BOOL restored = RegisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE, 0, oldKey);
-                        Logger_Log("RegisterHotKey replay restore: %s (key=0x%02X)\n", restored ? "OK" : "FAILED", oldKey);
-                        MessageBeep(MB_ICONWARNING);
-                        accepted = FALSE;
+                /* WM_SYNC_REPLAY_HOTKEY releases the previous key, then
+                 * registers this one only while replay is buffering. */
+                g_config.replaySaveKey = vk;
+                if (!g_controlWnd || !SendMessage(g_controlWnd, WM_SYNC_REPLAY_HOTKEY, 0, 0)) {
+                    Logger_Log("RegisterHotKey replay key failed; keeping old key=0x%02X\n", oldKey);
+                    g_config.replaySaveKey = oldKey;
+                    if (g_controlWnd) {
+                        SendMessage(g_controlWnd, WM_SYNC_REPLAY_HOTKEY, 0, 0);
                     }
-                }
-
-                if (accepted) {
-                    g_config.replaySaveKey = vk;
+                    MessageBeep(MB_ICONWARNING);
+                } else {
                     Logger_Log("Hotkey changed to VK=0x%02X\n", vk);
                 }
                 
