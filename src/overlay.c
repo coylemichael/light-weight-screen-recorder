@@ -1620,23 +1620,21 @@ static void DrawRecordingPanel(LPDRAWITEMSTRUCT dis, const char* timerText) {
 }
 
 static void OpenClipsFolder(HWND hwnd) {
+    char message[MAX_PATH + 64];
     INT_PTR launched;
-    if (!g_config.savePath[0]) {
-        Logger_Log("Open clips folder: save path is empty\n");
+    if (!Util_CreateDirectoryTree(g_config.savePath)) {
+        Logger_Log("Open clips folder: could not create '%s' err=%lu\n",
+                   g_config.savePath, GetLastError());
+        snprintf(message, sizeof(message), "Could not create the clips folder:\n%s", g_config.savePath);
+        MessageBoxA(hwnd, message, "Open clips folder", MB_OK | MB_ICONWARNING);
         return;
-    }
-    if (!CreateDirectoryA(g_config.savePath, NULL)) {
-        DWORD err = GetLastError();
-        if (err != ERROR_ALREADY_EXISTS) {
-            Logger_Log("Open clips folder: CreateDirectoryA('%s') failed err=%lu\n",
-                       g_config.savePath, err);
-            return;
-        }
     }
     launched = (INT_PTR)ShellExecuteA(hwnd, "open", g_config.savePath, NULL, NULL, SW_SHOWNORMAL);
     if (launched <= 32) {
         Logger_Log("Open clips folder: ShellExecuteA('%s') failed code=%ld\n",
                    g_config.savePath, (long)launched);
+        snprintf(message, sizeof(message), "Could not open the clips folder:\n%s", g_config.savePath);
+        MessageBoxA(hwnd, message, "Open clips folder", MB_OK | MB_ICONWARNING);
     }
 }
 

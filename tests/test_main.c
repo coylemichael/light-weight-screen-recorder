@@ -313,6 +313,40 @@ static void test_profiles(const char* exeDir) {
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
 }
 
+static void test_create_directory_tree(void) {
+    char root[MAX_PATH];
+    char deep[MAX_PATH];
+    char file[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, root);
+    HANDLE h;
+
+    EXPECT(n > 0 && n < MAX_PATH);
+    snprintf(root + n, MAX_PATH - n, "lwsr-tests-%lu", GetCurrentProcessId());
+    snprintf(deep, sizeof(deep), "%s\\a\\b\\c", root);
+    snprintf(file, sizeof(file), "%s\\a\\file.txt", root);
+
+    EXPECT(GetFileAttributesA(root) == INVALID_FILE_ATTRIBUTES);
+    EXPECT(Util_CreateDirectoryTree(deep));
+    EXPECT(GetFileAttributesA(deep) != INVALID_FILE_ATTRIBUTES &&
+           (GetFileAttributesA(deep) & FILE_ATTRIBUTE_DIRECTORY));
+    EXPECT(Util_CreateDirectoryTree(deep));
+
+    h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    EXPECT(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    EXPECT(!Util_CreateDirectoryTree(file));
+    EXPECT(!Util_CreateDirectoryTree(""));
+
+    DeleteFileA(file);
+    RemoveDirectoryA(deep);
+    snprintf(deep, sizeof(deep), "%s\\a\\b", root);
+    RemoveDirectoryA(deep);
+    snprintf(deep, sizeof(deep), "%s\\a", root);
+    RemoveDirectoryA(deep);
+    RemoveDirectoryA(root);
+    EXPECT(GetFileAttributesA(root) == INVALID_FILE_ATTRIBUTES);
+}
+
 typedef struct {
     const char* name;
     ClipWindow wins[4];
@@ -382,6 +416,7 @@ int main(void) {
     test_markers();
     test_profiles(exeDir);
     test_clip_pick();
+    test_create_directory_tree();
     printf("ran %d, failed %d\n", g_ran, g_failed);
     return g_failed ? 1 : 0;
 }

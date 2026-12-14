@@ -52,6 +52,9 @@ int Util_Utf8ToWide(const char* utf8, WCHAR* wide, int maxLen);
 // of bug — always use this helper instead of inlining the math.
 LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGER freq);
 
+// Create a folder and every missing parent. TRUE when the folder exists after.
+BOOL Util_CreateDirectoryTree(const char* path);
+
 // Facts about one top-level window, gathered for clip naming.
 #define CLIP_WIN_VISIBLE    0x01u
 #define CLIP_WIN_FOREGROUND 0x02u

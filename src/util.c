@@ -11,6 +11,7 @@
 #include "util.h"
 #include "config.h"      // For Config_GetFormatExtension()
 #include "constants.h"   // For MAX_BITRATE_BPS
+#include <shlobj.h>       // For SHCreateDirectoryExA()
 #include <time.h>        // For time(), localtime(), strftime()
 #include <stdio.h>       // For snprintf()
 
@@ -174,6 +175,14 @@ LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGE
     LONGLONG seconds   = delta / freq.QuadPart;
     LONGLONG remainder = delta - seconds * freq.QuadPart;
     return seconds * 10000000LL + (remainder * 10000000LL) / freq.QuadPart;
+}
+
+BOOL Util_CreateDirectoryTree(const char* path) {
+    DWORD attrs;
+    if (!path || !path[0]) return FALSE;
+    SHCreateDirectoryExA(NULL, path, NULL);
+    attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 static BOOL ClipWindowCanName(const ClipWindow* win, const RECT* crop, DWORD ownProcessId) {
