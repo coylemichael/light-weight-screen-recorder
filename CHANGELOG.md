@@ -6,6 +6,8 @@ Each entry: `**Title** — short description.`
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-14
+
 ### Added
 - **Project Drift workflow skill for Copilot** — Added `.github/skills/lwsr-drift-workflow/` with bundled handoff, plan, and codebase-research workflow references. `.github/copilot-instructions.md` now routes handoff / next-context-window / drift research requests to the skill-local references, so the old `docs/drift/` folder is no longer required.
 - **Auto-clip live detection overlay** — When *Show detection regions* is enabled in the Auto-Clip settings tab, the region overlay now also draws the live best-NCC-match rect on a 200 ms timer: **red** for scores ≥ 0.80 (would fire a save), **orange** for 0.50–0.80 (near miss). Score rendered as a `%.2f` label below the rect. New public `KillFeedSampler_GetLastMatch` in `src/kill_feed_sampler.h` exposes the published last-match state in monitor-overlay coordinates; `TemplateMatchMultiScale` extended to also out-param the matched scale's pixel dimensions; publish path in `ScanWorkerProc` guarded by a module-static `SRWLOCK`. Stale matches (> 3× scan interval) are suppressed.
