@@ -463,50 +463,65 @@ static char g_autoClipGameName[64] = {0};  // Foreground process at kill time
 // Set before SaveAsync, cleared on WM_REPLAY_SAVE_COMPLETE / WM_AUTOCLIP_SAVE_COMPLETE.
 static volatile LONG g_replaySaveInFlight = 0;
 
-/*
- * Get the foreground window's process name (without .exe extension).
- * Writes to outBuf. Returns TRUE if a name was found.
- */
-static BOOL GetForegroundGameName(char* outBuf, int outSize)
+static BOOL IsOverlayOrToolWindow(HWND hwnd)
 {
-    outBuf[0] = '\0';
-    HWND fgWnd = GetForegroundWindow();
-    if (!fgWnd) return FALSE;
-    
+    LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return TRUE;
+    if ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT)) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
+    return FALSE;
+}
+
+static BOOL WindowCenterOnRect(HWND hwnd, const RECT* rect)
+{
+    RECT wr;
+    if (!rect || !GetWindowRect(hwnd, &wr) || IsRectEmpty(&wr)) return FALSE;
+    POINT center = { (wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2 };
+    return PtInRect(rect, center);
+}
+
+static BOOL WindowProcessBaseName(HWND hwnd, char* out, int outSize)
+{
+    if (!out || outSize <= 0) return FALSE;
+    out[0] = '\0';
+    if (!hwnd) return FALSE;
+
     DWORD pid = 0;
-    GetWindowThreadProcessId(fgWnd, &pid);
-    if (!pid) return FALSE;
-    
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return FALSE;
+
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) return FALSE;
-    
+
     char exePath[MAX_PATH];
     DWORD pathSize = MAX_PATH;
     BOOL ok = QueryFullProcessImageNameA(hProc, 0, exePath, &pathSize);
     CloseHandle(hProc);
     if (!ok) return FALSE;
-    
+
     char* slash = strrchr(exePath, '\\');
     char* base = slash ? slash + 1 : exePath;
     char* dot = strrchr(base, '.');
     int len = dot ? (int)(dot - base) : (int)strlen(base);
     if (len <= 0 || len >= outSize) return FALSE;
-    
-    memcpy(outBuf, base, len);
-    outBuf[len] = '\0';
+
+    memcpy(out, base, (size_t)len);
+    out[len] = '\0';
     return TRUE;
 }
 
-/*
- * Find the topmost visible window whose center sits on the given monitor.
- * EnumWindows iterates in Z-order top-to-bottom, so the first match is the
- * frontmost. Skips tool windows, hidden windows, minimized windows, and
- * windows with no title (overlays, etc.).
- *
- * Used by ResolveClipGameName to figure out what was actually visible on
- * the replay buffer's capture monitor — which is what the buffered frames
- * actually contain.
- */
+static BOOL IsClipCandidate(HWND hwnd, const RECT* monRect)
+{
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return FALSE;
+    if (GetWindowTextLengthW(hwnd) == 0) return FALSE;
+    if (IsOverlayOrToolWindow(hwnd)) return FALSE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return FALSE;
+    if (monRect && !WindowCenterOnRect(hwnd, monRect)) return FALSE;
+    return TRUE;
+}
+
 typedef struct {
     RECT monRect;
     HWND foundHwnd;
@@ -515,70 +530,11 @@ typedef struct {
 static BOOL CALLBACK FindTopWindow_Callback(HWND hwnd, LPARAM lParam)
 {
     TopWindowFinder_* f = (TopWindowFinder_*)lParam;
-
-    if (!IsWindowVisible(hwnd)) return TRUE;
-    if (IsIconic(hwnd)) return TRUE;
-    if (GetWindowTextLengthW(hwnd) == 0) return TRUE;
-
-    RECT wr;
-    if (!GetWindowRect(hwnd, &wr)) return TRUE;
-    if (IsRectEmpty(&wr)) return TRUE;
-
-    POINT center = { (wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2 };
-    if (!PtInRect(&f->monRect, center)) return TRUE;
-
+    if (!IsClipCandidate(hwnd, &f->monRect)) return TRUE;
     f->foundHwnd = hwnd;
-    return FALSE;  /* stop — topmost found */
+    return FALSE;
 }
 
-static BOOL FindTopWindowProcessOnMonitor(const RECT* monRect, char* outProc, int outProcSize)
-{
-    if (outProc && outProcSize > 0) outProc[0] = '\0';
-    if (!monRect) return FALSE;
-
-    TopWindowFinder_ finder = { *monRect, NULL };
-    EnumWindows(FindTopWindow_Callback, (LPARAM)&finder);
-    if (!finder.foundHwnd) return FALSE;
-
-    DWORD pid = 0;
-    GetWindowThreadProcessId(finder.foundHwnd, &pid);
-    if (!pid) return FALSE;
-
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return FALSE;
-
-    char exePath[MAX_PATH];
-    DWORD pathSize = MAX_PATH;
-    BOOL ok = QueryFullProcessImageNameA(hProc, 0, exePath, &pathSize);
-    CloseHandle(hProc);
-    if (!ok) return FALSE;
-
-    char* slash = strrchr(exePath, '\\');
-    char* base = slash ? slash + 1 : exePath;
-    char* dot = strrchr(base, '.');
-    int len = dot ? (int)(dot - base) : (int)strlen(base);
-    if (len <= 0 || len >= outProcSize) return FALSE;
-
-    memcpy(outProc, base, len);
-    outProc[len] = '\0';
-    return TRUE;
-}
-
-/*
- * Resolve the game name for a manual replay clip.
- *
- * The replay buffer captures a fixed monitor — it does not follow specific
- * windows. So the tag must reflect what was visible on THAT monitor, not
- * whichever process happens to be in the global foreground (which may be on
- * a different monitor) and not just any profile game that happens to be
- * running (which may not be visible).
- *
- * Strategy: find the topmost visible window on the buffer's capture monitor
- * (a good proxy for what the buffered frames actually show). If that
- * window's process is a catalog profile, use the profile's display name;
- * otherwise use the raw process basename. Falls back to the global
- * foreground only when the buffer's monitor can't be resolved.
- */
 static void ResolveClipGameName(char* outBuf, int outSize)
 {
     outBuf[0] = '\0';
@@ -586,40 +542,47 @@ static void ResolveClipGameName(char* outBuf, int outSize)
     int bufMonIdx = g_replayBuffer.monitorIndex;
     RECT bufMonRect = {0};
     BOOL haveBufMon = Capture_GetMonitorBoundsByIndex(bufMonIdx, &bufMonRect);
+    const RECT* mon = haveBufMon ? &bufMonRect : NULL;
 
-    if (!haveBufMon) {
-        /* Buffer monitor unresolvable — fall back to legacy foreground tag. */
-        GetForegroundGameName(outBuf, outSize);
-        Logger_Log("Manual clip tag: '%s' (fallback: buffer monitor idx=%d unresolved)\n",
-                   outBuf[0] ? outBuf : "<none>", bufMonIdx);
-        return;
-    }
-
-    char topProc[64] = {0};
-    BOOL gotTop = FindTopWindowProcessOnMonitor(&bufMonRect, topProc, sizeof(topProc));
-
-    /* Diagnostic context — log foreground vs. buffer-monitor top so post-hoc
-     * analysis of a mislabeled or empty-tag clip can find the disagreement. */
+    HWND fg = GetForegroundWindow();
     char fgBase[64] = {0};
-    BOOL gotFg = GetForegroundGameName(fgBase, sizeof(fgBase));
-    Logger_Log("Manual clip resolve: buffer_monitor=%d foreground='%s' buffer_monitor_top='%s'\n",
-               bufMonIdx,
-               gotFg ? fgBase : "<none>",
-               gotTop ? topProc : "<none>");
+    WindowProcessBaseName(fg, fgBase, sizeof(fgBase));
 
-    if (!gotTop) {
-        Logger_Log("Manual clip tag: <none> (no visible window on buffer monitor %d)\n", bufMonIdx);
+    const char* source = "none";
+    char chosenBase[64] = {0};
+
+    if (haveBufMon && IsClipCandidate(fg, mon) &&
+        WindowProcessBaseName(fg, chosenBase, sizeof(chosenBase))) {
+        source = "foreground";
+    } else if (haveBufMon) {
+        TopWindowFinder_ finder = { bufMonRect, NULL };
+        EnumWindows(FindTopWindow_Callback, (LPARAM)&finder);
+        if (finder.foundHwnd &&
+            WindowProcessBaseName(finder.foundHwnd, chosenBase, sizeof(chosenBase))) {
+            source = "visible-window";
+        }
+    } else if (fg && !IsOverlayOrToolWindow(fg) &&
+               WindowProcessBaseName(fg, chosenBase, sizeof(chosenBase))) {
+        source = "foreground-unresolved-monitor";
+    }
+
+    Logger_Log("Manual clip resolve: buffer_monitor=%d foreground='%s' chosen='%s' source=%s\n",
+               bufMonIdx,
+               fgBase[0] ? fgBase : "<none>",
+               chosenBase[0] ? chosenBase : "<none>",
+               source);
+
+    if (!chosenBase[0]) {
+        Logger_Log("Manual clip tag: <none>\n");
         return;
     }
 
-    /* Prefer profile display name when the top window's process is a known game. */
-    GameProfile* p = GameProfile_FindByExe(topProc);
-    const char* tag = p ? p->displayName : topProc;
+    GameProfile* profile = GameProfile_FindByExe(chosenBase);
+    const char* tag = profile ? profile->displayName : chosenBase;
     strncpy(outBuf, tag, outSize - 1);
     outBuf[outSize - 1] = '\0';
-
-    Logger_Log("Manual clip tag: '%s' (top window on buffer monitor %d%s)\n",
-               outBuf, bufMonIdx, p ? ", profile match" : "");
+    Logger_Log("Manual clip tag: '%s' (%s on buffer monitor %d%s)\n",
+               outBuf, source, bufMonIdx, profile ? ", profile match" : "");
 }
 
 /*
