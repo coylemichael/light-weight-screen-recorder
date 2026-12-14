@@ -25,8 +25,8 @@ typedef enum {
 #define NOTICE_TEXT_AUTOCLIP_FAILED  "Auto-clip save failed"
 #define NOTICE_TEXT_AUTOCLIP_DROPPED "Auto-clip dropped."
 #define NOTICE_TEXT_MARKER           "Marker added"
-#define NOTICE_SAVED_FMT             "Saved %s (%d s)"
-#define NOTICE_AUTOCLIP_SAVED_FMT    "Auto-clip saved %s (%d s)"
+#define NOTICE_SAVED_FMT             "Saved %d s  %s"
+#define NOTICE_AUTOCLIP_SAVED_FMT    "Auto-clip saved %d s  %s"
 
 /* UI thread only. A new call replaces the current notice. */
 void Notice_Show(NoticeKind kind, const char* text);

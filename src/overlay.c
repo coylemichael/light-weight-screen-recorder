@@ -677,7 +677,7 @@ static void ShowClipSavedNotice(const char* fmt, const char* path, LPARAM clipMs
         name = (slash && slash[1]) ? slash + 1 : path;
     }
     secs = (int)(((ULONGLONG)clipMsParam + 500) / 1000);
-    snprintf(line, sizeof(line), fmt, name, secs);
+    snprintf(line, sizeof(line), fmt, secs, name);
     Notice_Show(NOTICE_SUCCESS, line);
 }
 
