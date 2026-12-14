@@ -1,4 +1,4 @@
-﻿<#
+﻿﻿<#
 Drives lwsr.exe through the replay cases and reports PASS or FAIL.
 Restores lwsr_config.ini afterwards and saves clips to a temp folder with a non-ASCII name.
 Needs two monitors and NVENC.
@@ -17,6 +17,7 @@ Needs two monitors and NVENC.
   -Scenario Audio           captures the default output device and plays a Windows sound on it; the clip has audio streams as long as the video
   -Scenario Color           shows red, green, blue and gray patches; the clip must reproduce them within 6 levels
 The AutoClip scenarios bind a test profile to whatever process is in the foreground, so they do not take focus.
+Only one script may drive the app at a time; a second one waits on a machine-wide mutex.
 #>
 param(
     [ValidateSet('Startup', 'Primary', 'SettingsSwitch', 'MissingMonitor', 'Renumbered', 'AutoClipRegion', 'AutoClipPrimary', 'RecordingLeak', 'ToggleRace', 'NoAudio', 'Audio', 'Color')]
@@ -104,6 +105,8 @@ function Get-IniValue([string]$text, [string]$key) { [regex]::Match($text, "(?m)
 $Exe = (Resolve-Path $Exe).Path
 $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
+$gate = [Threading.Mutex]::new($false, 'Global\lwsr-app-driver')
+try { if (-not $gate.WaitOne([TimeSpan]::FromMinutes(30))) { throw 'Another script is still driving lwsr.exe.' } } catch [Threading.AbandonedMutexException] { }
 if (Get-Process lwsr -ErrorAction SilentlyContinue) { throw 'lwsr.exe is already running; close it first.' }
 
 $screens = [System.Windows.Forms.Screen]::AllScreens
