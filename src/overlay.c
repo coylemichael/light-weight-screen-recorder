@@ -1349,7 +1349,17 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     UpdateOverlayBitmap();
                     ShowActionToolbar(FALSE);
                 } else {
-                    PostQuitMessage(0);
+                    ActionToolbar_Hide();
+                    ShowWindow(g_overlayWnd, SW_HIDE);
+                    g_selection.state = SEL_NONE;
+                    SetRectEmpty(&g_selection.selectedRect);
+                    InterlockedExchange(&g_isSelecting, FALSE);
+                    g_currentMode = MODE_NONE;
+                    ShowWindow(g_controlWnd, SW_SHOW);
+                    InvalidateRect(GetDlgItem(g_controlWnd, ID_MODE_AREA), NULL, TRUE);
+                    InvalidateRect(GetDlgItem(g_controlWnd, ID_MODE_WINDOW), NULL, TRUE);
+                    InvalidateRect(GetDlgItem(g_controlWnd, ID_MODE_MONITOR), NULL, TRUE);
+                    Logger_Log("Esc cancelled capture selection\n");
                 }
             } else if (wParam == VK_RETURN && g_selection.state == SEL_COMPLETE) {
                 // Enter key starts recording
