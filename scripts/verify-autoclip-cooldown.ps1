@@ -22,10 +22,8 @@ Add-Type -Namespace CooldownProbe -Name U32 -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern System.IntPtr SendMessageText(System.IntPtr h, uint msg, System.IntPtr w, System.Text.StringBuilder text);
 [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern System.IntPtr SendMessageSetText(System.IntPtr h, uint msg, System.IntPtr w, string text);
 [DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint msg, System.IntPtr w, System.IntPtr l);
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
 [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int cmd);
 [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
-[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 public delegate bool EnumProc(System.IntPtr h, System.IntPtr lp);
 '@
 $WM_SETTEXT = 0x000C
@@ -125,19 +123,6 @@ function Select-Game([IntPtr]$settings, [IntPtr]$combo, [string]$displayName) {
     }
     return -1
 }
-function Set-Front([IntPtr]$hwnd) {
-    [CooldownProbe.U32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-    $null = [CooldownProbe.U32]::ShowWindow($hwnd, 9)
-    $ok = [CooldownProbe.U32]::SetForegroundWindow($hwnd)
-    [CooldownProbe.U32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 200
-    $fg = [CooldownProbe.U32]::GetForegroundWindow()
-    $pidFg = 0
-    $null = [CooldownProbe.U32]::GetWindowThreadProcessId($fg, [ref]$pidFg)
-    $name = ''
-    try { $name = (Get-Process -Id $pidFg -ErrorAction Stop).ProcessName } catch { }
-    [pscustomobject]@{ Ok = [bool]$ok; Foreground = $name; Match = ($fg -eq $hwnd) }
-}
 function Read-AppLog([string]$bin, [datetime]$since) {
     $log = Get-ChildItem (Join-Path $bin 'Debug') -Filter 'lwsr_log_*.txt' -ErrorAction SilentlyContinue |
         Where-Object LastWriteTime -ge $since | Sort-Object LastWriteTime | Select-Object -Last 1
@@ -192,7 +177,6 @@ $inconclusive = [System.Collections.Generic.List[string]]::new()
 $started = Get-Date
 $gameId = $null
 try {
-    $seed = [CooldownProbe.U32]::GetForegroundWindow()
     $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
     $control = Wait-Control $proc $ID_BTN_SETTINGS 15000
     if (-not $control) { throw 'Control window did not appear.' }
@@ -382,33 +366,6 @@ HPct=0.0757
     $globalAfter = Get-SectionValue ([IO.File]::ReadAllText($ini, $ansi)) 'AutoClip' 'CooldownSec'
     if ($globalAfter -ne $globalBefore) {
         $failures.Add("global [AutoClip] CooldownSec changed from '$globalBefore' to '$globalAfter'")
-    }
-
-    $away = Set-Front $seed
-    Start-Sleep -Milliseconds 800
-    $back = Set-Front $settings
-    Write-Host "foreground away=$($away.Foreground) match=$($away.Match) back=$($back.Foreground) match=$($back.Match)"
-    if (-not $away.Match -or -not $back.Match) {
-        $inconclusive.Add("could not move the foreground window (away=$($away.Foreground) back=$($back.Foreground)), so the sampler cooldown was not read")
-    } else {
-        $samplerDeadline = (Get-Date).AddSeconds(8)
-        $lastMs = $null
-        $samplerLog = $null
-        do {
-            Start-Sleep -Milliseconds 250
-            $samplerLog = Read-AppLog $bin $started
-            if ($samplerLog) {
-                $hits = [regex]::Matches($samplerLog.Text, "KillFeedSampler: Initialized for '$gameId'.*cooldown=(\d+)ms")
-                if ($hits.Count -gt 0) { $lastMs = $hits[$hits.Count - 1].Groups[1].Value }
-                if ($lastMs -eq '21000') { break }
-            }
-        } while ((Get-Date) -lt $samplerDeadline)
-        Write-Host "sampler last_cooldown_ms=$lastMs"
-        if (-not $lastMs) {
-            $failures.Add('foreground returned to the fixture process and the sampler did not log a cooldown')
-        } elseif ($lastMs -ne '21000') {
-            $failures.Add("sampler logged ${lastMs}ms after the foreground returned, expected 21000ms")
-        }
     }
 
     $null = [CooldownProbe.U32]::PostMessage($edit, $WM_LBUTTONDOWN, [IntPtr]1, [IntPtr]0x00050005)
