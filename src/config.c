@@ -70,6 +70,8 @@ void Config_Load(AppConfig* config) {
     config->replayMonitorIndex = 0;  // Primary monitor
     config->replayMonitorId[0] = '\0';
     config->replaySaveKey = VK_F9;  // F9 to save replay
+    config->replayShortSaveKey = VK_F7;
+    config->replayShortClipSeconds = SHORT_CLIP_DEFAULT_SECS;
     
     // Default replay area (will be centered on screen when first used)
     config->replayAreaRect.left = 0;
@@ -98,6 +100,7 @@ void Config_Load(AppConfig* config) {
     config->autoClipEnabled = FALSE;
     config->autoClipShowRegions = FALSE;
     config->autoClipDelaySec = 10;
+    config->autoClipBeforeSec = 0;
     
     // Default save path to Videos folder.
     // Note: SHGetFolderPathA is deprecated since Vista in favor of SHGetKnownFolderPath
@@ -148,6 +151,10 @@ void Config_Load(AppConfig* config) {
             config->replayMonitorId, sizeof(config->replayMonitorId), configPath);
         config->replaySaveKey = GetPrivateProfileIntA(
             "ReplayBuffer", "SaveKey", VK_F9, configPath);
+        config->replayShortSaveKey = GetPrivateProfileIntA(
+            "ReplayBuffer", "ShortSaveKey", VK_F7, configPath);
+        config->replayShortClipSeconds = GetPrivateProfileIntA(
+            "ReplayBuffer", "ShortClipSeconds", SHORT_CLIP_DEFAULT_SECS, configPath);
         config->replayAreaRect.left = GetPrivateProfileIntA(
             "ReplayBuffer", "AreaLeft", 200, configPath);
         config->replayAreaRect.top = GetPrivateProfileIntA(
@@ -187,6 +194,8 @@ void Config_Load(AppConfig* config) {
             "AutoClip", "Enabled", FALSE, configPath);
         config->autoClipDelaySec = GetPrivateProfileIntA(
             "AutoClip", "DelaySec", 10, configPath);
+        config->autoClipBeforeSec = GetPrivateProfileIntA(
+            "AutoClip", "BeforeSec", 0, configPath);
         
         GetPrivateProfileStringA("Recording", "SavePath", config->savePath,
             config->savePath, MAX_PATH, configPath);
@@ -239,6 +248,14 @@ void Config_Load(AppConfig* config) {
             config->autoClipDelaySec = AUTOCLIP_DELAY_MIN_SEC;
         if (config->autoClipDelaySec > AUTOCLIP_DELAY_MAX_SEC)
             config->autoClipDelaySec = AUTOCLIP_DELAY_MAX_SEC;
+        if (config->autoClipBeforeSec < AUTOCLIP_BEFORE_MIN_SEC)
+            config->autoClipBeforeSec = AUTOCLIP_BEFORE_MIN_SEC;
+        if (config->autoClipBeforeSec > AUTOCLIP_BEFORE_MAX_SEC)
+            config->autoClipBeforeSec = AUTOCLIP_BEFORE_MAX_SEC;
+        if (config->replayShortClipSeconds < SHORT_CLIP_MIN_SECS)
+            config->replayShortClipSeconds = SHORT_CLIP_MIN_SECS;
+        if (config->replayShortClipSeconds > SHORT_CLIP_MAX_SECS)
+            config->replayShortClipSeconds = SHORT_CLIP_MAX_SECS;
 
         // Hotkey virtual-key codes: valid VK range is 0x01..0xFE (0 = none/disabled).
         // Out-of-range values would silently fail RegisterHotKey later; reset to defaults.
@@ -248,6 +265,11 @@ void Config_Load(AppConfig* config) {
             config->replaySaveKey = VK_F9;
         if (config->markerKey < 0 || config->markerKey > 0xFE)
             config->markerKey = VK_F6;
+        if (config->replayShortSaveKey < 0 || config->replayShortSaveKey > 0xFE)
+            config->replayShortSaveKey = VK_F7;
+        if (config->replayShortSaveKey == config->replaySaveKey ||
+            config->replayShortSaveKey == config->markerKey)
+            config->replayShortSaveKey = 0;
 
         if (config->replayMonitorIndex < 0)
             config->replayMonitorIndex = 0;
@@ -334,6 +356,10 @@ void Config_Save(const AppConfig* config) {
     
     snprintf(buffer, sizeof(buffer), "%d", config->replaySaveKey);
     WritePrivateProfileStringA("ReplayBuffer", "SaveKey", buffer, configPath);
+    snprintf(buffer, sizeof(buffer), "%d", config->replayShortSaveKey);
+    WritePrivateProfileStringA("ReplayBuffer", "ShortSaveKey", buffer, configPath);
+    snprintf(buffer, sizeof(buffer), "%d", config->replayShortClipSeconds);
+    WritePrivateProfileStringA("ReplayBuffer", "ShortClipSeconds", buffer, configPath);
     
     snprintf(buffer, sizeof(buffer), "%ld", config->replayAreaRect.left);
     WritePrivateProfileStringA("ReplayBuffer", "AreaLeft", buffer, configPath);
@@ -377,6 +403,8 @@ void Config_Save(const AppConfig* config) {
     WritePrivateProfileStringA("AutoClip", "Enabled", buffer, configPath);
     snprintf(buffer, sizeof(buffer), "%d", config->autoClipDelaySec);
     WritePrivateProfileStringA("AutoClip", "DelaySec", buffer, configPath);
+    snprintf(buffer, sizeof(buffer), "%d", config->autoClipBeforeSec);
+    WritePrivateProfileStringA("AutoClip", "BeforeSec", buffer, configPath);
     
     WritePrivateProfileStringA("Recording", "SavePath", config->savePath, configPath);
     

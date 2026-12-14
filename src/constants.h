@@ -113,6 +113,7 @@ void Logger_Log(const char* fmt, ...);
  */
 #define HOTKEY_REPLAY_SAVE          1
 #define HOTKEY_MARKER               2
+#define HOTKEY_REPLAY_SHORT_SAVE    3
 
 /* ============================================================================
  * PIXEL FORMAT SIZES
@@ -283,6 +284,11 @@ void Logger_Log(const char* fmt, ...);
 #define REPLAY_DURATION_MAX_SECS    1200
 #define REPLAY_DURATION_DEFAULT     15
 
+/* Length of a save made with the short-clip key. */
+#define SHORT_CLIP_MIN_SECS         5
+#define SHORT_CLIP_MAX_SECS         600
+#define SHORT_CLIP_DEFAULT_SECS     30
+
 /* ============================================================================
  * TIMEOUT VALUES - Thread Synchronization and Waiting
  * ============================================================================
@@ -424,6 +430,9 @@ void Logger_Log(const char* fmt, ...);
 #define AUTOCLIP_COOLDOWN_MAX_SEC       30
 #define AUTOCLIP_DELAY_MIN_SEC          0
 #define AUTOCLIP_DELAY_MAX_SEC          30
+/* Seconds an auto-clip keeps before the first kill; 0 keeps the whole buffer. */
+#define AUTOCLIP_BEFORE_MIN_SEC         0
+#define AUTOCLIP_BEFORE_MAX_SEC         120
 
 /* ============================================================================
  * FALLBACK FILE PATHS

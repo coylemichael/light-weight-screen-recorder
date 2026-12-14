@@ -172,6 +172,7 @@ cl.exe /nologo /Od /Zi /MDd ^
     /Fd"bin\lwsr_tests.pdb" ^
     /Fo"bin\test\\" ^
     tests\test_main.c src\util.c src\config.c src\markers.c src\game_profile.c src\logger.c ^
+    src\frame_buffer.c src\leak_tracker.c ^
     /link /DEBUG /SUBSYSTEM:CONSOLE ^
     user32.lib shell32.lib ole32.lib psapi.lib
 if errorlevel 1 (

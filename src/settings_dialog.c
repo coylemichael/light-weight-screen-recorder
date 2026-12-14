@@ -64,9 +64,23 @@ static HBRUSH s_editBrush = NULL;
 static HINSTANCE s_hInstance = NULL;
 static HWND* s_externalHandleRef = NULL;  /* For updating caller's reference */
 
-/* Hotkey capture state */
-static BOOL s_waitingForHotkey = FALSE;
-static BOOL s_waitingForMarkerHotkey = FALSE;
+/* A hotkey the user can rebind from a button. The marker key is held all the
+ * time; the save keys are held by the control window while replay buffers. */
+typedef struct {
+    int buttonId;
+    int hotkeyId;
+    int* key;
+    BOOL clearable;     /* Delete or Backspace while capturing sets it to none */
+} HotkeyBinding;
+
+static const HotkeyBinding s_hotkeys[] = {
+    { ID_BTN_REPLAY_HOTKEY, HOTKEY_REPLAY_SAVE,       &g_config.replaySaveKey,      FALSE },
+    { ID_BTN_SHORT_HOTKEY,  HOTKEY_REPLAY_SHORT_SAVE, &g_config.replayShortSaveKey, TRUE  },
+    { ID_BTN_MARKER_HOTKEY, HOTKEY_MARKER,            &g_config.markerKey,          FALSE },
+};
+
+/* The binding waiting for a key press, or NULL. */
+static const HotkeyBinding* s_capturing = NULL;
 
 /* Tab state */
 static SettingsTab s_currentTab = SETTINGS_TAB_GENERAL;
@@ -101,6 +115,49 @@ static void UpdateRegionOverlayBitmap(void);
 /* ============================================================================
  * HELPER FUNCTIONS
  * ============================================================================ */
+
+static const HotkeyBinding* FindHotkeyBinding(int buttonId) {
+    for (int i = 0; i < (int)ARRAYSIZE(s_hotkeys); i++) {
+        if (s_hotkeys[i].buttonId == buttonId) return &s_hotkeys[i];
+    }
+    return NULL;
+}
+
+/* Binds vk (0 = none) and registers it, or keeps the old key and returns FALSE
+ * when another hotkey uses vk or registration fails. */
+static BOOL ApplyHotkey(const HotkeyBinding* binding, int vk) {
+    int oldKey = *binding->key;
+    BOOL ok;
+
+    for (int i = 0; i < (int)ARRAYSIZE(s_hotkeys); i++) {
+        if (&s_hotkeys[i] != binding && vk != 0 && *s_hotkeys[i].key == vk) {
+            Logger_Log("Hotkey 0x%02X is already bound to hotkey %d; keeping old key=0x%02X\n",
+                       vk, s_hotkeys[i].hotkeyId, oldKey);
+            return FALSE;
+        }
+    }
+
+    *binding->key = vk;
+    if (binding->hotkeyId == HOTKEY_MARKER) {
+        UnregisterHotKey(g_controlWnd, HOTKEY_MARKER);
+        ok = RegisterHotKey(g_controlWnd, HOTKEY_MARKER, 0, vk);
+        if (!ok) {
+            Logger_Log("RegisterHotKey marker key failed (GetLastError=%lu)\n", GetLastError());
+            *binding->key = oldKey;
+            RegisterHotKey(g_controlWnd, HOTKEY_MARKER, 0, oldKey);
+        }
+    } else {
+        /* WM_SYNC_REPLAY_HOTKEY releases the previous key, then registers
+         * this one only while replay is buffering. */
+        ok = g_controlWnd && SendMessage(g_controlWnd, WM_SYNC_REPLAY_HOTKEY, (WPARAM)binding->hotkeyId, 0);
+        if (!ok) {
+            *binding->key = oldKey;
+            if (g_controlWnd) SendMessage(g_controlWnd, WM_SYNC_REPLAY_HOTKEY, 0, 0);
+        }
+    }
+    Logger_Log("Hotkey %s VK=0x%02X (hotkey %d)\n", ok ? "changed to" : "kept", *binding->key, binding->hotkeyId);
+    return ok;
+}
 
 /**
  * Convert a virtual key code to a human-readable key name.
@@ -182,6 +239,16 @@ static void GetKeyNameFromVK(int vk, char* buffer, int bufSize) {
     
     // Last resort: show hex code
     snprintf(buffer, bufSize, "Key 0x%02X", vk);
+}
+
+static void ShowHotkey(HWND hwnd, const HotkeyBinding* binding) {
+    char keyName[64];
+    if (*binding->key == 0) {
+        strncpy(keyName, "None", sizeof(keyName));
+    } else {
+        GetKeyNameFromVK(*binding->key, keyName, sizeof(keyName));
+    }
+    SetWindowTextA(GetDlgItem(hwnd, binding->buttonId), keyName);
 }
 
 /**
@@ -772,8 +839,41 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
     }
     layout->y += layout->rowH;
     
+    /* Before kill */
+    ctl = CreateWindowW(L"STATIC", L"Before kill (sec)",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    {
+        char bfBuf[16];
+        snprintf(bfBuf, sizeof(bfBuf), "%d", g_config.autoClipBeforeSec);
+        ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | ES_NUMBER | ES_CENTER,
+            layout->controlX + 155, layout->y + 2, 40, 20, hwnd, (HMENU)ID_LBL_AUTOCLIP_BEFORE, s_hInstance, NULL);
+        CHECK_CTL(ctl);
+        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
+        SetWindowTextA(ctl, bfBuf);
+        AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    }
+    ctl = CreateWindowW(TRACKBAR_CLASSW, L"",
+        WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
+        layout->controlX, layout->y, 150, 26, hwnd, (HMENU)ID_SLD_AUTOCLIP_BEFORE, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, TBM_SETRANGE, TRUE, MAKELPARAM(AUTOCLIP_BEFORE_MIN_SEC, AUTOCLIP_BEFORE_MAX_SEC));
+    SendMessage(ctl, TBM_SETPOS, TRUE, g_config.autoClipBeforeSec);
+    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    ctl = CreateWindowW(L"STATIC", L"0 = whole buffer",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 200, layout->y, 120, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
+    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    layout->y += layout->rowH;
+    
     /* Save delay label */
-    ctl = CreateWindowW(L"STATIC", L"Save delay (sec)",
+    ctl = CreateWindowW(L"STATIC", L"After kill (sec)",
         WS_CHILD | SS_CENTERIMAGE,
         layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
     CHECK_CTL(ctl);
@@ -1081,6 +1181,41 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
     CHECK_CTL(ctl);
     SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
     AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    layout->y += layout->rowH;
+    
+    ctl = CreateWindowW(L"STATIC", L"Short Clip",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    ctl = CreateWindowExA(0, "BUTTON", "",
+        WS_CHILD | BS_PUSHBUTTON,
+        layout->controlX, layout->y, 100, 24, hwnd, (HMENU)ID_BTN_SHORT_HOTKEY, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    ShowHotkey(hwnd, FindHotkeyBinding(ID_BTN_SHORT_HOTKEY));
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    {
+        char secBuf[16];
+        snprintf(secBuf, sizeof(secBuf), "%d", g_config.replayShortClipSeconds);
+        ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | ES_NUMBER | ES_CENTER,
+            layout->controlX + 110, layout->y + 2, 40, 20, hwnd, (HMENU)ID_EDT_SHORT_CLIP_SECS, s_hInstance, NULL);
+        CHECK_CTL(ctl);
+        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
+        SetWindowTextA(ctl, secBuf);
+        AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    }
+    
+    ctl = CreateWindowW(L"STATIC", L"sec   (Delete while choosing the key clears it)",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 155, layout->y, 280, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
 }
 
 /**
@@ -1331,8 +1466,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case WM_CREATE: {
             s_settingsWnd = hwnd;  /* SwitchToTab below sizes the window, before CreateWindowEx returns */
             s_replayDurationAtOpen = g_config.replayDuration;
-            s_waitingForHotkey = FALSE;
-            s_waitingForMarkerHotkey = FALSE;
+            s_capturing = NULL;
             /* Create fonts (NULL-checked: GDI failures yield NULL handles that
              * silently no-op on WM_SETFONT — log so failures aren't invisible). */
             s_settingsFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1542,8 +1676,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     break;
                     
                 case ID_BTN_REPLAY_HOTKEY:
-                    s_waitingForHotkey = TRUE;
-                    SetWindowTextA(GetDlgItem(hwnd, ID_BTN_REPLAY_HOTKEY), "Press a key...");
+                case ID_BTN_SHORT_HOTKEY:
+                case ID_BTN_MARKER_HOTKEY:
+                    if (s_capturing) ShowHotkey(hwnd, s_capturing);
+                    s_capturing = FindHotkeyBinding(LOWORD(wParam));
+                    SetWindowTextA(GetDlgItem(hwnd, LOWORD(wParam)), "Press a key...");
                     SetFocus(hwnd);
                     break;
                 
@@ -1551,11 +1688,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     Overlay_ResetBarPosition();
                     break;
 
-                case ID_BTN_MARKER_HOTKEY:
-                    s_waitingForMarkerHotkey = TRUE;
-                    SetWindowTextA(GetDlgItem(hwnd, ID_BTN_MARKER_HOTKEY), "Press a key...");
-                    SetFocus(hwnd);
-                    break;
                     
                 case ID_CHK_AUDIO_ENABLED:
                     if (IsDlgButtonChecked(hwnd, ID_CHK_AUDIO_ENABLED) == BST_CHECKED) {
@@ -1683,6 +1815,19 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     break;
                 
                 /* Value edit boxes - sync to slider on focus loss */
+                case ID_EDT_SHORT_CLIP_SECS:
+                    if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        char buf[16];
+                        GetWindowTextA(GetDlgItem(hwnd, ID_EDT_SHORT_CLIP_SECS), buf, sizeof(buf));
+                        int secs = atoi(buf);
+                        if (secs < SHORT_CLIP_MIN_SECS) secs = SHORT_CLIP_MIN_SECS;
+                        if (secs > SHORT_CLIP_MAX_SECS) secs = SHORT_CLIP_MAX_SECS;
+                        g_config.replayShortClipSeconds = secs;
+                        snprintf(buf, sizeof(buf), "%d", secs);
+                        SetWindowTextA(GetDlgItem(hwnd, ID_EDT_SHORT_CLIP_SECS), buf);
+                    }
+                    break;
+
                 case ID_LBL_AUTOCLIP_COOLDOWN:
                     if (HIWORD(wParam) == EN_KILLFOCUS) {
                         char buf[16];
@@ -1695,6 +1840,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 case ID_LBL_AUDIO_VOL2:
                 case ID_LBL_AUDIO_VOL3:
                 case ID_LBL_AUTOCLIP_DELAY:
+                case ID_LBL_AUTOCLIP_BEFORE:
                     if (HIWORD(wParam) == EN_KILLFOCUS) {
                         int ctrlId = LOWORD(wParam);
                         char buf[16];
@@ -1707,6 +1853,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             case ID_LBL_AUDIO_VOL1:        sliderId = ID_SLD_AUDIO_VOLUME1;     target = &g_config.audioVolume1; break;
                             case ID_LBL_AUDIO_VOL2:        sliderId = ID_SLD_AUDIO_VOLUME2;     target = &g_config.audioVolume2; break;
                             case ID_LBL_AUDIO_VOL3:        sliderId = ID_SLD_AUDIO_VOLUME3;     target = &g_config.audioVolume3; break;
+                            case ID_LBL_AUTOCLIP_BEFORE:   sliderId = ID_SLD_AUTOCLIP_BEFORE;   target = &g_config.autoClipBeforeSec; break;
                             default:                       sliderId = ID_SLD_AUTOCLIP_DELAY;    target = &g_config.autoClipDelaySec; break;
                         }
                         HWND slider = GetDlgItem(hwnd, sliderId);
@@ -1754,13 +1901,18 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 g_config.autoClipDelaySec = pos;
                 snprintf(buf, sizeof(buf), "%d", pos);
                 SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_DELAY), buf);
+            } else if (ctrlId == ID_SLD_AUTOCLIP_BEFORE) {
+                g_config.autoClipBeforeSec = pos;
+                snprintf(buf, sizeof(buf), "%d", pos);
+                SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_BEFORE), buf);
             }
             return 0;
         }
         
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            if (s_waitingForHotkey) {
+            if (s_capturing) {
+                const HotkeyBinding* binding = s_capturing;
                 int vk = (int)wParam;
                 
                 /* Ignore modifier keys alone */
@@ -1770,63 +1922,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     vk == VK_LMENU || vk == VK_RMENU) {
                     return 0;
                 }
+                if (binding->clearable && (vk == VK_DELETE || vk == VK_BACK)) vk = 0;
                 
-                int oldKey = g_config.replaySaveKey;
-
-                /* WM_SYNC_REPLAY_HOTKEY releases the previous key, then
-                 * registers this one only while replay is buffering. */
-                g_config.replaySaveKey = vk;
-                if (!g_controlWnd || !SendMessage(g_controlWnd, WM_SYNC_REPLAY_HOTKEY, 0, 0)) {
-                    Logger_Log("RegisterHotKey replay key failed; keeping old key=0x%02X\n", oldKey);
-                    g_config.replaySaveKey = oldKey;
-                    if (g_controlWnd) {
-                        SendMessage(g_controlWnd, WM_SYNC_REPLAY_HOTKEY, 0, 0);
-                    }
-                    MessageBeep(MB_ICONWARNING);
-                } else {
-                    Logger_Log("Hotkey changed to VK=0x%02X\n", vk);
-                }
-                
-                char keyName[64];
-                GetKeyNameFromVK(g_config.replaySaveKey, keyName, sizeof(keyName));
-                SetWindowTextA(GetDlgItem(hwnd, ID_BTN_REPLAY_HOTKEY), keyName);
-                
-                s_waitingForHotkey = FALSE;
-                return 0;
-            }
-            if (s_waitingForMarkerHotkey) {
-                int vk = (int)wParam;
-                
-                /* Ignore modifier keys alone */
-                if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || 
-                    vk == VK_LSHIFT || vk == VK_RSHIFT || 
-                    vk == VK_LCONTROL || vk == VK_RCONTROL ||
-                    vk == VK_LMENU || vk == VK_RMENU) {
-                    return 0;
-                }
-                
-                /* Unregister old, then only update config if the new registration succeeds. */
-                int oldKey = g_config.markerKey;
-                UnregisterHotKey(g_controlWnd, HOTKEY_MARKER);
-                
-                BOOL ok = RegisterHotKey(g_controlWnd, HOTKEY_MARKER, 0, vk);
-                Logger_Log("RegisterHotKey(HOTKEY_MARKER): %s (key=0x%02X)\n", ok ? "OK" : "FAILED", vk);
-                if (ok) {
-                    g_config.markerKey = vk;
-                    Logger_Log("Marker hotkey changed to VK=0x%02X\n", vk);
-                } else {
-                    DWORD err = GetLastError();
-                    Logger_Log("RegisterHotKey marker key failed (GetLastError=%lu); keeping old key=0x%02X\n", err, oldKey);
-                    BOOL restored = RegisterHotKey(g_controlWnd, HOTKEY_MARKER, 0, oldKey);
-                    Logger_Log("RegisterHotKey marker restore: %s (key=0x%02X)\n", restored ? "OK" : "FAILED", oldKey);
-                    MessageBeep(MB_ICONWARNING);
-                }
-                
-                char keyName[64];
-                GetKeyNameFromVK(g_config.markerKey, keyName, sizeof(keyName));
-                SetWindowTextA(GetDlgItem(hwnd, ID_BTN_MARKER_HOTKEY), keyName);
-                
-                s_waitingForMarkerHotkey = FALSE;
+                s_capturing = NULL;
+                if (!ApplyHotkey(binding, vk)) MessageBeep(MB_ICONWARNING);
+                ShowHotkey(hwnd, binding);
                 return 0;
             }
             break;

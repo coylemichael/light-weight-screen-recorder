@@ -288,11 +288,14 @@ size_t FrameBuffer_GetMemoryUsage(FrameBuffer* buf) {
     return total;
 }
 
-// CRITICAL: Always starts from the first keyframe to ensure valid HEVC decoding
-BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, BufferedFrame** outFrames, int* outCount,
+// A clip starts on a keyframe (IDR): it resets the decoder's picture order
+// count, so a clip cut anywhere else decodes with severe artifacts.
+BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, LONGLONG maxDuration,
+                                    BufferedFrame** outFrames, int* outCount,
                                     LONGLONG* outOriginTimestamp) {
     // Preconditions
     LWSR_ASSERT(buf != NULL);
+    LWSR_ASSERT(maxDuration >= 0);
     LWSR_ASSERT(outFrames != NULL);
     LWSR_ASSERT(outCount != NULL);
     
@@ -311,28 +314,23 @@ BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, BufferedFrame** outFrames,
         return FALSE;
     }
     
-    // CRITICAL FIX: Find the first keyframe (IDR) to start the clip
-    // Without this, clips extracted after long encoding sessions have invalid
-    // POC (Picture Order Count) references and decode with severe artifacts.
-    // The decoder expects the clip to start with an IDR that resets POC.
-    int startOffset = 0;
+    const BufferedFrame* newest = &buf->frames[(buf->head - 1 + buf->capacity) % buf->capacity];
+    LONGLONG cutoff = newest->timestamp + newest->duration - maxDuration;
+    int startOffset = -1;
     for (int i = 0; i < count; i++) {
-        BufferedFrame* src = &buf->frames[(buf->tail + i) % buf->capacity];
-        if (src->isKeyframe) {
-            startOffset = i;
-            BufLog("GetFramesForMuxing: Starting at keyframe offset %d (skipped %d frames)\n", 
-                   startOffset, startOffset);
-            break;
-        }
+        const BufferedFrame* src = &buf->frames[(buf->tail + i) % buf->capacity];
+        if (!src->isKeyframe) continue;
+        if (startOffset >= 0 && (maxDuration == 0 || src->timestamp > cutoff)) break;
+        startOffset = i;
     }
-    
-    // Calculate actual frame count after skipping to keyframe
-    int actualCount = count - startOffset;
-    if (actualCount <= 0) {
+    if (startOffset < 0) {
         LeaveCriticalSection(&buf->lock);
         BufLog("GetFramesForMuxing: No keyframe found in buffer!\n");
         return FALSE;
     }
+    int actualCount = count - startOffset;
+    BufLog("GetFramesForMuxing: Starting at keyframe offset %d of %d (max %lldms)\n",
+           startOffset, count, maxDuration / 10000);
     
     // Allocate output array with overflow check (actualCount > 0 guaranteed above).
     size_t allocSize = (size_t)actualCount * sizeof(BufferedFrame);

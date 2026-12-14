@@ -57,6 +57,8 @@ typedef enum {
 #define ID_CMB_REPLAY_FPS       4010
 #define ID_STATIC_REPLAY_RAM    4011
 #define ID_STATIC_REPLAY_CALC   4012
+#define ID_BTN_SHORT_HOTKEY     4013
+#define ID_EDT_SHORT_CLIP_SECS  4014
 
 /* Audio capture settings control IDs */
 #define ID_CHK_AUDIO_ENABLED    5001
@@ -89,6 +91,8 @@ typedef enum {
 #define ID_CHK_AUTOCLIP_DEBUG_CONSOLE 8009
 #define ID_CMB_AUTOCLIP_GAME     8010
 #define ID_CHK_AUTOCLIP_GAME_ENABLED 8011
+#define ID_SLD_AUTOCLIP_BEFORE   8012
+#define ID_LBL_AUTOCLIP_BEFORE   8013
 
 /**
  * Register the settings window class.

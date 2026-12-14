@@ -1,16 +1,21 @@
 /*
- * test_main.c - CPU tests for util, config, game profiles, and markers
+ * test_main.c - CPU tests for util, config, game profiles, markers, and the frame buffer
  */
 
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config.h"
 #include "constants.h"
+#include "frame_buffer.h"
 #include "game_profile.h"
 #include "markers.h"
 #include "util.h"
+
+/* frame_buffer.c's leak counters read g_config, which main.c defines in the app. */
+AppConfig g_config;
 
 static int g_failed = 0;
 static int g_ran = 0;
@@ -181,6 +186,9 @@ static void test_config(const char* iniPath) {
     EXPECT(write_ini(iniPath, "Recording", "SavePath", savePath));
 
     Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == VK_F7);
+    EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_DEFAULT_SECS);
+    EXPECT(cfg.autoClipBeforeSec == 0);
     EXPECT(cfg.replayFPS == DEFAULT_FPS);
     EXPECT(cfg.replayDuration == REPLAY_DURATION_MIN_SECS);
     EXPECT(cfg.quality == QUALITY_MEDIUM);
@@ -681,6 +689,148 @@ static void test_clip_pick(void) {
 #undef FG
 #undef VIS
 
+#define HNS_PER_SEC 10000000LL
+#define TEST_FRAME_HNS 1000000LL   /* 10 fps */
+#define TEST_T0 (7 * HNS_PER_SEC)  /* the ring's oldest frame is not at 0 */
+
+/* Frame i is at TEST_T0 + i frames; a keyframe when i % gop == keyPhase, and
+ * none when gop is 0. */
+static int fill_ring(FrameBuffer* buf, int frames, int gop, int keyPhase) {
+    if (!FrameBuffer_Init(buf, 60, 10, 64, 64, QUALITY_MEDIUM)) return 0;
+    for (int i = 0; i < frames; i++) {
+        EncodedFrame f;
+        f.data = (BYTE*)malloc(4);
+        f.size = 4;
+        f.timestamp = TEST_T0 + i * TEST_FRAME_HNS;
+        f.duration = TEST_FRAME_HNS;
+        f.isKeyframe = gop > 0 && i % gop == keyPhase;
+        if (!f.data || !FrameBuffer_Add(buf, &f)) return 0;
+    }
+    return 1;
+}
+
+static LONGLONG clip_hns(const BufferedFrame* frames, int count) {
+    return frames[count - 1].timestamp + frames[count - 1].duration;
+}
+
+/* 60 frames over 6 s, a keyframe every 5 frames (0.5 s) at frames 2, 7, ..., 57. */
+static void test_frame_buffer_trim(void) {
+    FrameBuffer buf;
+    BufferedFrame* frames = NULL;
+    int count = 0;
+    LONGLONG origin = 0;
+    const LONGLONG gopHns = 5 * TEST_FRAME_HNS;
+
+    EXPECT(fill_ring(&buf, 60, 5, 2));
+
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 0, &frames, &count, &origin));
+    EXPECT(count == 58);
+    EXPECT(origin == TEST_T0 + 2 * TEST_FRAME_HNS);
+    EXPECT(count > 0 && frames[0].isKeyframe);
+    {
+        int rebased = 1;
+        for (int i = 0; i < count; i++) rebased &= frames[i].timestamp == i * TEST_FRAME_HNS;
+        EXPECT(rebased);
+    }
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 2 * HNS_PER_SEC, &frames, &count, &origin));
+    EXPECT(count == 23);
+    EXPECT(origin == TEST_T0 + 37 * TEST_FRAME_HNS);
+    EXPECT(count > 0 && frames[0].isKeyframe && frames[0].timestamp == 0);
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    /* The newest frame ends at frame 60, so 1.8 s lands exactly on keyframe 42. */
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 18 * TEST_FRAME_HNS, &frames, &count, &origin));
+    EXPECT(count == 18);
+    EXPECT(origin == TEST_T0 + 42 * TEST_FRAME_HNS);
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    {
+        int inRange = 1;
+        int keyStart = 1;
+        for (LONGLONG want = 5 * TEST_FRAME_HNS; want <= 58 * TEST_FRAME_HNS; want += TEST_FRAME_HNS) {
+            if (!FrameBuffer_GetFramesForMuxing(&buf, want, &frames, &count, &origin)) {
+                inRange = 0;
+                continue;
+            }
+            LONGLONG got = clip_hns(frames, count);
+            inRange &= got >= want && got < want + gopHns;
+            keyStart &= frames[0].isKeyframe;
+            FrameBuffer_ReleaseFrames(frames, count);
+        }
+        EXPECT(inRange);
+        EXPECT(keyStart);
+    }
+
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 100 * HNS_PER_SEC, &frames, &count, &origin));
+    EXPECT(count == 58);
+    EXPECT(origin == TEST_T0 + 2 * TEST_FRAME_HNS);
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    FrameBuffer_Shutdown(&buf);
+
+    EXPECT(fill_ring(&buf, 3, 0, 0));
+    frames = (BufferedFrame*)1;
+    count = -1;
+    EXPECT(!FrameBuffer_GetFramesForMuxing(&buf, 0, &frames, &count, &origin));
+    EXPECT(frames == NULL && count == 0);
+    EXPECT(!FrameBuffer_GetFramesForMuxing(&buf, HNS_PER_SEC, &frames, &count, &origin));
+    FrameBuffer_Shutdown(&buf);
+}
+
+static void test_combine_clip_seconds(void) {
+    EXPECT(Util_CombineClipSeconds(0, 0) == 0);
+    EXPECT(Util_CombineClipSeconds(0, 30) == 0);
+    EXPECT(Util_CombineClipSeconds(30, 0) == 0);
+    EXPECT(Util_CombineClipSeconds(30, 15) == 30);
+    EXPECT(Util_CombineClipSeconds(15, 30) == 30);
+    EXPECT(Util_CombineClipSeconds(20, 20) == 20);
+}
+
+static void test_clip_length_config(const char* iniPath) {
+    AppConfig cfg;
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "SaveKey", "116"));
+    EXPECT(write_ini(iniPath, "Markers", "Key", "117"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "120"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "45"));
+    EXPECT(write_ini(iniPath, "AutoClip", "BeforeSec", "20"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == 120);
+    EXPECT(cfg.replayShortClipSeconds == 45);
+    EXPECT(cfg.autoClipBeforeSec == 20);
+
+    cfg.replayShortSaveKey = 0;
+    cfg.replayShortClipSeconds = 600;
+    cfg.autoClipBeforeSec = 120;
+    Config_Save(&cfg);
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == 0);
+    EXPECT(cfg.replayShortClipSeconds == 600);
+    EXPECT(cfg.autoClipBeforeSec == 120);
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "4"));
+    EXPECT(write_ini(iniPath, "AutoClip", "BeforeSec", "-1"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "300"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_MIN_SECS);
+    EXPECT(cfg.autoClipBeforeSec == AUTOCLIP_BEFORE_MIN_SEC);
+    EXPECT(cfg.replayShortSaveKey == VK_F7);
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "601"));
+    EXPECT(write_ini(iniPath, "AutoClip", "BeforeSec", "121"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "116"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_MAX_SECS);
+    EXPECT(cfg.autoClipBeforeSec == AUTOCLIP_BEFORE_MAX_SEC);
+    EXPECT(cfg.replayShortSaveKey == 0);
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "117"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == 0);
+}
+
 int main(void) {
     char exeDir[MAX_PATH];
     char iniPath[MAX_PATH];
@@ -695,6 +845,9 @@ int main(void) {
     test_clip_publish();
     test_clip_publish_with_reader();
     test_config(iniPath);
+    test_clip_length_config(iniPath);
+    test_frame_buffer_trim();
+    test_combine_clip_seconds();
     test_markers();
     test_profiles(exeDir);
     test_clip_pick();

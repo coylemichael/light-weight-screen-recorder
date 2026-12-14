@@ -413,6 +413,7 @@ cleanup:
      * no-op on an unregistered ID. */
     if (g_controlWnd) {
         UnregisterHotKey(g_controlWnd, HOTKEY_REPLAY_SAVE);
+        UnregisterHotKey(g_controlWnd, HOTKEY_REPLAY_SHORT_SAVE);
         if (hotkeyMarkerRegistered) {
             UnregisterHotKey(g_controlWnd, HOTKEY_MARKER);
         }

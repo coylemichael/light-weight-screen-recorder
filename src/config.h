@@ -56,6 +56,8 @@ typedef struct {
     int replayMonitorIndex;          // Which monitor (if MODE_MONITOR)
     char replayMonitorId[256];       // PnP ID of that monitor; the index is derived from it
     int replaySaveKey;               // Hotkey to save replay (default: F9)
+    int replayShortSaveKey;          // Hotkey to save the last replayShortClipSeconds (default: F7, 0 = none)
+    int replayShortClipSeconds;      // SHORT_CLIP_MIN_SECS..SHORT_CLIP_MAX_SECS
     RECT replayAreaRect;             // Custom area for replay (if MODE_AREA)
     int replayAspectRatio;           // See Util_GetAspectRatioDimensions: 0=Native, 1=16:9, 6=4:3, 7=21:9, etc.
     int replayFPS;                   // 30, 60, 120, or 240
@@ -83,6 +85,7 @@ typedef struct {
     BOOL autoClipEnabled;            // Master switch for auto-clip
     BOOL autoClipShowRegions;        // Draw detection region overlay (debug/calibration)
     int autoClipDelaySec;            // Seconds to wait after kill before saving (0-30)
+    int autoClipBeforeSec;           // Seconds kept before the first kill (0 = whole buffer, max 120)
     
     // Last capture area (for quick re-record)
     RECT lastCaptureRect;

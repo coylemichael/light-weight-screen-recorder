@@ -56,6 +56,7 @@ typedef struct {
     
     // Save parameters (protected by hSaveRequestEvent sequencing)
     char savePath[MAX_PATH];
+    int saveMaxSeconds;         // Clip length; 0 = the whole buffer
     volatile LONG saveSuccess;  // Result of last save (BOOL stored as LONG for Interlocked ops)
     volatile LONG savePending;  // CAS guard: 1 while a save is queued/in-flight, 0 otherwise
 
@@ -117,8 +118,10 @@ typedef enum {
     REPLAY_SAVE_BUFFER_FAILED
 } ReplaySaveStatus;
 
-/* Returns immediately. Posts notifyMessage when a started save finishes. */
-ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage);
+/* Returns immediately. Posts notifyMessage when a started save finishes.
+ * maxSeconds is the clip length; 0 saves the whole buffer. */
+ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, int maxSeconds,
+                                        HWND notifyWindow, UINT notifyMessage);
 
 /* lParam of a successful save's completion message, or NULL if it could not be
  * allocated. path names the file that holds the clip. The receiver frees it. */

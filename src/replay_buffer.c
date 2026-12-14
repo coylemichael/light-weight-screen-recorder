@@ -657,12 +657,14 @@ static void CreateAcceptedSaveDirectory(const char* filePath) {
     ReplayLog("SaveAsync: directory not created: %s (%lu)\n", dir, err);
 }
 
-ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage) {
+ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, int maxSeconds,
+                                        HWND notifyWindow, UINT notifyMessage) {
     LONG currentState;
     LONG frames;
 
     LWSR_ASSERT(state != NULL);
     LWSR_ASSERT(outputPath != NULL);
+    LWSR_ASSERT(maxSeconds >= 0);
     
     if (!state || !outputPath) {
         ReplayLog("SaveAsync rejected: state=%p, path=%s\n",
@@ -713,6 +715,7 @@ ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
     // Set up save parameters and notification target
     strncpy(state->savePath, outputPath, MAX_PATH - 1);
     state->savePath[MAX_PATH - 1] = '\0';
+    state->saveMaxSeconds = maxSeconds > 0 ? maxSeconds : 0;
     InterlockedExchange(&state->saveSuccess, FALSE);
     state->notifyWindow = notifyWindow;
     state->notifyMessage = notifyMessage;
@@ -721,8 +724,8 @@ ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
     // Signal save request - buffer thread will handle it and post notification when done
     SetEvent(state->hSaveRequestEvent);
     
-    ReplayLog("SaveAsync: Save requested, will notify hwnd=%p msg=%u\n", 
-              (void*)notifyWindow, notifyMessage);
+    ReplayLog("SaveAsync: Save requested (max %d s, 0 = whole buffer), will notify hwnd=%p msg=%u\n",
+              state->saveMaxSeconds, (void*)notifyWindow, notifyMessage);
     return REPLAY_SAVE_STARTED;
 }
 
@@ -1148,7 +1151,9 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
      * start at exactly the same wall-clock instant. */
     LONGLONG videoOriginTs = 0;
 
-    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, &job->frames, &job->frameCount, &videoOriginTs)) {
+    LONGLONG maxDuration = (LONGLONG)state->saveMaxSeconds * MF_UNITS_PER_SECOND;
+    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, maxDuration,
+                                        &job->frames, &job->frameCount, &videoOriginTs)) {
         ReplayLog("  FrameBuffer_GetFramesForMuxing failed\n");
         FreeAudioSampleCopies(audioCopy, audioCount);
         for (int i = 0; i < audio->perSourceCount; i++) FreeAudioSampleCopies(perSourceCopies[i], perSourceCounts[i]);
