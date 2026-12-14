@@ -207,6 +207,15 @@ static void test_config(const char* iniPath) {
     EXPECT(write_ini(iniPath, "Advanced", "FrameTiming", "nope"));
     Config_Load(&cfg);
     EXPECT(cfg.frameTimingMode == FRAME_TIMING_CFR);
+
+    EXPECT(write_ini(iniPath, "AutoClip", "CooldownSec", "99"));
+    Config_Load(&cfg);
+    Config_Save(&cfg);
+    {
+        char left[16];
+        GetPrivateProfileStringA("AutoClip", "CooldownSec", "", left, sizeof(left), iniPath);
+        EXPECT(strcmp(left, "99") == 0);
+    }
 }
 
 static int read_one_line(const char* path, char* buf, size_t bufSize, int* lineCount) {
@@ -311,6 +320,30 @@ static void test_profiles(const char* exeDir) {
     EXPECT(GameProfile_FindByExe("disabledgame.exe") == NULL);
     EXPECT(GameProfile_FindByExe("disabledgame") == NULL);
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
+
+    EXPECT(join_path(marathonIni, sizeof(marathonIni), exeDir, "lwsr_config.ini"));
+    EXPECT(write_ini(marathonIni, "AutoClip", "CooldownSec", "5"));
+    GameProfile_Shutdown();
+    EXPECT(GameProfile_LoadCatalog() == 2);
+    hit = GameProfile_FindById("marathon-test");
+    EXPECT(hit != NULL);
+    if (hit) {
+        EXPECT(GameProfile_GetActiveCooldownSec(hit) == 30);
+        hit->userCooldownSec = 12;
+        hit->userHasCooldown = TRUE;
+        GameProfile_SaveUserOverrides(hit);
+    }
+    GameProfile_Shutdown();
+    EXPECT(GameProfile_LoadCatalog() == 2);
+    hit = GameProfile_FindById("marathon-test");
+    EXPECT(hit != NULL);
+    if (hit) {
+        EXPECT(hit->userHasCooldown == TRUE);
+        EXPECT(hit->userCooldownSec == 12);
+        EXPECT(GameProfile_GetActiveCooldownSec(hit) == 12);
+    }
+    EXPECT(GetPrivateProfileIntA("AutoClip.marathon-test", "CooldownSec", -1, marathonIni) == 12);
+    EXPECT(GetPrivateProfileIntA("AutoClip", "CooldownSec", -1, marathonIni) == 5);
 }
 
 int main(void) {
