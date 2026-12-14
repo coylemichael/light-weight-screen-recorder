@@ -686,10 +686,9 @@ int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, Qualit
     LWSR_ASSERT(h > 0);
     LWSR_ASSERT(fps > 0);
     
-    double mbps = Util_CalculateBitrate(w, h, fps, quality) / 1000000.0;
-    double totalMB = (mbps * durationSec) / 8.0;
-    
-    return (int)totalMB;
+    double bps = (double)Util_VideoBitrateCeiling(w, h, fps, quality)
+               + (double)(1 + MAX_AUDIO_SOURCES) * AAC_BITRATE;
+    return (int)(bps * durationSec / 8.0 / (1024.0 * 1024.0));
 }
 
 /* ============================================================================

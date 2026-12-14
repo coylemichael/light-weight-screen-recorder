@@ -10,52 +10,43 @@
 
 #include "util.h"
 #include "config.h"      // For Config_GetFormatExtension()
-#include "constants.h"   // For bitrate calculation constants
+#include "constants.h"   // For MAX_BITRATE_BPS
 #include <time.h>        // For time(), localtime(), strftime()
 #include <stdio.h>       // For snprintf()
 
-// Calculate video bitrate based on quality preset
-// Uses ShadowPlay-style scaling: base bitrate scales with resolution and FPS
-UINT32 Util_CalculateBitrate(int width, int height, int fps, QualityPreset quality) {
-    // Preconditions
+/*
+ * One row per QualityPreset. qp is the quantiser every preset used under
+ * constant QP; it is now the encoder's quality floor. bitsPerPixel sets the
+ * bitrate ceiling. Ceilings were chosen by a VMAF sweep on 3360x1440@60 game
+ * footage.
+ */
+static const struct {
+    int qp;
+    double bitsPerPixel;
+} QUALITY_PRESET_TABLE[] = {
+    [QUALITY_LOW]      = { 28, 0.25 },
+    [QUALITY_MEDIUM]   = { 24, 0.35 },
+    [QUALITY_HIGH]     = { 20, 0.50 },
+    [QUALITY_LOSSLESS] = { 16, 0.70 },
+};
+
+static QualityPreset ValidPreset(QualityPreset quality) {
+    return (quality >= QUALITY_LOW && quality <= QUALITY_LOSSLESS) ? quality : QUALITY_MEDIUM;
+}
+
+int Util_QualityPresetQP(QualityPreset quality) {
+    return QUALITY_PRESET_TABLE[ValidPreset(quality)].qp;
+}
+
+UINT32 Util_VideoBitrateCeiling(int width, int height, int fps, QualityPreset quality) {
     LWSR_ASSERT(width > 0);
     LWSR_ASSERT(height > 0);
     LWSR_ASSERT(fps > 0);
-    
-    // ShadowPlay-style fixed bitrates (in Mbps)
-    // These are for 1440p - we scale for other resolutions
-    float baseMbps;
-    
-    switch (quality) {
-        case QUALITY_LOW:      baseMbps = BITRATE_LOW_MBPS;      break;
-        case QUALITY_MEDIUM:   baseMbps = BITRATE_MEDIUM_MBPS;   break;
-        case QUALITY_HIGH:     baseMbps = BITRATE_HIGH_MBPS;     break;
-        case QUALITY_LOSSLESS: baseMbps = BITRATE_LOSSLESS_MBPS; break;
-        default:               baseMbps = BITRATE_MEDIUM_MBPS;   break;
-    }
-    
-    // Scale for resolution (base is 2560x1440 = 3.7MP)
-    // Cast to size_t first to prevent int overflow on large resolutions
-    float megapixels = (float)((size_t)width * (size_t)height) / 1000000.0f;
-    float resScale = megapixels / BASE_RESOLUTION_MEGAPIXELS;
-    if (resScale < MIN_RESOLUTION_SCALE) resScale = MIN_RESOLUTION_SCALE;
-    if (resScale > MAX_RESOLUTION_SCALE) resScale = MAX_RESOLUTION_SCALE;
-    
-    // Scale for FPS (base is 60fps)
-    float fpsScale = (float)fps / BASE_FPS;
-    if (fpsScale < MIN_FPS_SCALE) fpsScale = MIN_FPS_SCALE;
-    if (fpsScale > MAX_FPS_SCALE) fpsScale = MAX_FPS_SCALE;
-    
-    // Use double for intermediate calculation to avoid overflow
-    double bitrateCalc = (double)baseMbps * resScale * fpsScale * 1000000.0;
-    
-    // Bounds: 10 Mbps minimum, 150 Mbps maximum
-    if (bitrateCalc < MIN_BITRATE_BPS) bitrateCalc = MIN_BITRATE_BPS;
-    if (bitrateCalc > MAX_BITRATE_BPS) bitrateCalc = MAX_BITRATE_BPS;
-    
-    UINT32 bitrate = (UINT32)bitrateCalc;
-    
-    return bitrate;
+
+    double bps = (double)width * (double)height * (double)fps
+               * QUALITY_PRESET_TABLE[ValidPreset(quality)].bitsPerPixel;
+    if (bps > MAX_BITRATE_BPS) bps = MAX_BITRATE_BPS;
+    return (UINT32)bps;
 }
 
 // Get aspect ratio dimensions from config index
