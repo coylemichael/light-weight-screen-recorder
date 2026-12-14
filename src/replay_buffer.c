@@ -4,7 +4,7 @@
  * USES: nvenc_encoder.c, gpu_converter.c, frame_buffer.c, mp4_muxer.c (batch)
  *
  * Continuously captures to RAM-based circular buffer of encoded HEVC frames.
- * On save: muxes buffered frames to MP4 (no re-encoding needed).
+ * On save: a worker thread muxes the buffered frames to MP4 (no re-encoding needed).
  * Pipeline: DXGI capture → GPU color convert → NVENC → FrameBuffer ring
  *
  * ERROR HANDLING PATTERN:
@@ -37,6 +37,7 @@
 #include "leak_tracker.h"
 #include "mem_utils.h"
 #include "debug_console.h"  /* For CaptureStats heartbeat gating */
+#include <mfapi.h>     /* For the save worker's MFStartup */
 #include <mmsystem.h>  /* For timeBeginPeriod/timeEndPeriod */
 #include <stdio.h>     /* For snprintf */
 
@@ -332,19 +333,6 @@ static BOOL ReplayAudioTrackBuffer_CopySamplesForMuxing(ReplayAudioTrackBuffer* 
     BOOL ok = ReplayAudioTrackBuffer_CopySamplesForMuxingLocked(track, outCopy, outCount);
     LeaveCriticalSection(&track->lock);
     return ok;
-}
-
-static void ReplayAudioTrackBuffer_BuildMuxerTrack(ReplayAudioTrackBuffer* track,
-                                                   MuxerAudioSample* samples,
-                                                   int sampleCount,
-                                                   MuxerAudioTrack* outTrack) {
-    outTrack->samples = samples;
-    outTrack->sampleCount = sampleCount;
-    outTrack->config.sampleRate = AAC_SAMPLE_RATE;
-    outTrack->config.channels = AAC_CHANNELS;
-    outTrack->config.bitrate = AAC_BITRATE;
-    outTrack->config.configData = track->configData;
-    outTrack->config.configSize = track->configSize;
 }
 
 /* Audio track callback - stores encoded AAC samples for one output track */
@@ -1027,20 +1015,70 @@ static void AlignAudioToVideoWindow(MuxerAudioSample* audio, int* audioCount,
     *audioCount = writeIdx;
 }
 
+/*
+ * SaveJob - one replay save. The buffer thread builds it from frame references
+ * and audio copies, and a worker thread writes the file, so capture never waits
+ * for the disk. The job owns everything the write reads, so the run can shut
+ * its encoders and frame buffer down while the file is still being written.
+ */
+typedef struct SaveJob {
+    HANDLE worker;                                  /* exits after the file is closed */
+    char path[MAX_PATH];
+    BufferedFrame* frames;                          /* each holds a payload reference */
+    int frameCount;
+    MuxerConfig videoConfig;                        /* seqHeader points at seqHeader below */
+    BYTE seqHeader[MAX_SEQ_HEADER_SIZE];
+    MuxerAudioTrack tracks[1 + MAX_AUDIO_SOURCES];  /* track 0 = mixed; samples and configs are owned */
+    int trackCount;
+    ULONGLONG clipMs;
+    BOOL ok;                                        /* written by the worker */
+} SaveJob;
+
+/* Takes ownership of samples and copies the codec config, which the encoder frees
+ * when the run stops. If that copy fails the track is dropped, like a failed
+ * sample copy. */
+static void SaveJob_AddTrack(SaveJob* job, const ReplayAudioTrackBuffer* source,
+                             MuxerAudioSample* samples, int sampleCount) {
+    BYTE* config = samples ? (BYTE*)malloc((size_t)source->configSize) : NULL;
+    if (config) {
+        memcpy(config, source->configData, (size_t)source->configSize);
+    } else {
+        FreeAudioSampleCopies(samples, sampleCount);
+        samples = NULL;
+        sampleCount = 0;
+    }
+    MuxerAudioTrack* track = &job->tracks[job->trackCount++];
+    track->samples = samples;
+    track->sampleCount = sampleCount;
+    track->config.sampleRate = AAC_SAMPLE_RATE;
+    track->config.channels = AAC_CHANNELS;
+    track->config.bitrate = AAC_BITRATE;
+    track->config.configData = config;
+    track->config.configSize = config ? source->configSize : 0;
+}
+
+static void SaveJob_ReleaseSamples(SaveJob* job) {
+    FrameBuffer_ReleaseFrames(job->frames, job->frameCount);
+    for (int t = 0; t < job->trackCount; t++) {
+        FreeAudioSampleCopies((MuxerAudioSample*)job->tracks[t].samples, job->tracks[t].sampleCount);
+        free(job->tracks[t].config.configData);
+    }
+}
+
 /**
- * Handle save request - muxes buffered video and audio to file.
- * Called when save event is signaled during capture loop.
+ * Build a save from what the buffers hold now. Runs on the buffer thread, so it
+ * copies only audio and takes references to the video.
  * 
  * @param state      Replay buffer state with output path
  * @param video      Video state with sample buffer
  * @param audio      Audio state with samples
- * @param clipMs     Receives the saved clip duration in ms (0 on failure)
- * @return TRUE if save succeeded
+ * @return The job, or NULL if there is nothing to save
  */
-static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video, 
-                               ReplayAudioState* audio, ULONGLONG* clipMs) {
-    BOOL ok = FALSE;
-    *clipMs = 0;
+static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video, 
+                               ReplayAudioState* audio) {
+    SaveJob* job = (SaveJob*)calloc(1, sizeof(SaveJob));
+    if (!job) return NULL;
+    
     MuxerAudioSample* audioCopy = NULL;
     int audioCount = 0;
     
@@ -1056,49 +1094,32 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
     /* Get video samples \u2014 videoOriginTs is the absolute (shared-t0) PTS of the
      * first kept video frame. Audio is aligned against this so all tracks
      * start at exactly the same wall-clock instant. */
-    BufferedFrame* frames = NULL;
-    int videoCount = 0;
     LONGLONG videoOriginTs = 0;
 
-    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, &frames, &videoCount, &videoOriginTs)) {
+    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, &job->frames, &job->frameCount, &videoOriginTs)) {
         ReplayLog("  FrameBuffer_GetFramesForMuxing failed\n");
         FreeAudioSampleCopies(audioCopy, audioCount);
         for (int i = 0; i < audio->perSourceCount; i++) FreeAudioSampleCopies(perSourceCopies[i], perSourceCounts[i]);
-        return FALSE;
+        free(job);
+        return NULL;
     }
-    
-    MuxerSample* videoSamples = (MuxerSample*)malloc((size_t)videoCount * sizeof(MuxerSample));
-    if (!videoSamples) {
-        ReplayLog("  Muxer sample array allocation failed\n");
-        FrameBuffer_ReleaseFrames(frames, videoCount);
-        FreeAudioSampleCopies(audioCopy, audioCount);
-        for (int i = 0; i < audio->perSourceCount; i++) FreeAudioSampleCopies(perSourceCopies[i], perSourceCounts[i]);
-        return FALSE;
-    }
-    for (int i = 0; i < videoCount; i++) {
-        videoSamples[i].data = frames[i].payload->data;
-        videoSamples[i].size = frames[i].payload->size;
-        videoSamples[i].timestamp = frames[i].timestamp;
-        videoSamples[i].duration = frames[i].duration;
-        videoSamples[i].isKeyframe = frames[i].isKeyframe;
-    }
+    strncpy(job->path, state->savePath, MAX_PATH - 1);
     
     /* Build video config */
-    MuxerConfig videoConfig;
-    videoConfig.width = video->frameBuffer.width;
-    videoConfig.height = video->frameBuffer.height;
-    videoConfig.fps = video->frameBuffer.fps;
-    videoConfig.quality = video->frameBuffer.quality;
+    MuxerConfig* videoConfig = &job->videoConfig;
+    videoConfig->width = video->frameBuffer.width;
+    videoConfig->height = video->frameBuffer.height;
+    videoConfig->fps = video->frameBuffer.fps;
+    videoConfig->quality = video->frameBuffer.quality;
     /* seqHeader/seqHeaderSize are write-once (set during StartCapture before any save
      * can fire); lock-free read here is safe. See FrameBuffer_SetSequenceHeader. */
-    videoConfig.seqHeader = video->frameBuffer.seqHeaderSize > 0 ? video->frameBuffer.seqHeader : NULL;
-    videoConfig.seqHeaderSize = video->frameBuffer.seqHeaderSize;
+    videoConfig->seqHeaderSize = video->frameBuffer.seqHeaderSize;
+    memcpy(job->seqHeader, video->frameBuffer.seqHeader, videoConfig->seqHeaderSize);
+    videoConfig->seqHeader = videoConfig->seqHeaderSize > 0 ? job->seqHeader : NULL;
     
     /* Align each audio track to the shared video window. */
-    LONGLONG videoDuration = 0;
-    if (videoSamples && videoCount > 0) {
-        videoDuration = videoSamples[videoCount - 1].timestamp + videoSamples[videoCount - 1].duration;
-    }
+    const BufferedFrame* lastFrame = &job->frames[job->frameCount - 1];
+    LONGLONG videoDuration = lastFrame->timestamp + lastFrame->duration;
 
     if (audioCopy && audioCount > 0 && videoDuration > 0) {
         AlignAudioToVideoWindow(audioCopy, &audioCount, videoOriginTs, videoDuration, "Mixed audio");
@@ -1111,34 +1132,51 @@ static BOOL HandleSaveRequest(ReplayBufferState* state, ReplayVideoState* video,
         }
     }
     
-    /* Build multi-track audio array: track 0 = mixed, tracks 1..N = per-source */
-    int totalTracks = 1 + audio->perSourceCount; /* mixed + per-source */
-    MuxerAudioTrack audioTracks[1 + MAX_AUDIO_SOURCES] = {0};
-    
-    /* Track 0: mixed */
-    ReplayAudioTrackBuffer_BuildMuxerTrack(&audio->mixed, audioCopy, audioCount, &audioTracks[0]);
-    
-    /* Tracks 1..N: per-source */
+    /* Track 0 = mixed, tracks 1..N = per-source */
+    SaveJob_AddTrack(job, &audio->mixed, audioCopy, audioCount);
     for (int i = 0; i < audio->perSourceCount; i++) {
-        ReplayAudioTrackBuffer_BuildMuxerTrack(&audio->perSource[i], perSourceCopies[i], perSourceCounts[i], &audioTracks[1 + i]);
+        SaveJob_AddTrack(job, &audio->perSource[i], perSourceCopies[i], perSourceCounts[i]);
     }
     
-    ReplayLog("  Starting save (%d audio tracks, %d mixed samples)...\n", totalTracks, audioCount);
-    ok = MP4Muxer_WriteFile(state->savePath, videoSamples, videoCount, &videoConfig,
-                            audioTracks, totalTracks);
+    job->clipMs = (ULONGLONG)(videoDuration / 10000);
+    return job;
+}
+
+/* Writes the file on its own thread and touches nothing but the job, so the
+ * buffer thread keeps capturing. Exits once the file is closed. */
+static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
+    SaveJob* job = (SaveJob*)param;
+    MuxerSample* samples = NULL;
     
-    free(videoSamples);
-    FrameBuffer_ReleaseFrames(frames, videoCount);
-    
-    /* Free audio copies */
-    FreeAudioSampleCopies(audioCopy, audioCount);
-    for (int i = 0; i < audio->perSourceCount; i++) {
-        FreeAudioSampleCopies(perSourceCopies[i], perSourceCounts[i]);
+    /* MP4Muxer_WriteFile needs COM and Media Foundation on the calling thread.
+     * Our own MFStartup reference also keeps Media Foundation up if WinMain
+     * shuts it down while a stuck write outlives ReplayBuffer_Stop. */
+    HRESULT hrCom = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(hrCom) || FAILED(hrMf)) {
+        ReplayLog("Save worker: COM/MF init failed (0x%08X, 0x%08X)\n", hrCom, hrMf);
+        goto cleanup;
     }
     
-    ReplayLog("SAVE %s\n", ok ? "OK" : "FAILED");
-    if (ok) *clipMs = (ULONGLONG)(videoDuration / 10000);
-    return ok;
+    samples = (MuxerSample*)malloc((size_t)job->frameCount * sizeof(MuxerSample));
+    if (!samples) goto cleanup;
+    for (int i = 0; i < job->frameCount; i++) {
+        samples[i].data = job->frames[i].payload->data;
+        samples[i].size = job->frames[i].payload->size;
+        samples[i].timestamp = job->frames[i].timestamp;
+        samples[i].duration = job->frames[i].duration;
+        samples[i].isKeyframe = job->frames[i].isKeyframe;
+    }
+    job->ok = MP4Muxer_WriteFile(job->path, samples, job->frameCount, &job->videoConfig,
+                                 job->tracks, job->trackCount);
+    
+cleanup:
+    ReplayLog("SAVE %s\n", job->ok ? "OK" : "FAILED");
+    SAFE_FREE(samples);
+    SaveJob_ReleaseSamples(job);
+    if (SUCCEEDED(hrMf)) MFShutdown();
+    if (SUCCEEDED(hrCom)) CoUninitialize();
+    return 0;
 }
 
 /* ============================================================================
@@ -1325,8 +1363,7 @@ static void BufferThread_RunLoopHeartbeats(CaptureState* capture,
 
 typedef enum BufferThreadEventResult {
     BUFFER_THREAD_EVENT_NONE = 0,
-    BUFFER_THREAD_EVENT_STOP,
-    BUFFER_THREAD_EVENT_SAVE_HANDLED
+    BUFFER_THREAD_EVENT_STOP
 } BufferThreadEventResult;
 
 typedef enum BufferThreadFrameResult {
@@ -1541,6 +1578,29 @@ static void BufferThread_CompleteSave(ReplayBufferState* state, BOOL saveOk, ULO
     InterlockedExchange(&state->savePending, 0);
 }
 
+/* Returns the job now being written, or NULL after completing the request as failed */
+static SaveJob* BufferThread_StartSave(ReplayBufferState* state, ReplayVideoState* video,
+                                       ReplayAudioState* audio) {
+    SaveJob* job = SaveJob_Create(state, video, audio);
+    if (job) {
+        job->worker = CreateThread(NULL, 0, SaveJob_WorkerProc, job, 0, NULL);
+        if (job->worker) return job;
+        ReplayLog("  CreateThread(save worker) failed (GetLastError=%lu)\n", GetLastError());
+        SaveJob_ReleaseSamples(job);
+        free(job);
+    }
+    BufferThread_CompleteSave(state, FALSE, 0);
+    return NULL;
+}
+
+/* Call once the job's worker has exited, which is after its file was closed */
+static void BufferThread_FinishSave(ReplayBufferState* state, SaveJob* job) {
+    LWSR_ASSERT(WaitForSingleObject(job->worker, 0) == WAIT_OBJECT_0);
+    BufferThread_CompleteSave(state, job->ok, job->ok ? job->clipMs : 0);
+    SAFE_CLOSE_HANDLE(job->worker);
+    free(job);
+}
+
 static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
                                           CaptureState* capture,
                                           HANDLE* waitHandles,
@@ -1712,6 +1772,7 @@ static void BufferThread_LogFrameStatus(ReplayVideoState* video,
 }
 
 static void BufferThread_CleanupRun(ReplayBufferState* state,
+                                    SaveJob* save,
                                     BufferAutoClipState* autoClip,
                                     ReplayAudioState* audio,
                                     BOOL audioActive,
@@ -1731,6 +1792,14 @@ static void BufferThread_CleanupRun(ReplayBufferState* state,
     }
     ShutdownVideoPipeline(video, gpuConverter);
 
+    /* Wait only after the pipelines are down: Stop gives up on this thread after
+     * 10 s and drops its encoder pointer, so a slow save must not keep NVENC open. */
+    if (save) {
+        ReplayLog("Waiting for the save in flight to finish\n");
+        WaitForSingleObject(save->worker, INFINITE);
+        BufferThread_FinishSave(state, save);
+    }
+
     BufferThread_UninitCOM(coInitialized);
     ReplayLog("BufferThread exit\n");
 }
@@ -1738,12 +1807,14 @@ static void BufferThread_CleanupRun(ReplayBufferState* state,
 static BufferThreadEventResult BufferThread_HandleLoopEvents(ReplayBufferState* state,
                                                              ReplayVideoState* video,
                                                              ReplayAudioState* audio,
+                                                             SaveJob** save,
                                                              HANDLE* waitHandles,
                                                              LARGE_INTEGER captureStartTime,
                                                              LARGE_INTEGER perfFreq,
                                                              int frameCount,
                                                              int fps) {
-    DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, 1);
+    HANDLE handles[3] = { waitHandles[0], waitHandles[1], *save ? (*save)->worker : NULL };
+    DWORD waitResult = WaitForMultipleObjects(*save ? 3 : 2, handles, FALSE, 1);
 
     if (waitResult == WAIT_OBJECT_0) {
         ReplayLog("Stop event received\n");
@@ -1769,10 +1840,15 @@ static BufferThreadEventResult BufferThread_HandleLoopEvents(ReplayBufferState* 
         ReplayLog("  Actual capture rate: %.2f fps (target: %d fps)\n", actualFPS, fps);
         ReplayLog("  Output path: %s\n", state->savePath);
 
-        ULONGLONG clipMs;
-        BOOL saveOk = HandleSaveRequest(state, video, audio, &clipMs);
-        BufferThread_CompleteSave(state, saveOk, clipMs);
-        return BUFFER_THREAD_EVENT_SAVE_HANDLED;
+        LARGE_INTEGER handoffStart, handoffEnd;
+        QueryPerformanceCounter(&handoffStart);
+        *save = BufferThread_StartSave(state, video, audio);
+        QueryPerformanceCounter(&handoffEnd);
+        ReplayLog("  Save request took %.2f ms of the buffer thread\n",
+                  (double)(handoffEnd.QuadPart - handoffStart.QuadPart) * 1000.0 / perfFreq.QuadPart);
+    } else if (waitResult == WAIT_OBJECT_0 + 2) {
+        BufferThread_FinishSave(state, *save);
+        *save = NULL;
     }
 
     return BUFFER_THREAD_EVENT_NONE;
@@ -1905,6 +1981,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
 
     // Build wait handle array for event-driven loop
     HANDLE waitHandles[2] = { state->hStopEvent, state->hSaveRequestEvent };
+    SaveJob* save = NULL;
     
     while (InterlockedCompareExchange(&state->state, 0, 0) == REPLAY_STATE_CAPTURING) {
         BufferThread_RunLoopHeartbeats(capture, frameCount, attemptCount,
@@ -1915,7 +1992,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                                        &lastCaptureStatsTick,
                                        CAPTURE_STATS_INTERVAL_MS);
 
-        BufferThreadEventResult eventResult = BufferThread_HandleLoopEvents(state, video, audio,
+        BufferThreadEventResult eventResult = BufferThread_HandleLoopEvents(state, video, audio, &save,
                                                                             waitHandles,
                                                                             captureStartTime,
                                                                             perfFreq,
@@ -1923,9 +2000,6 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                                                                             fps);
         if (eventResult == BUFFER_THREAD_EVENT_STOP) {
             break;
-        }
-        if (eventResult == BUFFER_THREAD_EVENT_SAVE_HANDLED) {
-            continue;  /* Skip frame capture this iteration */
         }
         
         /* === AUDIO CAPTURE === */
@@ -1966,7 +2040,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
         /* No Sleep() needed - WaitForMultipleObjects provides timing */
     }
     
-    BufferThread_CleanupRun(state, &autoClip, audio, audioActive, video, &gpuConverter,
+    BufferThread_CleanupRun(state, save, &autoClip, audio, audioActive, video, &gpuConverter,
                             timerPeriodActive, coInitialized);
     return 0;
 }

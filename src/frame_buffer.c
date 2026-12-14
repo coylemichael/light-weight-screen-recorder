@@ -382,7 +382,7 @@ void FrameBuffer_ReleaseFrames(BufferedFrame* frames, int count) {
 }
 
 // Written once at startup before any consumer touches seqHeader/seqHeaderSize.
-// Lock is taken here for symmetry only; readers (replay_buffer.c HandleSaveRequest)
+// Lock is taken here for symmetry only; readers (replay_buffer.c SaveJob_Create)
 // access these fields lock-free, which is safe under the write-once contract.
 void FrameBuffer_SetSequenceHeader(FrameBuffer* buf, const BYTE* header, DWORD size) {
     // Preconditions
