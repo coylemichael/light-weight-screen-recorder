@@ -107,5 +107,12 @@ BOOL ReplayBuffer_IsActive(const ReplayBufferState* state);
 BOOL ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath,
                             HWND notifyWindow, UINT notifyMessage);
 
+/* lParam of a successful save's completion message, or NULL if it could not be
+ * allocated. path names the file that holds the clip. The receiver frees it. */
+typedef struct ReplaySaveResult {
+    ULONGLONG clipMs;
+    char path[MAX_PATH];
+} ReplaySaveResult;
+
 int ReplayBuffer_EstimateRAMUsage(int durationSeconds, int width, int height, int fps, QualityPreset quality);
 #endif
