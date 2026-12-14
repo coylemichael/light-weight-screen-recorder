@@ -5,7 +5,7 @@ Needs NVENC. Does not play an alarm.
 #>
 param(
     [string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe",
-    [string]$ShotPath = 'C:\Users\BLACKHAND-CL1\OneDrive\__projects\lightweight-screen-recorder\.audit\wave1\save-notice.png'
+    [string]$ShotPath = (Join-Path $env:TEMP 'lwsr-save-notice\shot.png')
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -144,6 +144,7 @@ public class ClickPatch {
 }
 '@
 
+$WS_EX_LAYERED = 0x00080000
 $WS_EX_TOPMOST = 0x00000008
 $WS_EX_TRANSPARENT = 0x00000020
 $WS_EX_NOACTIVATE = 0x08000000
@@ -400,7 +401,7 @@ try {
     $ok = (Assert-Check ($parent -eq [IntPtr]::Zero -and $owner -eq [IntPtr]::Zero -and $pidOwner -eq $proc.Id) 'top-level owned by process' "parent=$parent owner=$owner pid=$pidOwner") -and $ok
 
     $ex = [int64][NoticeCheck.U32]::GetWindowLongPtrA($notice, $GWL_EXSTYLE)
-    $hasEx = (($ex -band $WS_EX_NOACTIVATE) -ne 0) -and (($ex -band $WS_EX_TRANSPARENT) -ne 0) -and (($ex -band $WS_EX_TOPMOST) -ne 0)
+    $hasEx = (($ex -band $WS_EX_LAYERED) -ne 0) -and (($ex -band $WS_EX_NOACTIVATE) -ne 0) -and (($ex -band $WS_EX_TRANSPARENT) -ne 0) -and (($ex -band $WS_EX_TOPMOST) -ne 0)
     $ok = (Assert-Check $hasEx 'extended style' ('0x{0:X8}' -f $ex)) -and $ok
 
     $affinity = 0
@@ -465,20 +466,38 @@ try {
 
     $clipWait = [Diagnostics.Stopwatch]::StartNew()
     $clips = @()
+    $savedNotices = @()
     while ($clipWait.ElapsedMilliseconds -lt 30000) {
+        $logNow = Get-LatestLog $debugDir $started
+        $logText = if ($logNow) { Read-SharedText $logNow.FullName } else { '' }
+        $savedNotices = @([regex]::Matches($logText, 'Notice: Saved \d+ s  (\S+)'))
         $clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4' -ErrorAction SilentlyContinue)
         $stable = $true
         foreach ($c in $clips) {
             try { $s = [IO.File]::Open($c.FullName, 'Open', 'Read', 'None'); $s.Dispose() } catch { $stable = $false }
         }
-        if ($clips.Count -ge 1 -and $stable -and $clipWait.ElapsedMilliseconds -gt 1500) { break }
+        if ($savedNotices.Count -ge 2 -and $stable -and $clipWait.ElapsedMilliseconds -gt 1500) { break }
         Start-Sleep -Milliseconds 100
     }
-    $clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4' | Sort-Object LastWriteTime)
+    $clips = @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4' | Sort-Object LastWriteTime, FullName)
     Write-Output "clips written : $($clips.Count)"
     $ok = (Assert-Check ($clips.Count -ge 1) 'a clip was written' $saveDir) -and $ok
-    if ($clips.Count -ge 1) {
-        $clip = $clips | Select-Object -Last 1
+    $byName = $null
+    if ($savedNotices.Count -ge 2) {
+        $secondName = $savedNotices[1].Groups[1].Value
+        $byName = $clips | Where-Object { $_.Name -eq $secondName } | Select-Object -Last 1
+    }
+    $byTime = $null
+    if ($clips.Count -ge 2 -and $clips[-1].LastWriteTime -gt $clips[0].LastWriteTime) { $byTime = $clips[-1] }
+    $clip = $byName
+    if (-not $clip) { $clip = $byTime }
+    $how = @()
+    if ($byName -and $clip -and $byName.FullName -eq $clip.FullName) { $how += "name=$($clip.Name)" }
+    if ($byTime -and $clip -and $byTime.FullName -eq $clip.FullName) { $how += "write=$($clip.LastWriteTime.ToString('HH:mm:ss.fff'))" }
+    if ($clips.Count -ge 2) { $how += "earlier=$($clips[0].Name) $($clips[0].LastWriteTime.ToString('HH:mm:ss.fff'))" }
+    $ident = if ($how.Count) { $how -join '; ' } else { "saved notices=$($savedNotices.Count) clips=$($clips.Count)" }
+    $ok = (Assert-Check ($null -ne $clip) 'clip check uses the second save' $ident) -and $ok
+    if ($clip) {
         $duration = [double](ffprobe -v error -show_entries format=duration -of csv=p=0 $clip.FullName)
         $vw = 0; $vh = 0
         $wh = ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 $clip.FullName
@@ -511,22 +530,6 @@ try {
         }
     }
 
-    Stop-App $proc
-    $proc = $null
-    if ($patch) { $patch.Close(); $patch = $null }
-
-    $text = [IO.File]::ReadAllText($ini, $ansi)
-    $text = Set-IniValue $text 'ReplayBuffer' 'Enabled' '0'
-    $text = Set-IniValue $text 'Recording' 'SavePath' $refuseDir
-    [IO.File]::WriteAllText($ini, $text, $ansi)
-    $startedOff = Get-Date
-    $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
-    $offReady = Wait-Log $debugDir $startedOff 'WM_DEFERRED_INIT: complete' 20000
-    if (-not $offReady) { throw 'Deferred init did not finish within 20 s.' }
-    Start-Sleep -Milliseconds 300
-    $free = [NoticeInput]::TryClaim([uint32]$saveKey)
-    $ok = (Assert-Check ($free -eq 0) 'save key free while replay is off' "RegisterHotKey error=$free") -and $ok
-
     $control = Find-Control $proc.Id
     if ($control -eq [IntPtr]::Zero) { throw 'Control window not found.' }
     $null = [NoticeCheck.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]1013, [IntPtr]::Zero)
@@ -542,10 +545,37 @@ try {
     $null = [NoticeInput]::SendMessage($settings, $WM_COMMAND, [IntPtr]4006, [IntPtr]::Zero)
     $null = [NoticeInput]::SendMessage($settings, 0x100, [IntPtr]$newKey, [IntPtr]::Zero)
     $rebindPattern = "Hotkey changed to VK=0x$('{0:X2}' -f $newKey)"
-    $rebindLog = Wait-Log $debugDir $startedOff $rebindPattern 5000
-    $null = [NoticeCheck.U32]::PostMessage($settings, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $rebindLog = Wait-Log $debugDir $started $rebindPattern 5000
     $oldAfter = [NoticeInput]::TryClaim([uint32]$saveKey)
-    $ok = (Assert-Check ($null -ne $rebindLog -and $oldAfter -eq 0) 'old save key free after rebind' "log=$($null -ne $rebindLog) RegisterHotKey error=$oldAfter") -and $ok
+    $newHeld = [NoticeInput]::TryClaim([uint32]$newKey)
+    $ok = (Assert-Check ($null -ne $rebindLog -and $oldAfter -eq 0) 'old save key free after rebind' "log=$($null -ne $rebindLog) RegisterHotKey error=$oldAfter replay=on") -and $ok
+    $ok = (Assert-Check ($newHeld -ne 0) 'new save key held after rebind' "RegisterHotKey error=$newHeld replay=on") -and $ok
+    $null = [NoticeCheck.U32]::PostMessage($settings, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $closeWait = [Diagnostics.Stopwatch]::StartNew()
+    while ($closeWait.ElapsedMilliseconds -lt 3000) {
+        $settingsOpen = $false
+        foreach ($h in (Get-ProcessWindows $proc.Id)) {
+            if ([NoticeCheck.U32]::GetDlgItem($h, 4006) -ne [IntPtr]::Zero) { $settingsOpen = $true; break }
+        }
+        if (-not $settingsOpen) { break }
+        Start-Sleep -Milliseconds 50
+    }
+
+    Stop-App $proc
+    $proc = $null
+    if ($patch) { $patch.Close(); $patch = $null }
+
+    $text = [IO.File]::ReadAllText($ini, $ansi)
+    $text = Set-IniValue $text 'ReplayBuffer' 'Enabled' '0'
+    $text = Set-IniValue $text 'Recording' 'SavePath' $refuseDir
+    [IO.File]::WriteAllText($ini, $text, $ansi)
+    $startedOff = Get-Date
+    $proc = Start-Process $Exe -WorkingDirectory $bin -PassThru
+    $offReady = Wait-Log $debugDir $startedOff 'WM_DEFERRED_INIT: complete' 20000
+    if (-not $offReady) { throw 'Deferred init did not finish within 20 s.' }
+    Start-Sleep -Milliseconds 300
+    $free = [NoticeInput]::TryClaim([uint32]$saveKey)
+    $ok = (Assert-Check ($free -eq 0) 'save key free while replay is off' "RegisterHotKey error=$free") -and $ok
 
     if ($markerKey) {
         Send-SaveKey $markerKey
