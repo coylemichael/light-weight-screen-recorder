@@ -13,8 +13,6 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Not layered. SetWindowDisplayAffinity rejects ULW_ALPHA windows, so a
- * layered notice would be baked into the next clip. */
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
@@ -77,7 +75,7 @@ static BOOL EnsureNoticeWindow(void) {
     }
 
     g_notice.wnd = CreateWindowExA(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         NOTICE_WINDOW_CLASS,
         NULL,
         WS_POPUP,
@@ -87,6 +85,8 @@ static BOOL EnsureNoticeWindow(void) {
         Notice_Shutdown();
         return FALSE;
     }
+    /* Full opacity. Layered + transparent is what makes the window click-through. */
+    SetLayeredWindowAttributes(g_notice.wnd, 0, 255, LWA_ALPHA);
     ApplyRoundedCorners(g_notice.wnd);
     return TRUE;
 }
@@ -229,12 +229,6 @@ static void PaintNotice(HDC hdc) {
 
 static LRESULT CALLBACK NoticeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-        case WM_NCHITTEST:
-            return HTTRANSPARENT;
-
-        case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATEANDEAT;
-
         case WM_ERASEBKGND:
             return 1;
 
