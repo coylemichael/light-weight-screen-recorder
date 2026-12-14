@@ -635,21 +635,13 @@ ReplaySaveResult ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
         return REPLAY_SAVE_NOT_READY;
     }
 
-    /* Reject if DXGI hasn't delivered a fresh frame recently while a window
-     * covers the whole output. Without this,
-     * an FSE game (Marathon, ARK, any DX11/12 exclusive-fullscreen title)
-     * causes Desktop Duplication to return WAIT_TIMEOUT continuously, and
-     * Capture_GetFrameTexture re-emits the cached pre-FSE texture at full
-     * fps until the ring buffer is entirely stale content. F5/auto-clip
-     * then dumps 30s of frozen pre-FSE pixels. Refusing here surfaces the
-     * problem (audible beep on F5, debug log line) instead of silently
-     * producing wrong clips. See CAPTURE_STALENESS_THRESHOLD_MS. */
+    /* No fresh DXGI frame while a window covers the output. Capture then
+     * re-emits the last texture, so the ring would be a frozen clip. Lock,
+     * UAC, sleep, and exclusive fullscreen all land here. */
     ULONGLONG msSinceFresh = Capture_GetMsSinceLastFreshFrame(&g_capture);
     if (msSinceFresh > CAPTURE_STALENESS_THRESHOLD_MS && ForegroundCoversCapturedOutput()) {
         ReplayLog("SaveAsync rejected: no fresh capture frame for %llu ms "
-                  "(>%d ms threshold) while the foreground window covers the captured output. "
-                  "Likely cause: the game is in fullscreen-exclusive mode (switch to borderless "
-                  "windowed). Buffer contents would be stale.\n",
+                  "(>%d ms threshold) while the foreground window covers the output\n",
                   msSinceFresh, CAPTURE_STALENESS_THRESHOLD_MS);
         return REPLAY_SAVE_STALE;
     }

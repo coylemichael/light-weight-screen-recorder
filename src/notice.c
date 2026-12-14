@@ -22,7 +22,7 @@
 #define NOTICE_MARGIN_X     24
 #define NOTICE_MARGIN_Y     72
 #define NOTICE_MIN_W        180
-#define NOTICE_MAX_W        520
+#define NOTICE_MAX_W        720
 #define NOTICE_HEIGHT       40
 #define NOTICE_TEXT_MAX     180
 
@@ -46,7 +46,7 @@ static const char* const kSaveResultText[] = {
     "Replay is not running",
     "Replay is not ready yet",
     "A save is already in progress",
-    "Capture is stale. Switch the game to borderless",
+    "No new frames are arriving from the screen. The clip was not saved.",
     "Replay has stopped. Open Settings."
 };
 C_ASSERT((sizeof(kSaveResultText) / sizeof(kSaveResultText[0])) == (REPLAY_SAVE_BUFFER_FAILED + 1));
