@@ -85,7 +85,6 @@ typedef struct {
     BOOL autoClipEnabled;            // Master switch for auto-clip
     BOOL autoClipShowRegions;        // Draw detection region overlay (debug/calibration)
     int autoClipDelaySec;            // Seconds to wait after kill before saving (0-30)
-    int autoClipBeforeSec;           // Seconds kept before the first kill (0 = whole buffer, max 120)
     
     // Last capture area (for quick re-record)
     RECT lastCaptureRect;

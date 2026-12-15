@@ -1,6 +1,5 @@
 <#
-Checks clip length on the real lwsr.exe: the short-clip key, the whole-buffer save key, the auto-clip
-"before kill" length, and a manual save absorbing a pending auto-clip.
+Checks clip length on the real lwsr.exe: the short-clip key, the whole-buffer save key and auto-clip.
 Talks to lwsr.exe only by posting messages to its own control window and reading its ini, log and
 clips. Sends no keyboard or mouse input. Backs up bin\lwsr_config.ini and restores it.
 Needs NVENC and ffprobe on PATH.
@@ -155,7 +154,7 @@ try {
     $text = Set-IniValue $text 'ReplayBuffer' 'ShortClipSeconds' '8'
     $baseText = $text
 
-    $proc = Start-App @{ 'ReplayBuffer.Enabled' = '1'; 'AutoClip.BeforeSec' = '5'; 'AutoClip.DelaySec' = '0' }
+    $proc = Start-App @{ 'ReplayBuffer.Enabled' = '1'; 'AutoClip.DelaySec' = '0' }
     if (-not (Wait-Log $runStarted 'ready for saves' 45000)) { throw 'Replay buffer did not become ready within 45 s.' }
     $control = Find-Control $proc.Id
     if (-not $control) { throw 'No control window.' }
@@ -191,28 +190,7 @@ try {
     $ok = (Assert-Check ($null -ne $clip -and (Get-Clips).Count -eq $before + 1) 'auto-clip wrote one clip' '') -and $ok
     if ($clip) {
         $f = Get-ClipFacts $clip.FullName
-        $ok = (Assert-Check ((Test-InRange $f.Seconds 5.0 5.6) -and $f.Name -like 'AutoClip*') 'auto-clip is BeforeSec 5 + delay 0 (5.0 to 5.6 s)' "$($f.Seconds) s $($f.Name)") -and $ok
-    }
-    Stop-App $proc; $proc = $null
-
-    $proc = Start-App @{ 'ReplayBuffer.Enabled' = '1'; 'AutoClip.BeforeSec' = '10'; 'AutoClip.DelaySec' = '6' }
-    if (-not (Wait-Log $runStarted 'ready for saves' 45000)) { throw 'Replay buffer did not become ready within 45 s.' }
-    $control = Find-Control $proc.Id
-    Start-Sleep -Seconds 15
-    $before = (Get-Clips).Count
-    Send-AutoClip $control
-    Start-Sleep -Seconds 2
-    Send-Hotkey $control $HOTKEY_REPLAY_SHORT_SAVE
-    $clip = Wait-NewClip $before 20000
-    Start-Sleep -Seconds 9
-    $log = Get-LogText $runStarted
-    $count = (Get-Clips).Count - $before
-    $ok = (Assert-Check ($count -eq 1) 'auto-clip then manual save wrote exactly one clip, 9 s after the 6 s delay' "clips=$count") -and $ok
-    $ok = (Assert-Check ($log -match 'Manual save absorbed the pending auto-clip') 'absorb line in the log' '') -and $ok
-    $ok = (Assert-Check ($log -notmatch 'Auto-clip save started') 'no auto-clip save started' '') -and $ok
-    if ($clip) {
-        $f = Get-ClipFacts $clip.FullName
-        $ok = (Assert-Check ((Test-InRange $f.Seconds 12.0 12.6) -and $f.Name -like 'Replay*') 'absorbed clip is the longer length, BeforeSec 10 + 2 s, named as a manual save' "$($f.Seconds) s $($f.Name)") -and $ok
+        $ok = (Assert-Check ((Test-InRange $f.Seconds 15.0 21.0) -and $f.Name -like 'AutoClip*') 'auto-clip is the buffered length (15 to 21 s)' "$($f.Seconds) s $($f.Name)") -and $ok
     }
     Stop-App $proc; $proc = $null
 

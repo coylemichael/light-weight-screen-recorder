@@ -430,9 +430,6 @@ void Logger_Log(const char* fmt, ...);
 #define AUTOCLIP_COOLDOWN_MAX_SEC       30
 #define AUTOCLIP_DELAY_MIN_SEC          0
 #define AUTOCLIP_DELAY_MAX_SEC          30
-/* Seconds an auto-clip keeps before the first kill; 0 keeps the whole buffer. */
-#define AUTOCLIP_BEFORE_MIN_SEC         0
-#define AUTOCLIP_BEFORE_MAX_SEC         120
 
 /* ============================================================================
  * FALLBACK FILE PATHS

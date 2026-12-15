@@ -188,7 +188,6 @@ static void test_config(const char* iniPath) {
     Config_Load(&cfg);
     EXPECT(cfg.replayShortSaveKey == VK_F7);
     EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_DEFAULT_SECS);
-    EXPECT(cfg.autoClipBeforeSec == 0);
     EXPECT(cfg.replayFPS == DEFAULT_FPS);
     EXPECT(cfg.replayDuration == REPLAY_DURATION_MIN_SECS);
     EXPECT(cfg.quality == QUALITY_MEDIUM);
@@ -779,15 +778,6 @@ static void test_frame_buffer_trim(void) {
     FrameBuffer_Shutdown(&buf);
 }
 
-static void test_combine_clip_seconds(void) {
-    EXPECT(Util_CombineClipSeconds(0, 0) == 0);
-    EXPECT(Util_CombineClipSeconds(0, 30) == 0);
-    EXPECT(Util_CombineClipSeconds(30, 0) == 0);
-    EXPECT(Util_CombineClipSeconds(30, 15) == 30);
-    EXPECT(Util_CombineClipSeconds(15, 30) == 30);
-    EXPECT(Util_CombineClipSeconds(20, 20) == 20);
-}
-
 static void test_clip_length_config(const char* iniPath) {
     AppConfig cfg;
 
@@ -795,35 +785,27 @@ static void test_clip_length_config(const char* iniPath) {
     EXPECT(write_ini(iniPath, "Markers", "Key", "117"));
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "120"));
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "45"));
-    EXPECT(write_ini(iniPath, "AutoClip", "BeforeSec", "20"));
     Config_Load(&cfg);
     EXPECT(cfg.replayShortSaveKey == 120);
     EXPECT(cfg.replayShortClipSeconds == 45);
-    EXPECT(cfg.autoClipBeforeSec == 20);
 
     cfg.replayShortSaveKey = 0;
     cfg.replayShortClipSeconds = 600;
-    cfg.autoClipBeforeSec = 120;
     Config_Save(&cfg);
     Config_Load(&cfg);
     EXPECT(cfg.replayShortSaveKey == 0);
     EXPECT(cfg.replayShortClipSeconds == 600);
-    EXPECT(cfg.autoClipBeforeSec == 120);
 
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "4"));
-    EXPECT(write_ini(iniPath, "AutoClip", "BeforeSec", "-1"));
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "300"));
     Config_Load(&cfg);
     EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_MIN_SECS);
-    EXPECT(cfg.autoClipBeforeSec == AUTOCLIP_BEFORE_MIN_SEC);
     EXPECT(cfg.replayShortSaveKey == VK_F7);
 
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "601"));
-    EXPECT(write_ini(iniPath, "AutoClip", "BeforeSec", "121"));
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "116"));
     Config_Load(&cfg);
     EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_MAX_SECS);
-    EXPECT(cfg.autoClipBeforeSec == AUTOCLIP_BEFORE_MAX_SEC);
     EXPECT(cfg.replayShortSaveKey == 0);
 
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "117"));
@@ -847,7 +829,6 @@ int main(void) {
     test_config(iniPath);
     test_clip_length_config(iniPath);
     test_frame_buffer_trim();
-    test_combine_clip_seconds();
     test_markers();
     test_profiles(exeDir);
     test_clip_pick();

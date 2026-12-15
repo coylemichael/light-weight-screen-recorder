@@ -74,10 +74,6 @@ int Util_Utf8ToWide(const char* utf8, WCHAR* wide, int maxLen);
 // of bug — always use this helper instead of inlining the math.
 LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGER freq);
 
-// The length of one clip that covers two save requests. A length is in seconds,
-// and 0 means the whole buffer, so 0 wins; otherwise the longer one does.
-int Util_CombineClipSeconds(int a, int b);
-
 // Top-left corner for a window of this size placed by an anchor: centred under
 // it, above it when it does not fit below, and kept inside work left to right.
 POINT Util_PlaceByAnchor(RECT anchor, int width, int height, RECT work, int gap);

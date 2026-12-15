@@ -839,69 +839,6 @@ static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
     }
     layout->y += layout->rowH;
     
-    /* Before kill */
-    ctl = CreateWindowW(L"STATIC", L"Before kill (sec)",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    {
-        char bfBuf[16];
-        snprintf(bfBuf, sizeof(bfBuf), "%d", g_config.autoClipBeforeSec);
-        ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | ES_NUMBER | ES_CENTER,
-            layout->controlX + 155, layout->y + 2, 40, 20, hwnd, (HMENU)ID_LBL_AUTOCLIP_BEFORE, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
-        SetWindowTextA(ctl, bfBuf);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    }
-    ctl = CreateWindowW(TRACKBAR_CLASSW, L"",
-        WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
-        layout->controlX, layout->y, 150, 26, hwnd, (HMENU)ID_SLD_AUTOCLIP_BEFORE, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, TBM_SETRANGE, TRUE, MAKELPARAM(AUTOCLIP_BEFORE_MIN_SEC, AUTOCLIP_BEFORE_MAX_SEC));
-    SendMessage(ctl, TBM_SETPOS, TRUE, g_config.autoClipBeforeSec);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    ctl = CreateWindowW(L"STATIC", L"0 = whole buffer",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 200, layout->y, 120, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    layout->y += layout->rowH;
-    
-    /* Save delay label */
-    ctl = CreateWindowW(L"STATIC", L"After kill (sec)",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Save delay value label */
-    {
-        char dlBuf[16];
-        snprintf(dlBuf, sizeof(dlBuf), "%d", g_config.autoClipDelaySec);
-        ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | ES_NUMBER | ES_CENTER,
-            layout->controlX + 155, layout->y + 2, 40, 20, hwnd, (HMENU)ID_LBL_AUTOCLIP_DELAY, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
-        SetWindowTextA(ctl, dlBuf);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    }
-    
-    /* Save delay slider */
-    ctl = CreateWindowW(TRACKBAR_CLASSW, L"",
-        WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
-        layout->controlX, layout->y, 150, 26, hwnd, (HMENU)ID_SLD_AUTOCLIP_DELAY, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, TBM_SETRANGE, TRUE, MAKELPARAM(AUTOCLIP_DELAY_MIN_SEC, AUTOCLIP_DELAY_MAX_SEC));
-    SendMessage(ctl, TBM_SETPOS, TRUE, g_config.autoClipDelaySec);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    layout->y += layout->rowH;
 }
 
 /**
@@ -1839,8 +1776,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 case ID_LBL_AUDIO_VOL1:
                 case ID_LBL_AUDIO_VOL2:
                 case ID_LBL_AUDIO_VOL3:
-                case ID_LBL_AUTOCLIP_DELAY:
-                case ID_LBL_AUTOCLIP_BEFORE:
                     if (HIWORD(wParam) == EN_KILLFOCUS) {
                         int ctrlId = LOWORD(wParam);
                         char buf[16];
@@ -1852,9 +1787,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         switch (ctrlId) {
                             case ID_LBL_AUDIO_VOL1:        sliderId = ID_SLD_AUDIO_VOLUME1;     target = &g_config.audioVolume1; break;
                             case ID_LBL_AUDIO_VOL2:        sliderId = ID_SLD_AUDIO_VOLUME2;     target = &g_config.audioVolume2; break;
-                            case ID_LBL_AUDIO_VOL3:        sliderId = ID_SLD_AUDIO_VOLUME3;     target = &g_config.audioVolume3; break;
-                            case ID_LBL_AUTOCLIP_BEFORE:   sliderId = ID_SLD_AUTOCLIP_BEFORE;   target = &g_config.autoClipBeforeSec; break;
-                            default:                       sliderId = ID_SLD_AUTOCLIP_DELAY;    target = &g_config.autoClipDelaySec; break;
+                            default:                       sliderId = ID_SLD_AUDIO_VOLUME3;     target = &g_config.audioVolume3; break;
                         }
                         HWND slider = GetDlgItem(hwnd, sliderId);
                         int lo = (int)SendMessage(slider, TBM_GETRANGEMIN, 0, 0);
@@ -1897,14 +1830,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 if (LOWORD(wParam) != TB_THUMBTRACK) {
                     CommitSelectedCooldown(hwnd, pos);
                 }
-            } else if (ctrlId == ID_SLD_AUTOCLIP_DELAY) {
-                g_config.autoClipDelaySec = pos;
-                snprintf(buf, sizeof(buf), "%d", pos);
-                SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_DELAY), buf);
-            } else if (ctrlId == ID_SLD_AUTOCLIP_BEFORE) {
-                g_config.autoClipBeforeSec = pos;
-                snprintf(buf, sizeof(buf), "%d", pos);
-                SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_BEFORE), buf);
             }
             return 0;
         }

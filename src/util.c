@@ -179,11 +179,6 @@ LONGLONG Util_QpcDeltaToHns(LARGE_INTEGER end, LARGE_INTEGER start, LARGE_INTEGE
     return seconds * 10000000LL + (remainder * 10000000LL) / freq.QuadPart;
 }
 
-int Util_CombineClipSeconds(int a, int b) {
-    if (a == 0 || b == 0) return 0;
-    return a > b ? a : b;
-}
-
 POINT Util_PlaceByAnchor(RECT anchor, int width, int height, RECT work, int gap) {
     POINT at;
     at.x = (anchor.left + anchor.right - width) / 2;
