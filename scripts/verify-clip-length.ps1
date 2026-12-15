@@ -9,6 +9,8 @@ Checks clip length by game profile on the real lwsr.exe.
   - A [Game.verifytest] profile for the picked process is used by the next press (INCONCLUSIVE when
     nothing was picked).
   - With replay off, the save key is refused at the press and the short key is not held.
+  - The short key and then at once the save key with after 0 leave two clips.
+  - Close two seconds into a 6 s wait leaves one playable clip under its final name of about before + 2 s.
 Talks to lwsr.exe only by posting messages to its own control window and reading its ini, log and
 clips. Sends no keyboard or mouse input. Backs up bin\lwsr_config.ini and restores it on every exit.
 Needs NVENC and ffprobe on PATH.
@@ -86,6 +88,20 @@ function Set-IniValue([string]$text, [string]$section, [string]$key, [string]$va
     $lines -join "`r`n"
 }
 function Get-Clips { @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4' | Where-Object Name -notmatch $tempClipName | Sort-Object LastWriteTime) }
+function Get-TempClips { @(Get-ChildItem $saveDir -Recurse -Filter '*.mp4' | Where-Object Name -match $tempClipName) }
+function Wait-ClipCount([int]$count, [int]$timeoutMs) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        $clips = Get-Clips
+        if ($clips.Count -ge $count) {
+            $closed = $true
+            foreach ($c in $clips) { try { $s = [IO.File]::Open($c.FullName, 'Open', 'Read', 'None'); $s.Dispose() } catch { $closed = $false } }
+            if ($closed) { return $clips }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    @(Get-Clips)
+}
 function Get-SavesDone { ([regex]::Matches((Get-LogText $runStarted), '_SAVE_COMPLETE')).Count }
 function Wait-NewClip([int]$before, [int]$timeoutMs) {
     $doneBefore = Get-SavesDone
@@ -248,6 +264,33 @@ try {
         $ok = (Check-Clip $clip 10.0 11.0 'verifytest clip is before 7 + after 3 (10 to 11 s)' '*') -and $ok
         Stop-App $proc; $proc = $null
     }
+
+    $proc = Start-Buffering @{ 'ReplayBuffer|Enabled' = '1'; 'Game.default|AfterSec' = '0' }
+    Start-Sleep -Seconds 12
+    $before = (Get-Clips).Count
+    Send-Hotkey $HOTKEY_REPLAY_SHORT_SAVE
+    Send-Hotkey $HOTKEY_REPLAY_SAVE
+    $null = Wait-ClipCount ($before + 2) 30000
+    Start-Sleep -Seconds 2
+    $new = @(Get-Clips | Select-Object -Skip $before)
+    $ok = (Assert-Check ($new.Count -eq 2) 'short key then at once the save key with after 0 wrote two clips' "clips=$($new.Count)") -and $ok
+    $lengths = @($new | ForEach-Object { (Get-ClipFacts $_.FullName).Seconds } | Sort-Object)
+    $ok = (Assert-Check ($lengths.Count -eq 2 -and (Test-InRange $lengths[0] 6.0 7.0) -and (Test-InRange $lengths[1] 8.0 9.0)) 'they are the save (6 to 7 s) and the short clip (8 to 9 s)' "$($lengths -join ' s, ') s") -and $ok
+    Stop-App $proc; $proc = $null
+
+    $proc = Start-Buffering @{ 'ReplayBuffer|Enabled' = '1'; 'Game.default|AfterSec' = '6' }
+    Start-Sleep -Seconds 12
+    $before = (Get-Clips).Count
+    Send-Hotkey $HOTKEY_REPLAY_SAVE
+    Start-Sleep -Seconds 2
+    $null = [ClipLength.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_CLOSE, [IntPtr]::Zero)
+    $exited = $proc.WaitForExit(60000)
+    $ok = (Assert-Check $exited 'Close two seconds into a 6 s wait ended the app' '') -and $ok
+    if ($exited) { $proc = $null }
+    $new = @(Get-Clips | Select-Object -Skip $before)
+    $temp = @(Get-TempClips)
+    $ok = (Assert-Check ($new.Count -eq 1 -and $temp.Count -eq 0) 'Close during the wait left one clip under its final name' "clips=$($new.Count) temporary=$($temp.Count)") -and $ok
+    $ok = (Check-Clip $(if ($new.Count) { $new[-1] }) 8.0 10.0 'clip written at Close is before 6 + about 2 s (8 to 10 s)' 'Replay*') -and $ok
 
     $proc = Start-App @{ 'ReplayBuffer|Enabled' = '0' }
     if (-not (Wait-Log $runStarted 'WM_DEFERRED_INIT: complete' 20000)) { throw 'Deferred init did not finish within 20 s.' }
