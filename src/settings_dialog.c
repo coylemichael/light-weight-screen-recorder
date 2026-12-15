@@ -1369,7 +1369,6 @@ static DWORD WINAPI ReplayReloadWorker(LPVOID param) {
  * Requests during a run make the worker loop again; it re-reads g_config
  * each pass, so the final values win. */
 static void ScheduleReplayReload(const char* reason) {
-    Overlay_FlushPendingClip();
     if (InterlockedIncrement(&s_replayReloadRequests) != 1) {
         Logger_Log("ScheduleReplayReload(%s): reload in flight, worker will run again\n",
                    reason ? reason : "?");

@@ -102,7 +102,7 @@ CaptureState g_capture;
 /*
  * Instant replay circular buffer state.
  * Thread Access: [Main thread for control, Buffer thread for capture]
- * Synchronization: Uses events (hReadyEvent, hSaveRequestEvent, etc.)
+ * Synchronization: events (hReadyEvent, hStopEvent) and clipLock for the clips
  * Lifetime: Program duration
  */
 ReplayBufferState g_replayBuffer;

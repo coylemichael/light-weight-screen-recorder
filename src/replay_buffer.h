@@ -15,6 +15,7 @@
 #include "constants.h"    // For MAX_AUDIO_SAMPLES
 #include "markers.h"
 #include "aac_encoder.h"  // For AACEncoderError
+#include "clip_request.h"
 
 // Minimum frames required before save is allowed (1 second worth)
 #define MIN_FRAMES_FOR_SAVE 30
@@ -50,15 +51,12 @@ typedef struct {
     
     // Event-based synchronization (proper cross-thread coordination)
     HANDLE hReadyEvent;         // Signaled when capture loop is running and has frames
-    HANDLE hSaveRequestEvent;   // Signaled by UI to request save
-    HANDLE hSaveCompleteEvent;  // Signaled by buffer thread when save done
     HANDLE hStopEvent;          // Signaled to request shutdown
-    
-    // Save parameters (protected by hSaveRequestEvent sequencing)
-    char savePath[MAX_PATH];
-    int saveMaxSeconds;         // Clip length; 0 = the whole buffer
-    volatile LONG saveSuccess;  // Result of last save (BOOL stored as LONG for Interlocked ops)
-    volatile LONG savePending;  // CAS guard: 1 while a save is queued/in-flight, 0 otherwise
+
+    // Every clip from its trigger until its file is closed. clipLock guards
+    // clips and is a leaf lock: no other lock is taken while it is held.
+    CRITICAL_SECTION clipLock;
+    ClipQueue clips;
 
     // Legacy compatibility
     BOOL isBuffering;
@@ -76,10 +74,6 @@ typedef struct {
     
     // Markers
     MarkerList markers;
-    
-    // Async save completion notification
-    HWND notifyWindow;          // Window to receive WM_REPLAY_SAVE_COMPLETE
-    UINT notifyMessage;         // Custom message ID (WM_USER + N)
     
     // Auto-clip: window to receive kill detector messages (WM_AUTOCLIP_*)
     HWND autoClipWnd;
@@ -108,7 +102,7 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state);
  * avoid the documented deadlock on shared NVENC state. Thread-safe. */
 BOOL ReplayBuffer_IsActive(const ReplayBufferState* state);
 
-/* Why ReplayBuffer_SaveAsync did not start a save, or STARTED when it did. */
+/* Why ReplayBuffer_Trigger refused a trigger, or STARTED when it took it. */
 typedef enum {
     REPLAY_SAVE_STARTED = 0,
     REPLAY_SAVE_NOT_BUFFERING,
@@ -118,19 +112,22 @@ typedef enum {
     REPLAY_SAVE_BUFFER_FAILED
 } ReplaySaveStatus;
 
-/* REPLAY_SAVE_STARTED when the buffer can take a save now: it is buffering,
- * capturing and holds enough frames. Otherwise why it cannot. */
-ReplaySaveStatus ReplayBuffer_SaveReadiness(ReplayBufferState* state);
-
-/* Returns immediately. Posts notifyMessage when a started save finishes.
- * maxSeconds is the clip length; 0 saves the whole buffer. */
-ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, int maxSeconds,
-                                        HWND notifyWindow, UINT notifyMessage);
+/* One trigger of a clip; returns at once. The buffer, saving and capture
+ * are checked here and not again when the clip is due. Once this returns
+ * STARTED the buffer thread owns the clip: it takes the snapshot when the
+ * clip is due, or when the buffer stops, and posts target->notifyMsg to
+ * target->notifyWnd when the file is closed or the write failed. join and
+ * msLeft say whether it joined a waiting clip and how long until it is due. */
+ReplaySaveStatus ReplayBuffer_Trigger(ReplayBufferState* state, ClipTrigger kind,
+                                      int beforeSec, int afterSec, const ClipTarget* target,
+                                      ClipJoin* join, ULONGLONG* msLeft);
 
 /* lParam of a successful save's completion message, or NULL if it could not be
- * allocated. path names the file that holds the clip. The receiver frees it. */
+ * allocated. path names the file that holds the clip; endMs is the
+ * GetTickCount64 at its last frame. The receiver frees it. */
 typedef struct ReplaySaveResult {
     ULONGLONG clipMs;
+    ULONGLONG endMs;
     char path[MAX_PATH];
 } ReplaySaveResult;
 

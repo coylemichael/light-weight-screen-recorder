@@ -1024,23 +1024,37 @@ static void test_clip_length_config(const char* iniPath) {
 
 #define T0 5000000ULL  /* GetTickCount64 is not 0 at a press */
 
+static ClipTarget make_target(const char* path, UINT msg) {
+    ClipTarget t;
+    memset(&t, 0, sizeof(t));
+    strncpy(t.path, path, sizeof(t.path) - 1);
+    t.notifyWnd = (HWND)(ULONG_PTR)0x1234;
+    t.notifyMsg = msg;
+    return t;
+}
+
 static void test_clip_request(void) {
     ClipRequest req;
+    ClipTarget desktop = make_target("Desktop", 1);
+    ClipTarget marathon = make_target("Marathon", 1);
+    ClipTarget other = make_target("Other", 1);
+    ClipTarget kill = make_target("Marathon_Kill", 2);
+    ClipTarget otherKill = make_target("Other_Kill", 2);
 
     ClipRequest_Clear(&req);
     EXPECT(req.state == CLIP_IDLE);
 
     /* after 0: due at the press, length = before. */
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 0, "Desktop", T0) == CLIP_STARTED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 0, &desktop, T0) == CLIP_STARTED);
     EXPECT(req.state == CLIP_PENDING && req.manual);
     EXPECT(ClipRequest_MsLeft(&req, T0) == 0);
     EXPECT(ClipRequest_Seconds(&req, 90, T0) == 60);
-    EXPECT(strcmp(req.name, "Desktop") == 0);
+    EXPECT(strcmp(req.target.path, "Desktop") == 0 && req.target.notifyMsg == 1);
     ClipRequest_Clear(&req);
     EXPECT(req.state == CLIP_IDLE);
 
     /* after is seconds; the due time is milliseconds. */
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, "Marathon", T0) == CLIP_STARTED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, &marathon, T0) == CLIP_STARTED);
     EXPECT(ClipRequest_MsLeft(&req, T0) == 20000);
     EXPECT(ClipRequest_MsLeft(&req, T0 + 19999) == 1);
     EXPECT(ClipRequest_MsLeft(&req, T0 + 20000) == 0);
@@ -1051,52 +1065,108 @@ static void test_clip_request(void) {
     EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 20500) == 141);
 
     /* A second press extends the due time and the clip, still one request. */
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, "Other", T0 + 10000) == CLIP_JOINED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, &other, T0 + 10000) == CLIP_EXTENDED);
     EXPECT(req.firstMs == T0);
     EXPECT(ClipRequest_MsLeft(&req, T0 + 10000) == 20000);
-    EXPECT(strcmp(req.name, "Marathon") == 0);
+    EXPECT(strcmp(req.target.path, "Marathon") == 0);
     /* Capped to the buffer: the newest footage wins. */
     EXPECT(ClipRequest_Seconds(&req, 140, T0 + 30000) == 140);
     EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 30000) == 150);
 
     /* A shorter after never pulls the due time in, and after 0 joins too. */
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 5, 0, "x", T0 + 11000) == CLIP_JOINED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 5, 0, &other, T0 + 11000) == CLIP_EXTENDED);
     EXPECT(ClipRequest_MsLeft(&req, T0 + 11000) == 19000);
     EXPECT(req.beforeSec == 120);
     ClipRequest_Clear(&req);
 
     /* An auto-clip pending, a press joins: the longer before wins, the press
-     * names the file and makes it manual. */
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, "Marathon_Kill", T0) == CLIP_STARTED);
+     * names the file, takes the notification and makes it manual. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, &kill, T0) == CLIP_STARTED);
     EXPECT(!req.manual);
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 5, "Marathon", T0 + 2000) == CLIP_JOINED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 5, &marathon, T0 + 2000) == CLIP_JOINED);
     EXPECT(req.manual);
-    EXPECT(strcmp(req.name, "Marathon") == 0);
+    EXPECT(strcmp(req.target.path, "Marathon") == 0 && req.target.notifyMsg == 1);
     EXPECT(req.beforeSec == 60);
     EXPECT(ClipRequest_MsLeft(&req, T0 + 2000) == 13000);
     EXPECT(ClipRequest_Seconds(&req, 75, T0 + 15000) == 75);
-    /* A later kill joins and keeps the press's name. */
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, "Marathon_Kill", T0 + 14000) == CLIP_JOINED);
-    EXPECT(strcmp(req.name, "Marathon") == 0);
+    /* A later kill joins and keeps the press's target. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, &kill, T0 + 14000) == CLIP_EXTENDED);
+    EXPECT(strcmp(req.target.path, "Marathon") == 0 && req.target.notifyMsg == 1);
     EXPECT(ClipRequest_MsLeft(&req, T0 + 14000) == 15000);
     ClipRequest_Clear(&req);
 
     /* Two kills: one clip named by the first. */
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, "Marathon_Kill", T0) == CLIP_STARTED);
-    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, "Other_Kill", T0 + 5000) == CLIP_JOINED);
-    EXPECT(!req.manual && strcmp(req.name, "Marathon_Kill") == 0);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, &kill, T0) == CLIP_STARTED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, &otherKill, T0 + 5000) == CLIP_JOINED);
+    EXPECT(!req.manual && strcmp(req.target.path, "Marathon_Kill") == 0);
     EXPECT(ClipRequest_Seconds(&req, 90, T0 + 35000) == 65);
-
-    /* Retrying stops only once the first trigger has left the buffer. */
-    EXPECT(!ClipRequest_Expired(&req, 90, T0 + 35000));
-    EXPECT(!ClipRequest_Expired(&req, 90, T0 + 89999));
-    EXPECT(ClipRequest_Expired(&req, 90, T0 + 90000));
     ClipRequest_Clear(&req);
 
-    /* A NULL name is an empty tag. */
+    /* A NULL target is empty. */
     EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 6, 4, NULL, T0) == CLIP_STARTED);
-    EXPECT(req.name[0] == '\0');
+    EXPECT(req.target.path[0] == '\0' && req.target.notifyWnd == NULL);
     EXPECT(ClipRequest_Seconds(&req, 10, T0 + 4000) == 10);
+}
+
+static void test_clip_queue(void) {
+    ClipQueue q;
+    ClipOrder order;
+    ClipJoin join;
+    ULONGLONG msLeft;
+    ClipTarget profile = make_target("Replay_profile.mp4", 1);
+    ClipTarget shortClip = make_target("Replay_short.mp4", 1);
+    ClipTarget kill = make_target("AutoClip_kill.mp4", 2);
+
+    memset(&q, 0, sizeof(q));
+    /* Closed until the buffer loop opens it. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 4, &profile, T0, &join, &msLeft) == CLIP_QUEUE_CLOSED);
+    ClipQueue_Open(&q);
+
+    /* A save with after 4 waits; nothing is due until then. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 4, &profile, T0, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+    EXPECT(join == CLIP_STARTED && msLeft == 4000);
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 3999, &order));
+
+    /* The short key during the wait is its own clip, due at once, with no after. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SHORT_KEY, 8, 30, &shortClip, T0 + 1000, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+    EXPECT(join == CLIP_STARTED && msLeft == 0);
+    EXPECT(ClipQueue_TakeDue(&q, 60, T0 + 1000, &order));
+    EXPECT(order.seconds == 8 && strcmp(order.target.path, "Replay_short.mp4") == 0);
+    EXPECT(q.jobs == 1);
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 1000, &order));
+
+    /* One file writing and one clip waiting fill both places: a new clip is
+     * refused at the trigger, a join is not. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SHORT_KEY, 8, 0, &shortClip, T0 + 1500, &join, &msLeft) == CLIP_QUEUE_FULL);
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_AUTO_CLIP, 6, 4, &kill, T0 + 2000, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+    EXPECT(join == CLIP_EXTENDED && msLeft == 4000);
+
+    /* Due at the joined time: before 6 plus 6 s since the press. */
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 5999, &order));
+    EXPECT(ClipQueue_TakeDue(&q, 60, T0 + 6000, &order));
+    EXPECT(order.seconds == 12 && strcmp(order.target.path, "Replay_profile.mp4") == 0);
+    EXPECT(q.jobs == 2);
+
+    /* Running and queued: every new clip is refused until one file closes. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 4, &profile, T0 + 6500, &join, &msLeft) == CLIP_QUEUE_FULL);
+    ClipQueue_JobDone(&q);
+    EXPECT(q.jobs == 1);
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 6, &profile, T0 + 7000, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+
+    /* Closing refuses triggers and makes every waiting clip due at its current length. */
+    ClipQueue_Close(&q);
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_AUTO_CLIP, 6, 4, &kill, T0 + 9000, &join, &msLeft) == CLIP_QUEUE_CLOSED);
+    EXPECT(ClipQueue_TakeDue(&q, 60, T0 + 9000, &order));
+    EXPECT(order.seconds == 8 && strcmp(order.target.path, "Replay_profile.mp4") == 0);
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 9000, &order));
+    EXPECT(q.jobs == 2);
+    ClipQueue_JobDone(&q);
+    ClipQueue_JobDone(&q);
+    EXPECT(q.jobs == 0);
+
+    /* Reopened for the next run with nothing waiting. */
+    ClipQueue_Open(&q);
+    EXPECT(q.open && !ClipQueue_TakeDue(&q, 60, T0 + 9000, &order));
 }
 
 #undef T0
@@ -1112,6 +1182,7 @@ int main(void) {
     printf("config ini: %s\n", iniPath);
     test_util();
     test_clip_request();
+    test_clip_queue();
     test_clip_names();
     test_clip_publish();
     test_clip_publish_with_reader();

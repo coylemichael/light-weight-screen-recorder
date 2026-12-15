@@ -34,10 +34,6 @@ void UpdateReplayPreview(void);
 // Save the current area selector position to config
 void SaveAreaSelectorPosition(void);
 
-// Writes the clip waiting for its after time now, at its current length.
-// Call on the UI thread before anything stops the replay buffer.
-void Overlay_FlushPendingClip(void);
-
 /* Control panel button IDs - shared with settings_dialog.c for cross-window
  * invalidation (e.g. settings dialog refreshes mode buttons on close). */
 #define ID_MODE_AREA       1001
