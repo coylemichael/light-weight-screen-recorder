@@ -126,6 +126,10 @@ static DWORD WINAPI BufferThreadProc(LPVOID param);
 
 #define ENCODE_FAIL_LIMIT 300
 
+/* How long Stop keeps waiting while clips are still being written. Close
+ * stops the watchdog first, so this can pass its 30 s. */
+#define STOP_SAVE_WAIT_MS 120000
+
 /* Callback for draining completed encoded frames into sample buffer */
 /* Called from NVENC output thread - must be thread-safe */
 static void DrainCallback(EncodedFrame* frame, void* userData) {
@@ -576,10 +580,10 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
          * audio-capture stop (3s mix + 3s/source = up to 12s theoretical but
          * < 3s in practice), and NVENC destroy (no inner timeout). */
         DWORD waitResult = WaitForSingleObject(state->bufferThread, 10000);
-        if (waitResult == WAIT_TIMEOUT && ClipsBeingWritten(state)) {
-            /* The buffer thread exits after the clips it is writing. 20 s in all
-             * stays under the 30 s watchdog when Close calls this on the UI thread. */
-            ReplayLog("ReplayBuffer_Stop: clips are still being written, waiting up to 10 s more\n");
+        /* The buffer thread exits after the clips it is writing */
+        for (DWORD waited = 10000; waitResult == WAIT_TIMEOUT && waited < STOP_SAVE_WAIT_MS &&
+                                   ClipsBeingWritten(state); waited += 10000) {
+            ReplayLog("ReplayBuffer_Stop: clips are still being written, waiting 10 s more\n");
             waitResult = WaitForSingleObject(state->bufferThread, 10000);
         }
         
@@ -1724,6 +1728,17 @@ static void BufferThread_TakeDueClips(ReplayBufferState* state, ReplayVideoState
     }
 }
 
+/* Every way out of the capture loop passes here before the ring is torn
+ * down. No trigger is taken after it, and a waiting clip is snapshot now at
+ * its current length. The files are finished in BufferThread_CleanupRun. */
+static void BufferThread_CloseClips(ReplayBufferState* state, ReplayVideoState* video,
+                                    ReplayAudioState* audio, BufferSaveSlots* slots) {
+    EnterCriticalSection(&state->clipLock);
+    ClipQueue_Close(&state->clips);
+    LeaveCriticalSection(&state->clipLock);
+    BufferThread_TakeDueClips(state, video, audio, slots);
+}
+
 static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
                                           CaptureState* capture,
                                           int* captureNullCount) {
@@ -2123,9 +2138,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
         /* No Sleep() needed - WaitForMultipleObjects provides timing */
     }
     
-    EnterCriticalSection(&state->clipLock);
-    ClipQueue_Close(&state->clips);
-    LeaveCriticalSection(&state->clipLock);
+    BufferThread_CloseClips(state, video, audio, &slots);
     BufferThread_CleanupRun(state, &slots, &autoClip, audio, audioActive, video, &gpuConverter,
                             timerPeriodActive, coInitialized);
     return 0;

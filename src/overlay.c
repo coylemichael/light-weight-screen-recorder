@@ -2109,8 +2109,10 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         Overlay_StopRecording();
                     }
                     
-                    // Stop replay buffer
+                    // Stop replay buffer. Its clips are written before Stop
+                    // returns, which can take longer than the watchdog allows.
                     extern ReplayBufferState g_replayBuffer;
+                    CrashHandler_StopWatchdog();
                     if (g_replayBuffer.isBuffering) {
                         ReplayBuffer_Stop(&g_replayBuffer);
                     }
