@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "clip_request.h"
 #include "config.h"
 #include "constants.h"
 #include "frame_buffer.h"
@@ -1021,6 +1022,85 @@ static void test_clip_length_config(const char* iniPath) {
     EXPECT(GetPrivateProfileIntA("AutoClip", "BeforeSec", -1, iniPath) == (UINT)-1);
 }
 
+#define T0 5000000ULL  /* GetTickCount64 is not 0 at a press */
+
+static void test_clip_request(void) {
+    ClipRequest req;
+
+    ClipRequest_Clear(&req);
+    EXPECT(req.state == CLIP_IDLE);
+
+    /* after 0: due at the press, length = before. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 0, "Desktop", T0) == CLIP_STARTED);
+    EXPECT(req.state == CLIP_PENDING && req.manual);
+    EXPECT(ClipRequest_MsLeft(&req, T0) == 0);
+    EXPECT(ClipRequest_Seconds(&req, 90, T0) == 60);
+    EXPECT(strcmp(req.name, "Desktop") == 0);
+    ClipRequest_Clear(&req);
+    EXPECT(req.state == CLIP_IDLE);
+
+    /* after is seconds; the due time is milliseconds. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, "Marathon", T0) == CLIP_STARTED);
+    EXPECT(ClipRequest_MsLeft(&req, T0) == 20000);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 19999) == 1);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 20000) == 0);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 25000) == 0);
+    EXPECT(ClipRequest_Seconds(&req, 140, T0 + 20000) == 140);
+    /* Rounded to the nearest second. */
+    EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 20499) == 140);
+    EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 20500) == 141);
+
+    /* A second press extends the due time and the clip, still one request. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, "Other", T0 + 10000) == CLIP_JOINED);
+    EXPECT(req.firstMs == T0);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 10000) == 20000);
+    EXPECT(strcmp(req.name, "Marathon") == 0);
+    /* Capped to the buffer: the newest footage wins. */
+    EXPECT(ClipRequest_Seconds(&req, 140, T0 + 30000) == 140);
+    EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 30000) == 150);
+
+    /* A shorter after never pulls the due time in, and after 0 joins too. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 5, 0, "x", T0 + 11000) == CLIP_JOINED);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 11000) == 19000);
+    EXPECT(req.beforeSec == 120);
+    ClipRequest_Clear(&req);
+
+    /* An auto-clip pending, a press joins: the longer before wins, the press
+     * names the file and makes it manual. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, "Marathon_Kill", T0) == CLIP_STARTED);
+    EXPECT(!req.manual);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 5, "Marathon", T0 + 2000) == CLIP_JOINED);
+    EXPECT(req.manual);
+    EXPECT(strcmp(req.name, "Marathon") == 0);
+    EXPECT(req.beforeSec == 60);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 2000) == 13000);
+    EXPECT(ClipRequest_Seconds(&req, 75, T0 + 15000) == 75);
+    /* A later kill joins and keeps the press's name. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, "Marathon_Kill", T0 + 14000) == CLIP_JOINED);
+    EXPECT(strcmp(req.name, "Marathon") == 0);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 14000) == 15000);
+    ClipRequest_Clear(&req);
+
+    /* Two kills: one clip named by the first. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, "Marathon_Kill", T0) == CLIP_STARTED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, "Other_Kill", T0 + 5000) == CLIP_JOINED);
+    EXPECT(!req.manual && strcmp(req.name, "Marathon_Kill") == 0);
+    EXPECT(ClipRequest_Seconds(&req, 90, T0 + 35000) == 65);
+
+    /* Retrying stops only once the first trigger has left the buffer. */
+    EXPECT(!ClipRequest_Expired(&req, 90, T0 + 35000));
+    EXPECT(!ClipRequest_Expired(&req, 90, T0 + 89999));
+    EXPECT(ClipRequest_Expired(&req, 90, T0 + 90000));
+    ClipRequest_Clear(&req);
+
+    /* A NULL name is an empty tag. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 6, 4, NULL, T0) == CLIP_STARTED);
+    EXPECT(req.name[0] == '\0');
+    EXPECT(ClipRequest_Seconds(&req, 10, T0 + 4000) == 10);
+}
+
+#undef T0
+
 int main(void) {
     char exeDir[MAX_PATH];
     char iniPath[MAX_PATH];
@@ -1031,6 +1111,7 @@ int main(void) {
 
     printf("config ini: %s\n", iniPath);
     test_util();
+    test_clip_request();
     test_clip_names();
     test_clip_publish();
     test_clip_publish_with_reader();
