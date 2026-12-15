@@ -99,7 +99,6 @@ void Config_Load(AppConfig* config) {
     // Auto-clip defaults (disabled, no player name, no regions)
     config->autoClipEnabled = FALSE;
     config->autoClipShowRegions = FALSE;
-    config->autoClipDelaySec = 10;
     
     // Default save path to Videos folder.
     // Note: SHGetFolderPathA is deprecated since Vista in favor of SHGetKnownFolderPath
@@ -191,8 +190,6 @@ void Config_Load(AppConfig* config) {
         // [AutoClip.<id>] sections, owned by game_profile.c)
         config->autoClipEnabled = GetPrivateProfileIntA(
             "AutoClip", "Enabled", FALSE, configPath);
-        config->autoClipDelaySec = GetPrivateProfileIntA(
-            "AutoClip", "DelaySec", 10, configPath);
         
         GetPrivateProfileStringA("Recording", "SavePath", config->savePath,
             config->savePath, MAX_PATH, configPath);
@@ -241,10 +238,6 @@ void Config_Load(AppConfig* config) {
         if (config->audioVolume2 > AUDIO_VOLUME_MAX) config->audioVolume2 = AUDIO_VOLUME_MAX;
         if (config->audioVolume3 < 0) config->audioVolume3 = 0;
         if (config->audioVolume3 > AUDIO_VOLUME_MAX) config->audioVolume3 = AUDIO_VOLUME_MAX;
-        if (config->autoClipDelaySec < AUTOCLIP_DELAY_MIN_SEC)
-            config->autoClipDelaySec = AUTOCLIP_DELAY_MIN_SEC;
-        if (config->autoClipDelaySec > AUTOCLIP_DELAY_MAX_SEC)
-            config->autoClipDelaySec = AUTOCLIP_DELAY_MAX_SEC;
         if (config->replayShortClipSeconds < SHORT_CLIP_MIN_SECS)
             config->replayShortClipSeconds = SHORT_CLIP_MIN_SECS;
         if (config->replayShortClipSeconds > SHORT_CLIP_MAX_SECS)
@@ -394,8 +387,6 @@ void Config_Save(const AppConfig* config) {
     // game_profile.c into [AutoClip.<id>] sections)
     snprintf(buffer, sizeof(buffer), "%d", config->autoClipEnabled);
     WritePrivateProfileStringA("AutoClip", "Enabled", buffer, configPath);
-    snprintf(buffer, sizeof(buffer), "%d", config->autoClipDelaySec);
-    WritePrivateProfileStringA("AutoClip", "DelaySec", buffer, configPath);
     
     WritePrivateProfileStringA("Recording", "SavePath", config->savePath, configPath);
     

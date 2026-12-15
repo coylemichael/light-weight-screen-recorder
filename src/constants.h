@@ -289,6 +289,11 @@ void Logger_Log(const char* fmt, ...);
 #define SHORT_CLIP_MAX_SECS         600
 #define SHORT_CLIP_DEFAULT_SECS     30
 
+/* Clip lengths of a game profile. Before + after is at most
+ * REPLAY_DURATION_MAX_SECS, because the buffer is sized to the longest. */
+#define PROFILE_BEFORE_MIN_SECS     5
+#define PROFILE_AFTER_MAX_SECS      300
+
 /* ============================================================================
  * TIMEOUT VALUES - Thread Synchronization and Waiting
  * ============================================================================
@@ -428,8 +433,10 @@ void Logger_Log(const char* fmt, ...);
  */
 #define AUTOCLIP_COOLDOWN_MIN_SEC       5
 #define AUTOCLIP_COOLDOWN_MAX_SEC       30
+/* [AutoClip] DelaySec of 1.5.0, read once by the clip-length migration. */
 #define AUTOCLIP_DELAY_MIN_SEC          0
 #define AUTOCLIP_DELAY_MAX_SEC          30
+#define AUTOCLIP_DELAY_DEFAULT_SEC      10
 
 /* ============================================================================
  * FALLBACK FILE PATHS

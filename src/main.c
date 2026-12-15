@@ -269,9 +269,10 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance,
     Config_Load(&g_config);
     configLoaded = TRUE;
 
-    // Load per-game auto-clip profiles (catalog reads bin/games/*.ini and
-    // applies user overrides from [AutoClip.<id>] in lwsr_config.ini)
+    // Game profiles: clip lengths and auto-clip detection. The replay buffer
+    // is sized to the longest clip any profile asks for.
     GameProfile_LoadCatalog();
+    g_config.replayDuration = GameProfile_BufferSeconds(g_config.replayShortClipSeconds, NULL);
 
     // Initialize leak tracker (runtime-controlled via config)
     LeakTracker_Init();

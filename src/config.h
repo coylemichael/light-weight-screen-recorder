@@ -84,7 +84,6 @@ typedef struct {
     // (templates, region, cooldown) lives in game_profile.h / [AutoClip.<id>]
     BOOL autoClipEnabled;            // Master switch for auto-clip
     BOOL autoClipShowRegions;        // Draw detection region overlay (debug/calibration)
-    int autoClipDelaySec;            // Seconds to wait after kill before saving (0-30)
     
     // Last capture area (for quick re-record)
     RECT lastCaptureRect;

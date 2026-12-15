@@ -1587,7 +1587,7 @@ static void BufferThread_UpdateAutoClipSampler(ReplayBufferState* state,
                                   autoClip->currentProfile ? autoClip->currentProfile->id : "<none>");
                     }
                     autoClip->currentProfile = matched;
-                    if (matched && matched->userEnabled) {
+                    if (matched && matched->hasDetection && matched->userEnabled) {
                         autoClip->sampler = KillFeedSampler_Init(matched, capture,
                                                                  state->autoClipWnd);
                         if (autoClip->sampler) {

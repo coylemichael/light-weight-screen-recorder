@@ -321,7 +321,24 @@ static void test_profiles(const char* exeDir) {
     EXPECT(join_path(marathonIni, sizeof(marathonIni), exeDir, "games\\marathon-test.ini"));
     EXPECT(GetFileAttributesA(marathonIni) != INVALID_FILE_ATTRIBUTES);
 
-    EXPECT(GameProfile_LoadCatalog() == 2);
+    EXPECT(GameProfile_LoadCatalog() == 4);
+    hit = GameProfile_GetByIndex(0);
+    EXPECT(hit != NULL && hit == GameProfile_Default());
+    if (hit) {
+        EXPECT(strcmp(hit->id, "default") == 0);
+        EXPECT(strcmp(hit->displayName, "Everything else") == 0);
+        EXPECT(hit->exeCount == 0);
+        EXPECT(!hit->hasDetection);
+    }
+    hit = GameProfile_FindByExe("Destiny2.EXE");
+    EXPECT(hit != NULL);
+    if (hit) {
+        EXPECT(strcmp(hit->id, "destiny2") == 0);
+        EXPECT(strcmp(hit->displayName, "Destiny 2") == 0);
+        EXPECT(!hit->hasDetection);
+        EXPECT(hit->templateCount == 0);
+        EXPECT(!hit->userAdded);
+    }
     hit = GameProfile_FindByExe("Marathon.EXE");
     EXPECT(hit != NULL);
     if (hit) {
@@ -331,6 +348,7 @@ static void test_profiles(const char* exeDir) {
         EXPECT(strcmp(hit->templates[1], "runner_down_assist") == 0);
         EXPECT(strcmp(hit->templates[2], "runner_elim") == 0);
         EXPECT(strcmp(hit->templates[3], "finisher") == 0);
+        EXPECT(hit->hasDetection);
     }
     EXPECT(GameProfile_FindByExe("marathon") == hit);
 
@@ -339,14 +357,15 @@ static void test_profiles(const char* exeDir) {
     if (disabled) {
         EXPECT(disabled->userEnabled == FALSE);
     }
-    EXPECT(GameProfile_FindByExe("disabledgame.exe") == NULL);
-    EXPECT(GameProfile_FindByExe("disabledgame") == NULL);
+    /* Clip lengths and file names ignore the auto-clip switches. */
+    EXPECT(disabled != NULL && GameProfile_FindByExe("disabledgame.exe") == disabled);
+    EXPECT(disabled != NULL && GameProfile_FindByExe("disabledgame") == disabled);
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
 
     EXPECT(join_path(userIni, sizeof(userIni), exeDir, "lwsr_config.ini"));
     EXPECT(write_ini(userIni, "AutoClip", "CooldownSec", "5"));
     GameProfile_Shutdown();
-    EXPECT(GameProfile_LoadCatalog() == 2);
+    EXPECT(GameProfile_LoadCatalog() == 4);
     hit = GameProfile_FindById("marathon-test");
     EXPECT(hit != NULL);
     if (hit) {
@@ -356,7 +375,7 @@ static void test_profiles(const char* exeDir) {
         GameProfile_SaveUserOverrides(hit);
     }
     GameProfile_Shutdown();
-    EXPECT(GameProfile_LoadCatalog() == 2);
+    EXPECT(GameProfile_LoadCatalog() == 4);
     hit = GameProfile_FindById("marathon-test");
     EXPECT(hit != NULL);
     if (hit) {
@@ -366,6 +385,186 @@ static void test_profiles(const char* exeDir) {
     }
     EXPECT(GetPrivateProfileIntA("AutoClip.marathon-test", "CooldownSec", -1, userIni) == 12);
     EXPECT(GetPrivateProfileIntA("AutoClip", "CooldownSec", -1, userIni) == 5);
+}
+
+static const char* const k_catalogIds[] = { "default", "destiny2", "disabled-game", "marathon-test" };
+
+static void clear_game_sections(const char* userIni) {
+    char section[80];
+    for (int i = 0; i < (int)ARRAYSIZE(k_catalogIds); i++) {
+        snprintf(section, sizeof(section), "Game.%s", k_catalogIds[i]);
+        WritePrivateProfileStringA(section, NULL, NULL, userIni);
+    }
+}
+
+static void reload_catalog(void) {
+    GameProfile_Shutdown();
+    GameProfile_LoadCatalog();
+}
+
+static int clip_is(const char* id, int before, int after) {
+    const GameProfile* p = GameProfile_FindById(id);
+    if (!p) return 0;
+    if (p->clipBeforeSec == before && p->clipAfterSec == after) return 1;
+    fprintf(stderr, "  %s is %d/%d, want %d/%d\n", id, p->clipBeforeSec, p->clipAfterSec, before, after);
+    return 0;
+}
+
+static int saved_clip_is(const char* userIni, const char* id, int before, int after) {
+    char section[80];
+    snprintf(section, sizeof(section), "Game.%s", id);
+    return (int)GetPrivateProfileIntA(section, "BeforeSec", -1, userIni) == before &&
+           (int)GetPrivateProfileIntA(section, "AfterSec", -1, userIni) == after;
+}
+
+/* The owner's 1.5.0 config: Duration=60, auto-clip on with a 30 s delay. */
+static void test_profile_migration(const char* exeDir) {
+    char userIni[MAX_PATH];
+    const GameProfile* longest = NULL;
+
+    EXPECT(join_path(userIni, sizeof(userIni), exeDir, "lwsr_config.ini"));
+    clear_game_sections(userIni);
+    EXPECT(write_ini(userIni, "ReplayBuffer", "Duration", "60"));
+    EXPECT(write_ini(userIni, "AutoClip", "Enabled", "1"));
+    EXPECT(write_ini(userIni, "AutoClip", "DelaySec", "30"));
+    EXPECT(write_ini(userIni, "AutoClip.marathon-test", "Enabled", "1"));
+    reload_catalog();
+
+    EXPECT(clip_is("default", 60, 0));
+    EXPECT(clip_is("marathon-test", 60, 30));
+    EXPECT(clip_is("destiny2", 60, 0));
+    EXPECT(clip_is("disabled-game", 60, 0));
+    EXPECT(GameProfile_BufferSeconds(30, &longest) == 90);
+    EXPECT(longest == GameProfile_FindById("marathon-test"));
+    EXPECT(saved_clip_is(userIni, "default", 60, 0));
+    EXPECT(saved_clip_is(userIni, "marathon-test", 60, 30));
+    EXPECT(saved_clip_is(userIni, "destiny2", 60, 0));
+
+    /* Runs once: the app then writes the derived length to Duration, and a
+     * later start must not read it back into Default. */
+    EXPECT(write_ini(userIni, "ReplayBuffer", "Duration", "140"));
+    EXPECT(write_ini(userIni, "AutoClip", "DelaySec", "5"));
+    reload_catalog();
+    EXPECT(clip_is("default", 60, 0));
+    EXPECT(clip_is("marathon-test", 60, 30));
+
+    GameProfile_SetClip(GameProfile_FindById("marathon-test"), 120, 20);
+    EXPECT(GameProfile_BufferSeconds(30, &longest) == 140);
+    reload_catalog();
+    EXPECT(clip_is("marathon-test", 120, 20));
+    EXPECT(clip_is("default", 60, 0));
+    GameProfile_SetClip(GameProfile_FindById("marathon-test"), 15, 15);
+    EXPECT(GameProfile_BufferSeconds(30, &longest) == 60);
+    EXPECT(longest == GameProfile_Default());
+
+    /* A profile first seen after the migration takes Default's numbers. */
+    GameProfile_SetClip(GameProfile_Default(), 20, 5);
+    WritePrivateProfileStringA("Game.destiny2", NULL, NULL, userIni);
+    reload_catalog();
+    EXPECT(clip_is("destiny2", 20, 5));
+    EXPECT(saved_clip_is(userIni, "destiny2", 20, 5));
+
+    EXPECT(GameProfile_BufferSeconds(75, &longest) == 75);
+    EXPECT(longest == NULL);
+    EXPECT(GameProfile_BufferSeconds(5000, NULL) == REPLAY_DURATION_MAX_SECS);
+
+    GameProfile_SetClip(GameProfile_Default(), 1, 999);
+    EXPECT(clip_is("default", PROFILE_BEFORE_MIN_SECS, PROFILE_AFTER_MAX_SECS));
+    GameProfile_SetClip(GameProfile_Default(), 1200, 300);
+    EXPECT(clip_is("default", REPLAY_DURATION_MAX_SECS - 300, 300));
+    EXPECT(GameProfile_BufferSeconds(30, NULL) == REPLAY_DURATION_MAX_SECS);
+
+    /* Auto-clip off: nobody waits, and a 1 s buffer still keeps 5 s before. */
+    clear_game_sections(userIni);
+    EXPECT(write_ini(userIni, "ReplayBuffer", "Duration", "1"));
+    EXPECT(write_ini(userIni, "AutoClip", "Enabled", "0"));
+    EXPECT(write_ini(userIni, "AutoClip", "DelaySec", "30"));
+    reload_catalog();
+    EXPECT(clip_is("default", PROFILE_BEFORE_MIN_SECS, 0));
+    EXPECT(clip_is("marathon-test", PROFILE_BEFORE_MIN_SECS, 0));
+
+    clear_game_sections(userIni);
+    WritePrivateProfileStringA("AutoClip", "Enabled", NULL, userIni);
+    WritePrivateProfileStringA("AutoClip", "DelaySec", NULL, userIni);
+    reload_catalog();
+}
+
+static void test_profile_user_games(const char* exeDir) {
+    char userIni[MAX_PATH];
+    char buf[64];
+    GameProfile* marathon;
+    GameProfile* added;
+    GameProfile* extra[GAME_PROFILE_MAX_PROFILES];
+    int extraCount = 0;
+    int addedIndex = -1;
+
+    EXPECT(join_path(userIni, sizeof(userIni), exeDir, "lwsr_config.ini"));
+    reload_catalog();
+    GameProfile_SetClip(GameProfile_Default(), 25, 3);
+    marathon = GameProfile_FindById("marathon-test");
+
+    added = GameProfile_AddUser("PioneerGame.exe");
+    EXPECT(added != NULL);
+    if (!added) return;
+    EXPECT(strcmp(added->id, "pioneergame") == 0);
+    EXPECT(strcmp(added->displayName, "PioneerGame") == 0);
+    EXPECT(added->userAdded && !added->hasDetection);
+    EXPECT(added->clipBeforeSec == 25 && added->clipAfterSec == 3);
+    EXPECT(GameProfile_FindByExe("pioneergame.exe") == added);
+    EXPECT(GameProfile_FindById("marathon-test") == marathon);
+    GetPrivateProfileStringA("Game.pioneergame", "Name", "", buf, sizeof(buf), userIni);
+    EXPECT(strcmp(buf, "PioneerGame") == 0);
+    GetPrivateProfileStringA("Game.pioneergame", "Exes", "", buf, sizeof(buf), userIni);
+    EXPECT(strcmp(buf, "pioneergame.exe") == 0);
+    EXPECT(saved_clip_is(userIni, "pioneergame", 25, 3));
+
+    EXPECT(GameProfile_AddUser("pioneergame") == NULL);
+    EXPECT(GameProfile_AddUser("marathon.exe") == NULL);
+    EXPECT(GameProfile_AddUser("default") == NULL);
+    EXPECT(GameProfile_AddUser("") == NULL);
+
+    reload_catalog();
+    added = GameProfile_FindByExe("PioneerGame");
+    EXPECT(added != NULL);
+    if (!added) return;
+    EXPECT(added->userAdded && !added->hasDetection);
+    EXPECT(strcmp(added->displayName, "PioneerGame") == 0);
+    EXPECT(added->clipBeforeSec == 25 && added->clipAfterSec == 3);
+    for (int i = 0; i < GameProfile_GetCount(); i++) {
+        if (GameProfile_GetByIndex(i) == added) addedIndex = i;
+    }
+    EXPECT(addedIndex > 0);
+
+    GameProfile_SetClip(added, 600, 0);
+    EXPECT(GameProfile_BufferSeconds(30, NULL) == 600);
+    EXPECT(!GameProfile_Remove(GameProfile_FindById("marathon-test")));
+    EXPECT(!GameProfile_Remove(GameProfile_Default()));
+    EXPECT(GameProfile_Remove(added));
+    EXPECT(!GameProfile_Remove(added));
+    EXPECT(GameProfile_FindByExe("pioneergame") == NULL);
+    EXPECT(GameProfile_FindById("pioneergame") == NULL);
+    EXPECT(GameProfile_GetByIndex(addedIndex) == NULL);
+    EXPECT(GameProfile_BufferSeconds(30, NULL) == 30);
+    EXPECT(GetPrivateProfileIntA("Game.pioneergame", "BeforeSec", -1, userIni) == -1);
+    EXPECT(strcmp(added->id, "pioneergame") == 0);
+
+    /* The catalog is fixed-capacity: Add refuses when it is full and never
+     * moves a slot. */
+    for (int i = 0; i < GAME_PROFILE_MAX_PROFILES; i++) {
+        char exe[32];
+        snprintf(exe, sizeof(exe), "filler%d.exe", i);
+        GameProfile* p = GameProfile_AddUser(exe);
+        if (!p) break;
+        extra[extraCount++] = p;
+    }
+    EXPECT(GameProfile_GetCount() == GAME_PROFILE_MAX_PROFILES);
+    EXPECT(extraCount == GAME_PROFILE_MAX_PROFILES - addedIndex - 1);
+    EXPECT(GameProfile_FindById("marathon-test") == marathon);
+    for (int i = 0; i < extraCount; i++) GameProfile_Remove(extra[i]);
+    reload_catalog();
+    EXPECT(GameProfile_GetCount() == 4);
+    clear_game_sections(userIni);
+    reload_catalog();
 }
 
 static int write_text(const char* path, const char* text) {
@@ -811,6 +1010,15 @@ static void test_clip_length_config(const char* iniPath) {
     EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "117"));
     Config_Load(&cfg);
     EXPECT(cfg.replayShortSaveKey == 0);
+
+    /* DelaySec is the clip-length migration's source: Config_Save leaves it,
+     * and no longer writes the removed BeforeSec. */
+    EXPECT(write_ini(iniPath, "AutoClip", "DelaySec", "30"));
+    EXPECT(WritePrivateProfileStringA("AutoClip", "BeforeSec", NULL, iniPath));
+    Config_Load(&cfg);
+    Config_Save(&cfg);
+    EXPECT(GetPrivateProfileIntA("AutoClip", "DelaySec", -1, iniPath) == 30);
+    EXPECT(GetPrivateProfileIntA("AutoClip", "BeforeSec", -1, iniPath) == (UINT)-1);
 }
 
 int main(void) {
@@ -831,6 +1039,8 @@ int main(void) {
     test_frame_buffer_trim();
     test_markers();
     test_profiles(exeDir);
+    test_profile_migration(exeDir);
+    test_profile_user_games(exeDir);
     test_clip_pick();
     test_create_directory_tree();
     test_place_by_anchor();
