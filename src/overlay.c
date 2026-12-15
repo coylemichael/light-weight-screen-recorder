@@ -806,7 +806,7 @@ static void TriggerClip(HWND hwnd, ClipTrigger kind, const char* profileId, cons
     target.notifyMsg = autoClip ? WM_AUTOCLIP_SAVE_COMPLETE : WM_REPLAY_SAVE_COMPLETE;
 
     result = ReplayBuffer_Trigger(&g_replayBuffer, kind, beforeSec, afterSec, &target, &join, &msLeft);
-    if (result != REPLAY_SAVE_STARTED) {
+    if (result != REPLAY_SAVE_ACCEPTED) {
         Logger_Log("Clip refused: kind=%d result=%d\n", (int)kind, (int)result);
         ShowSaveRefusal(result, autoClip);
         return;

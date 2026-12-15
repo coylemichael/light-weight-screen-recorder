@@ -684,7 +684,7 @@ static ReplaySaveStatus SaveReadiness(ReplayBufferState* state) {
         ReplayLog("Trigger rejected: only %d frames captured (need %d)\n", frames, MIN_FRAMES_FOR_SAVE);
         return REPLAY_SAVE_NOT_READY;
     }
-    return REPLAY_SAVE_STARTED;
+    return REPLAY_SAVE_ACCEPTED;
 }
 
 ReplaySaveStatus ReplayBuffer_Trigger(ReplayBufferState* state, ClipTrigger kind,
@@ -697,7 +697,7 @@ ReplaySaveStatus ReplayBuffer_Trigger(ReplayBufferState* state, ClipTrigger kind
     if (!state || !target || !join || !msLeft) return REPLAY_SAVE_NOT_BUFFERING;
 
     ready = SaveReadiness(state);
-    if (ready != REPLAY_SAVE_STARTED) return ready;
+    if (ready != REPLAY_SAVE_ACCEPTED) return ready;
 
     /* No fresh DXGI frame while a window covers the output. Capture then
      * re-emits the last texture, so the ring would be a frozen clip. Lock,
@@ -725,7 +725,7 @@ ReplaySaveStatus ReplayBuffer_Trigger(ReplayBufferState* state, ClipTrigger kind
     }
     ReplayLog("Trigger accepted: kind=%d before=%d after=%d, due in %llu ms, notify hwnd=%p msg=%u\n",
               (int)kind, beforeSec, afterSec, *msLeft, (void*)target->notifyWnd, target->notifyMsg);
-    return REPLAY_SAVE_STARTED;
+    return REPLAY_SAVE_ACCEPTED;
 }
 
 int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, QualityPreset quality) {

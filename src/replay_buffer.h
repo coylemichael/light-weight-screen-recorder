@@ -102,9 +102,9 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state);
  * avoid the documented deadlock on shared NVENC state. Thread-safe. */
 BOOL ReplayBuffer_IsActive(const ReplayBufferState* state);
 
-/* Why ReplayBuffer_Trigger refused a trigger, or STARTED when it took it. */
+/* Why ReplayBuffer_Trigger refused a trigger, or ACCEPTED when it took it. */
 typedef enum {
-    REPLAY_SAVE_STARTED = 0,
+    REPLAY_SAVE_ACCEPTED = 0,
     REPLAY_SAVE_NOT_BUFFERING,
     REPLAY_SAVE_NOT_READY,
     REPLAY_SAVE_ALREADY_WRITING,
@@ -112,9 +112,9 @@ typedef enum {
     REPLAY_SAVE_BUFFER_FAILED
 } ReplaySaveStatus;
 
-/* One trigger of a clip; returns at once. The buffer, saving and capture
- * are checked here and not again when the clip is due. Once this returns
- * STARTED the buffer thread owns the clip: it takes the snapshot when the
+/* One trigger of a clip; returns at once. Readiness and fresh capture are
+ * checked here and not again when the clip is due. Once this returns
+ * ACCEPTED the buffer thread owns the clip: it takes the snapshot when the
  * clip is due, or when the buffer stops, and posts target->notifyMsg to
  * target->notifyWnd when the file is closed or the write failed. join and
  * msLeft say whether it joined a waiting clip and how long until it is due. */
@@ -124,7 +124,7 @@ ReplaySaveStatus ReplayBuffer_Trigger(ReplayBufferState* state, ClipTrigger kind
 
 /* lParam of a successful save's completion message, or NULL if it could not be
  * allocated. path names the file that holds the clip; endMs is the
- * GetTickCount64 at its last frame. The receiver frees it. */
+ * GetTickCount64 of its snapshot, about its last frame. The receiver frees it. */
 typedef struct ReplaySaveResult {
     ULONGLONG clipMs;
     ULONGLONG endMs;
