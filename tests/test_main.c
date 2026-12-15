@@ -405,9 +405,11 @@ static void reload_catalog(void) {
 
 static int clip_is(const char* id, int before, int after) {
     const GameProfile* p = GameProfile_FindById(id);
+    int b, a;
     if (!p) return 0;
-    if (p->clipBeforeSec == before && p->clipAfterSec == after) return 1;
-    fprintf(stderr, "  %s is %d/%d, want %d/%d\n", id, p->clipBeforeSec, p->clipAfterSec, before, after);
+    GameProfile_GetClip(p, &b, &a);
+    if (b == before && a == after) return 1;
+    fprintf(stderr, "  %s is %d/%d, want %d/%d\n", id, b, a, before, after);
     return 0;
 }
 

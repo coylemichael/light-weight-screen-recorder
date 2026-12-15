@@ -641,8 +641,7 @@ static DWORD WINAPI ScanWorkerProc(LPVOID param)
             if (trigger) {
                 strncpy(trigger->profileId, s->profile->id, sizeof(trigger->profileId) - 1);
                 strncpy(trigger->saveLabel, s->saveLabel, sizeof(trigger->saveLabel) - 1);
-                trigger->beforeSec = s->profile->clipBeforeSec;
-                trigger->afterSec = s->profile->clipAfterSec;
+                GameProfile_GetClip(s->profile, &trigger->beforeSec, &trigger->afterSec);
                 if (!PostMessage(s->overlayWnd, WM_AUTOCLIP_SAVE, 0, (LPARAM)trigger)) {
                     Logger_Log("KillFeedSampler: PostMessage(WM_AUTOCLIP_SAVE) failed (%lu)\n", GetLastError());
                     free(trigger);

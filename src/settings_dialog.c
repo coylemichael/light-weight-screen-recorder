@@ -591,10 +591,17 @@ static void RefreshProfileEditor(HWND hwnd) {
     if (s_regionOverlayWnd) UpdateRegionOverlayBitmap();
 }
 
-/* Store the selected profile's lengths and show what they clamped to. The
- * buffer follows when Settings closes. */
-static void CommitSelectedClip(HWND hwnd, int beforeSec, int afterSec) {
+/* Store the selected profile's lengths from both number boxes as one pair
+ * and show what they clamped to. The buffer follows when Settings closes. */
+static void CommitSelectedClip(HWND hwnd) {
+    char buf[16];
+    int beforeSec;
+    int afterSec;
     if (!s_selectedProfile) return;
+    GetDlgItemTextA(hwnd, ID_EDT_PROFILE_BEFORE, buf, sizeof(buf));
+    beforeSec = atoi(buf);
+    GetDlgItemTextA(hwnd, ID_EDT_PROFILE_AFTER, buf, sizeof(buf));
+    afterSec = atoi(buf);
     if (beforeSec != s_selectedProfile->clipBeforeSec || afterSec != s_selectedProfile->clipAfterSec) {
         GameProfile_SetClip(s_selectedProfile, beforeSec, afterSec);
     }
@@ -1727,14 +1734,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
                 case ID_EDT_PROFILE_BEFORE:
                 case ID_EDT_PROFILE_AFTER:
-                    if (HIWORD(wParam) == EN_KILLFOCUS && s_selectedProfile) {
-                        char buf[16];
-                        GetDlgItemTextA(hwnd, LOWORD(wParam), buf, sizeof(buf));
-                        if (LOWORD(wParam) == ID_EDT_PROFILE_BEFORE) {
-                            CommitSelectedClip(hwnd, atoi(buf), s_selectedProfile->clipAfterSec);
-                        } else {
-                            CommitSelectedClip(hwnd, s_selectedProfile->clipBeforeSec, atoi(buf));
-                        }
+                    if (HIWORD(wParam) == EN_KILLFOCUS) {
+                        CommitSelectedClip(hwnd);
                     }
                     break;
 
@@ -1850,10 +1851,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 g_config.audioVolume3 = pos;
                 snprintf(buf, sizeof(buf), "%d", pos);
                 SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUDIO_VOL3), buf);
-            } else if (ctrlId == ID_SLD_PROFILE_BEFORE && s_selectedProfile) {
-                CommitSelectedClip(hwnd, pos, s_selectedProfile->clipAfterSec);
-            } else if (ctrlId == ID_SLD_PROFILE_AFTER && s_selectedProfile) {
-                CommitSelectedClip(hwnd, s_selectedProfile->clipBeforeSec, pos);
+            } else if (ctrlId == ID_SLD_PROFILE_BEFORE || ctrlId == ID_SLD_PROFILE_AFTER) {
+                /* A drag shows in the number box and is stored on release */
+                snprintf(buf, sizeof(buf), "%d", pos);
+                SetDlgItemTextA(hwnd, ctrlId == ID_SLD_PROFILE_BEFORE ? ID_EDT_PROFILE_BEFORE
+                                                                     : ID_EDT_PROFILE_AFTER, buf);
+                if (LOWORD(wParam) != TB_THUMBTRACK) {
+                    CommitSelectedClip(hwnd);
+                }
             } else if (ctrlId == ID_SLD_AUTOCLIP_COOLDOWN) {
                 snprintf(buf, sizeof(buf), "%d", pos);
                 SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_COOLDOWN), buf);
@@ -1890,6 +1895,17 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             break;
 
         case WM_CLOSE: {
+            /* Alt+F4 and app exit arrive with a number box still focused:
+             * store it before the buffer length is derived. */
+            {
+                HWND focus = GetFocus();
+                char cls[8];
+                if (focus && IsChild(hwnd, focus) && GetClassNameA(focus, cls, sizeof(cls)) &&
+                    _stricmp(cls, "Edit") == 0 && (GetWindowLongPtr(focus, GWL_STYLE) & ES_NUMBER)) {
+                    SendMessage(hwnd, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(focus), EN_KILLFOCUS),
+                                (LPARAM)focus);
+                }
+            }
             /* The buffer follows the clip lengths once, on close: rapid
              * Stop/Start hangs and leaks the encoder. The reload runs on a
              * worker thread so the close stays responsive. */

@@ -112,6 +112,9 @@ GameProfile* GameProfile_Default(void);
 /* Clamp and store a profile's clip lengths and write them to [Game.<id>]. */
 void GameProfile_SetClip(GameProfile* p, int beforeSec, int afterSec);
 
+/* Both clip lengths as one pair. Off the UI thread, read them only this way. */
+void GameProfile_GetClip(const GameProfile* p, int* beforeSec, int* afterSec);
+
 /* The replay buffer length the catalog needs: the longest before + after of
  * any profile, at least shortClipSeconds, clamped to the replay range.
  * *longest (optional) receives the profile that sets it, or NULL when the

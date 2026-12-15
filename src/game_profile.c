@@ -153,11 +153,27 @@ static void ParseExes(GameProfile* p, const char* csv)
 
 /* ─── Clip lengths ─── */
 
+/* The UI thread writes a profile's clip pair and the scan worker reads it,
+ * so a kill never pairs a new after with an old before. Leaf lock. */
+static SRWLOCK g_clipLock = SRWLOCK_INIT;
+
 static void StoreClip(GameProfile* p, int beforeSec, int afterSec)
 {
-    p->clipAfterSec = ClampInt(afterSec, 0, PROFILE_AFTER_MAX_SECS);
-    p->clipBeforeSec = ClampInt(beforeSec, PROFILE_BEFORE_MIN_SECS,
-                                REPLAY_DURATION_MAX_SECS - p->clipAfterSec);
+    int after = ClampInt(afterSec, 0, PROFILE_AFTER_MAX_SECS);
+    int before = ClampInt(beforeSec, PROFILE_BEFORE_MIN_SECS, REPLAY_DURATION_MAX_SECS - after);
+    AcquireSRWLockExclusive(&g_clipLock);
+    p->clipBeforeSec = before;
+    p->clipAfterSec = after;
+    ReleaseSRWLockExclusive(&g_clipLock);
+}
+
+void GameProfile_GetClip(const GameProfile* p, int* beforeSec, int* afterSec)
+{
+    LWSR_ASSERT(p != NULL && beforeSec != NULL && afterSec != NULL);
+    AcquireSRWLockShared(&g_clipLock);
+    *beforeSec = p->clipBeforeSec;
+    *afterSec = p->clipAfterSec;
+    ReleaseSRWLockShared(&g_clipLock);
 }
 
 static void WriteClip(const GameProfile* p, const char* userConfigPath)
