@@ -385,3 +385,28 @@ BOOL Util_ClipDiscardPartial(const char* inProgressPath) {
     if (attrs & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
     return DeleteFileA(inProgressPath) ? TRUE : FALSE;
 }
+
+BOOL Util_ProcessBaseName(DWORD pid, char* outBuf, int outSize)
+{
+    outBuf[0] = '\0';
+    if (!pid || pid == GetCurrentProcessId()) return FALSE;
+    
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return FALSE;
+    
+    char exePath[MAX_PATH];
+    DWORD pathSize = MAX_PATH;
+    BOOL ok = QueryFullProcessImageNameA(hProc, 0, exePath, &pathSize);
+    CloseHandle(hProc);
+    if (!ok) return FALSE;
+    
+    char* slash = strrchr(exePath, '\\');
+    char* base = slash ? slash + 1 : exePath;
+    char* dot = strrchr(base, '.');
+    int len = dot ? (int)(dot - base) : (int)strlen(base);
+    if (len <= 0 || len >= outSize) return FALSE;
+    
+    memcpy(outBuf, base, len);
+    outBuf[len] = '\0';
+    return TRUE;
+}

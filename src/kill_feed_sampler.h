@@ -9,7 +9,7 @@
  * templates/region/threshold/cooldown come from a GameProfile selected by
  * the buffer thread based on the current foreground exe.
  *
- * On match: posts WM_AUTOCLIP_SAVE with the profile's SaveLabel.
+ * On match: posts WM_AUTOCLIP_SAVE with an AutoClipTrigger.
  *
  * Foreground gating happens upstream in replay_buffer.c — when a sampler
  * exists, it is for the foreground game. This module no longer makes any
@@ -22,6 +22,15 @@
 #include "game_profile.h"
 
 typedef struct KillFeedSampler KillFeedSampler;
+
+/* lParam of WM_AUTOCLIP_SAVE, copied from the profile when the kill was
+ * seen. Heap-allocated; the receiver frees it on every path. */
+typedef struct {
+    char profileId[GAME_PROFILE_ID_LEN];
+    char saveLabel[GAME_PROFILE_LABEL_LEN];
+    int beforeSec;
+    int afterSec;
+} AutoClipTrigger;
 
 /* Initialize a sampler bound to a GameProfile. Returns NULL if the profile
  * has no valid region, no templates load, or any resource fails. The sampler

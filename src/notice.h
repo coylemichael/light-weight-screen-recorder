@@ -26,13 +26,18 @@ typedef enum {
 #define NOTICE_TEXT_MARKER_FAILED    "Marker not added. Replay has stopped. Open Settings."
 #define NOTICE_TEXT_MARKER_IDLE      "Nothing is recording or buffering"
 #define NOTICE_SAVED_FMT             "Saved %d s  %s"
+/* A clip waiting for its after time: "<game>: <what> in N s", or "<What> in N s". */
+#define NOTICE_WAIT_SAVING           "saving"
+#define NOTICE_WAIT_EXTENDED         "extended, saving"
+#define NOTICE_WAIT_JOINED           "joined the auto-clip, saving"
+#define NOTICE_WAIT_AUTOCLIP_GAME    "Auto-clip"
 #define NOTICE_AUTOCLIP_SAVED_FMT    "Auto-clip saved %d s  %s"
 
 /* UI thread only. A new call replaces the current notice. */
 void Notice_Show(NoticeKind kind, const char* text);
 void Notice_Shutdown(void);
 
-/* NULL when result is REPLAY_SAVE_STARTED. */
+/* NULL when result is REPLAY_SAVE_ACCEPTED. */
 const char* Notice_SaveResultText(ReplaySaveStatus result);
 
 #endif /* NOTICE_H */

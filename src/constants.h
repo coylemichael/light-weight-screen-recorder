@@ -113,6 +113,7 @@ void Logger_Log(const char* fmt, ...);
  */
 #define HOTKEY_REPLAY_SAVE          1
 #define HOTKEY_MARKER               2
+#define HOTKEY_REPLAY_SHORT_SAVE    3
 
 /* ============================================================================
  * PIXEL FORMAT SIZES
@@ -153,7 +154,7 @@ void Logger_Log(const char* fmt, ...);
  *   often to insert a keyframe (IDR) in the video stream. Keyframes are
  *   complete images that don't depend on previous frames, enabling seeking
  *   AND bounding how much leading video must be discarded by the replay
- *   buffer save path (which trims to the first IDR in the ring).
+ *   buffer save path (which starts every clip on an IDR).
  *
  *   We use fps/2 (0.5 second cadence) to match what game-clip tools like
  *   Medal use: short enough that a saved replay clip starts within ~0.5s
@@ -283,6 +284,16 @@ void Logger_Log(const char* fmt, ...);
 #define REPLAY_DURATION_MAX_SECS    1200
 #define REPLAY_DURATION_DEFAULT     15
 
+/* Length of a save made with the short-clip key. */
+#define SHORT_CLIP_MIN_SECS         5
+#define SHORT_CLIP_MAX_SECS         600
+#define SHORT_CLIP_DEFAULT_SECS     30
+
+/* Clip lengths of a game profile. Before + after is at most
+ * REPLAY_DURATION_MAX_SECS, because the buffer is sized to the longest. */
+#define PROFILE_BEFORE_MIN_SECS     5
+#define PROFILE_AFTER_MAX_SECS      300
+
 /* ============================================================================
  * TIMEOUT VALUES - Thread Synchronization and Waiting
  * ============================================================================
@@ -374,13 +385,11 @@ void Logger_Log(const char* fmt, ...);
  * Windows reserves WM_USER and above for application-defined messages.
  * We use these for inter-thread/inter-process communication.
  *
- * WM_AUTOCLIP_SAVE / _COMPLETE / _DELAYED: Auto-clip pipeline messages
- *   posted between kill_feed_sampler.c and overlay.c. The +7 gap on
- *   _DELAYED is preserved to avoid disturbing any historical IDs.
+ * WM_AUTOCLIP_SAVE / _COMPLETE: Auto-clip pipeline messages posted
+ *   between kill_feed_sampler.c and overlay.c.
  */
-#define WM_AUTOCLIP_SAVE            (WM_USER + 2)  /* lParam = heap-alloc'd game name or NULL (receiver frees) */
+#define WM_AUTOCLIP_SAVE            (WM_USER + 2)  /* lParam = heap AutoClipTrigger* or NULL (receiver frees) */
 #define WM_AUTOCLIP_SAVE_COMPLETE   (WM_USER + 3)
-#define WM_AUTOCLIP_SAVE_DELAYED    (WM_USER + 7)  /* Internal: timer-triggered deferred save */
 
 /* Deferred startup: posted by WinMain to the control window right before the
  * message loop. Handler runs ReplayBuffer_Start + F5 hotkey registration.
@@ -422,8 +431,10 @@ void Logger_Log(const char* fmt, ...);
  */
 #define AUTOCLIP_COOLDOWN_MIN_SEC       5
 #define AUTOCLIP_COOLDOWN_MAX_SEC       30
+/* [AutoClip] DelaySec of 1.5.0, read once by the clip-length migration. */
 #define AUTOCLIP_DELAY_MIN_SEC          0
 #define AUTOCLIP_DELAY_MAX_SEC          30
+#define AUTOCLIP_DELAY_DEFAULT_SEC      10
 
 /* ============================================================================
  * FALLBACK FILE PATHS

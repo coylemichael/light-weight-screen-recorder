@@ -101,4 +101,8 @@ typedef struct {
 // names a clip of the crop, or -1 when none may.
 int Util_PickClipWindow(const ClipWindow* zOrder, int count, RECT crop, DWORD ownProcessId);
 
+// The executable name of process pid without its extension, as Windows
+// spells it. FALSE for our own process or one we cannot query.
+BOOL Util_ProcessBaseName(DWORD pid, char* outBuf, int outSize);
+
 #endif // UTIL_H

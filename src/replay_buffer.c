@@ -126,6 +126,10 @@ static DWORD WINAPI BufferThreadProc(LPVOID param);
 
 #define ENCODE_FAIL_LIMIT 300
 
+/* How long Stop keeps waiting while clips are still being written. Close
+ * stops the watchdog first, so this can pass its 30 s. */
+#define STOP_SAVE_WAIT_MS 120000
+
 /* Callback for draining completed encoded frames into sample buffer */
 /* Called from NVENC output thread - must be thread-safe */
 static void DrainCallback(EncodedFrame* frame, void* userData) {
@@ -378,25 +382,18 @@ BOOL ReplayBuffer_Init(ReplayBufferState* state) {
     state->hReadyEvent = CreateEvent(NULL, TRUE, FALSE, NULL);  /* Manual reset */
     if (!state->hReadyEvent) goto cleanup;
     
-    state->hSaveRequestEvent = CreateEvent(NULL, FALSE, FALSE, NULL);  /* Auto reset */
-    if (!state->hSaveRequestEvent) goto cleanup;
-    
-    state->hSaveCompleteEvent = CreateEvent(NULL, FALSE, FALSE, NULL);  /* Auto reset */
-    if (!state->hSaveCompleteEvent) goto cleanup;
-    
     state->hStopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);  /* Manual reset */
     if (!state->hStopEvent) goto cleanup;
     
     /* Initialize audio critical section */
     state->state = REPLAY_STATE_UNINITIALIZED;
     ReplayAudioTrackBuffer_InitLock(&g_internal.audio.mixed, "Audio", -1, TRUE);
+    InitializeCriticalSection(&state->clipLock);
     return TRUE;
     
 cleanup:
     ReplayLog("Failed to create synchronization events\n");
     SAFE_CLOSE_HANDLE(state->hReadyEvent);
-    SAFE_CLOSE_HANDLE(state->hSaveRequestEvent);
-    SAFE_CLOSE_HANDLE(state->hSaveCompleteEvent);
     SAFE_CLOSE_HANDLE(state->hStopEvent);
     return FALSE;
 }
@@ -410,9 +407,8 @@ void ReplayBuffer_Shutdown(ReplayBufferState* state) {
     
     /* Close event handles - use SAFE_CLOSE_HANDLE for NULL-check and NULL-set */
     SAFE_CLOSE_HANDLE(state->hReadyEvent);
-    SAFE_CLOSE_HANDLE(state->hSaveRequestEvent);
-    SAFE_CLOSE_HANDLE(state->hSaveCompleteEvent);
     SAFE_CLOSE_HANDLE(state->hStopEvent);
+    DeleteCriticalSection(&state->clipLock);
     
     /* Clean up audio samples - must be done BEFORE deleting critical section */
     ReplayAudioState* audio = &g_internal.audio;
@@ -490,14 +486,10 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config) {
     InterlockedExchange(&state->state, REPLAY_STATE_STARTING);
     InterlockedExchange(&state->framesCaptured, 0);
     InterlockedExchange(&state->audioError, AAC_OK);  // Reset audio error
-    InterlockedExchange(&state->saveSuccess, FALSE);
-    InterlockedExchange(&state->savePending, 0);
-    state->savePath[0] = '\0';
     Markers_Init(&state->markers);
     
     /* Reset events */
     ResetEvent(state->hReadyEvent);
-    ResetEvent(state->hSaveCompleteEvent);
     ResetEvent(state->hStopEvent);
     
     /* Legacy flags */
@@ -519,8 +511,8 @@ BOOL ReplayBuffer_Start(ReplayBufferState* state, AppConfig* config) {
     }
 
     /* Fire-and-forget: the buffer thread initializes NVENC and WASAPI in the
-     * background and sets bufferReady once it has enough frames. SaveAsync
-     * refuses until then, so returning before readiness does not start a save.
+     * background and sets bufferReady once it has enough frames. A trigger
+     * is refused until then, so returning before readiness does not start a save.
      * Waiting on hReadyEvent here blocked the UI thread in WM_DEFERRED_INIT
      * and produced the "not responding" spinner. */
 
@@ -559,6 +551,14 @@ BOOL ReplayBuffer_CopyRecordedRect(ReplayBufferState* state, RECT* out) {
     return TRUE;
 }
 
+static BOOL ClipsBeingWritten(ReplayBufferState* state) {
+    BOOL writing;
+    EnterCriticalSection(&state->clipLock);
+    writing = state->clips.jobs > 0;
+    LeaveCriticalSection(&state->clipLock);
+    return writing;
+}
+
 BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
     if (!state) return FALSE;
     if (!state->isBuffering) {
@@ -580,10 +580,10 @@ BOOL ReplayBuffer_Stop(ReplayBufferState* state) {
          * audio-capture stop (3s mix + 3s/source = up to 12s theoretical but
          * < 3s in practice), and NVENC destroy (no inner timeout). */
         DWORD waitResult = WaitForSingleObject(state->bufferThread, 10000);
-        if (waitResult == WAIT_TIMEOUT && InterlockedCompareExchange(&state->savePending, 0, 0)) {
-            /* The buffer thread exits after the save it is writing. 20 s in all
-             * stays under the 30 s watchdog when Close calls this on the UI thread. */
-            ReplayLog("ReplayBuffer_Stop: a save is still writing, waiting up to 10 s more\n");
+        /* The buffer thread exits after the clips it is writing */
+        for (DWORD waited = 10000; waitResult == WAIT_TIMEOUT && waited < STOP_SAVE_WAIT_MS &&
+                                   ClipsBeingWritten(state); waited += 10000) {
+            ReplayLog("ReplayBuffer_Stop: clips are still being written, waiting 10 s more\n");
             waitResult = WaitForSingleObject(state->bufferThread, 10000);
         }
         
@@ -636,7 +636,7 @@ static BOOL ForegroundCoversCapturedOutput(void) {
            wr.right >= out.right && wr.bottom >= out.bottom;
 }
 
-static void CreateAcceptedSaveDirectory(const char* filePath) {
+static void CreateSaveDirectory(const char* filePath) {
     char dir[MAX_PATH];
     char* slash;
     DWORD attr;
@@ -654,76 +654,78 @@ static void CreateAcceptedSaveDirectory(const char* filePath) {
         attr = GetFileAttributesA(dir);
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) return;
     }
-    ReplayLog("SaveAsync: directory not created: %s (%lu)\n", dir, err);
+    ReplayLog("Save worker: directory not created: %s (%lu)\n", dir, err);
 }
 
-ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, HWND notifyWindow, UINT notifyMessage) {
+static ReplaySaveStatus SaveReadiness(ReplayBufferState* state) {
     LONG currentState;
     LONG frames;
 
     LWSR_ASSERT(state != NULL);
-    LWSR_ASSERT(outputPath != NULL);
-    
-    if (!state || !outputPath) {
-        ReplayLog("SaveAsync rejected: state=%p, path=%s\n",
-                  state, outputPath ? outputPath : "NULL");
-        return state ? REPLAY_SAVE_NOT_READY : REPLAY_SAVE_NOT_BUFFERING;
-    }
-    
+    if (!state) return REPLAY_SAVE_NOT_BUFFERING;
+
     currentState = InterlockedCompareExchange(&state->state, 0, 0);
     if (currentState == REPLAY_STATE_ERROR) {
-        ReplayLog("SaveAsync rejected: buffer is in ERROR\n");
+        ReplayLog("Trigger rejected: buffer is in ERROR\n");
         return REPLAY_SAVE_BUFFER_FAILED;
     }
     if (!state->isBuffering) {
-        ReplayLog("SaveAsync rejected: not buffering\n");
+        ReplayLog("Trigger rejected: not buffering\n");
         return REPLAY_SAVE_NOT_BUFFERING;
     }
     if (currentState != REPLAY_STATE_CAPTURING) {
-        ReplayLog("SaveAsync rejected: state=%d (expected CAPTURING=%d)\n", 
+        ReplayLog("Trigger rejected: state=%d (expected CAPTURING=%d)\n", 
                   currentState, REPLAY_STATE_CAPTURING);
         return REPLAY_SAVE_NOT_READY;
     }
     
     frames = InterlockedCompareExchange(&state->framesCaptured, 0, 0);
     if (frames < MIN_FRAMES_FOR_SAVE) {
-        ReplayLog("SaveAsync rejected: only %d frames captured (need %d)\n", frames, MIN_FRAMES_FOR_SAVE);
+        ReplayLog("Trigger rejected: only %d frames captured (need %d)\n", frames, MIN_FRAMES_FOR_SAVE);
         return REPLAY_SAVE_NOT_READY;
     }
+    return REPLAY_SAVE_ACCEPTED;
+}
+
+ReplaySaveStatus ReplayBuffer_Trigger(ReplayBufferState* state, ClipTrigger kind,
+                                      int beforeSec, int afterSec, const ClipTarget* target,
+                                      ClipJoin* join, ULONGLONG* msLeft) {
+    ReplaySaveStatus ready;
+    ClipQueueStatus queued;
+
+    LWSR_ASSERT(state != NULL && target != NULL && join != NULL && msLeft != NULL);
+    if (!state || !target || !join || !msLeft) return REPLAY_SAVE_NOT_BUFFERING;
+
+    ready = SaveReadiness(state);
+    if (ready != REPLAY_SAVE_ACCEPTED) return ready;
 
     /* No fresh DXGI frame while a window covers the output. Capture then
      * re-emits the last texture, so the ring would be a frozen clip. Lock,
      * UAC, sleep, and exclusive fullscreen all land here. */
     ULONGLONG msSinceFresh = Capture_GetMsSinceLastFreshFrame(&g_capture);
     if (msSinceFresh > CAPTURE_STALENESS_THRESHOLD_MS && ForegroundCoversCapturedOutput()) {
-        ReplayLog("SaveAsync rejected: no fresh capture frame for %llu ms "
+        ReplayLog("Trigger rejected: no fresh capture frame for %llu ms "
                   "(>%d ms threshold) while the foreground window covers the output\n",
                   msSinceFresh, CAPTURE_STALENESS_THRESHOLD_MS);
         return REPLAY_SAVE_STALE;
     }
-    
-    /* CAS guard: reject if a save is already pending/in-flight. This closes
-     * the producer/consumer race on savePath / notifyWindow / notifyMessage.
-     * The buffer thread clears savePending after PostMessage completes. */
-    if (InterlockedCompareExchange(&state->savePending, 1, 0) != 0) {
-        ReplayLog("SaveAsync rejected: prior save still pending\n");
+
+    EnterCriticalSection(&state->clipLock);
+    queued = ClipQueue_Trigger(&state->clips, kind, beforeSec, afterSec, target, GetTickCount64(),
+                               join, msLeft);
+    LeaveCriticalSection(&state->clipLock);
+
+    if (queued == CLIP_QUEUE_CLOSED) {
+        ReplayLog("Trigger rejected: the buffer is stopping\n");
+        return REPLAY_SAVE_NOT_BUFFERING;
+    }
+    if (queued == CLIP_QUEUE_FULL) {
+        ReplayLog("Trigger rejected: a clip is being written and another is waiting\n");
         return REPLAY_SAVE_ALREADY_WRITING;
     }
-    
-    // Set up save parameters and notification target
-    strncpy(state->savePath, outputPath, MAX_PATH - 1);
-    state->savePath[MAX_PATH - 1] = '\0';
-    InterlockedExchange(&state->saveSuccess, FALSE);
-    state->notifyWindow = notifyWindow;
-    state->notifyMessage = notifyMessage;
-    CreateAcceptedSaveDirectory(state->savePath);
-    
-    // Signal save request - buffer thread will handle it and post notification when done
-    SetEvent(state->hSaveRequestEvent);
-    
-    ReplayLog("SaveAsync: Save requested, will notify hwnd=%p msg=%u\n", 
-              (void*)notifyWindow, notifyMessage);
-    return REPLAY_SAVE_STARTED;
+    ReplayLog("Trigger accepted: kind=%d before=%d after=%d, due in %llu ms, notify hwnd=%p msg=%u\n",
+              (int)kind, beforeSec, afterSec, *msLeft, (void*)target->notifyWnd, target->notifyMsg);
+    return REPLAY_SAVE_ACCEPTED;
 }
 
 int ReplayBuffer_EstimateRAMUsage(int durationSec, int w, int h, int fps, QualityPreset quality) {
@@ -1078,7 +1080,7 @@ static void AlignAudioToVideoWindow(MuxerAudioSample* audio, int* audioCount,
  * file is still being written. */
 typedef struct SaveJob {
     HANDLE worker;
-    char path[MAX_PATH];
+    ClipTarget target;          /* the worker leaves target.path naming the file that holds the clip */
     BufferedFrame* frames;
     int frameCount;
     MuxerConfig videoConfig;
@@ -1086,6 +1088,7 @@ typedef struct SaveJob {
     MuxerAudioTrack tracks[1 + MAX_AUDIO_SOURCES];
     int trackCount;
     ULONGLONG clipMs;
+    ULONGLONG endMs;
     BOOL ok;
 } SaveJob;
 
@@ -1121,13 +1124,13 @@ static void SaveJob_ReleaseSamples(SaveJob* job) {
 /**
  * Build a save from what the buffers hold now, on the buffer thread.
  * 
- * @param state      Replay buffer state with output path
  * @param video      Video state with sample buffer
  * @param audio      Audio state with samples
+ * @param order      Where the clip goes and how many seconds it keeps
  * @return The job, or NULL if there is nothing to save
  */
-static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video, 
-                               ReplayAudioState* audio) {
+static SaveJob* SaveJob_Create(ReplayVideoState* video, ReplayAudioState* audio,
+                               const ClipOrder* order) {
     SaveJob* job = (SaveJob*)calloc(1, sizeof(SaveJob));
     if (!job) return NULL;
     
@@ -1148,14 +1151,17 @@ static SaveJob* SaveJob_Create(ReplayBufferState* state, ReplayVideoState* video
      * start at exactly the same wall-clock instant. */
     LONGLONG videoOriginTs = 0;
 
-    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, &job->frames, &job->frameCount, &videoOriginTs)) {
+    LONGLONG maxDuration = (LONGLONG)order->seconds * MF_UNITS_PER_SECOND;
+    if (!FrameBuffer_GetFramesForMuxing(&video->frameBuffer, maxDuration,
+                                        &job->frames, &job->frameCount, &videoOriginTs)) {
         ReplayLog("  FrameBuffer_GetFramesForMuxing failed\n");
         FreeAudioSampleCopies(audioCopy, audioCount);
         for (int i = 0; i < audio->perSourceCount; i++) FreeAudioSampleCopies(perSourceCopies[i], perSourceCounts[i]);
         free(job);
         return NULL;
     }
-    strncpy(job->path, state->savePath, MAX_PATH - 1);
+    job->target = order->target;
+    job->endMs = GetTickCount64();
     
     /* Build video config */
     MuxerConfig* videoConfig = &job->videoConfig;
@@ -1212,10 +1218,11 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         goto cleanup;
     }
 
-    viaPartial = Util_ClipInProgressPath(job->path, UTIL_CLIP_PARTIAL_SUFFIX,
+    CreateSaveDirectory(job->target.path);
+    viaPartial = Util_ClipInProgressPath(job->target.path, UTIL_CLIP_PARTIAL_SUFFIX,
                                          partial, sizeof(partial));
     if (!viaPartial) {
-        ReplayLog("Save worker: no room for a temporary name, writing %s directly\n", job->path);
+        ReplayLog("Save worker: no room for a temporary name, writing %s directly\n", job->target.path);
     }
     
     samples = (MuxerSample*)malloc((size_t)job->frameCount * sizeof(MuxerSample));
@@ -1227,28 +1234,28 @@ static DWORD WINAPI SaveJob_WorkerProc(LPVOID param) {
         samples[i].duration = job->frames[i].duration;
         samples[i].isKeyframe = job->frames[i].isKeyframe;
     }
-    job->ok = MP4Muxer_WriteFile(viaPartial ? partial : job->path, samples, job->frameCount,
+    job->ok = MP4Muxer_WriteFile(viaPartial ? partial : job->target.path, samples, job->frameCount,
                                  &job->videoConfig, job->tracks, job->trackCount);
     if (!job->ok) {
         if (viaPartial) Util_ClipDiscardPartial(partial);
     } else if (viaPartial) {
         char used[MAX_PATH];
-        if (Util_ClipPublish(partial, job->path, used, sizeof(used))) {
-            if (strcmp(used, job->path) != 0) {
-                ReplayLog("Save worker: %s was taken\n", job->path);
+        if (Util_ClipPublish(partial, job->target.path, used, sizeof(used))) {
+            if (strcmp(used, job->target.path) != 0) {
+                ReplayLog("Save worker: %s was taken\n", job->target.path);
             }
-            strncpy(job->path, used, MAX_PATH - 1);
+            strncpy(job->target.path, used, MAX_PATH - 1);
         } else {
             ReplayLog("Save worker: could not rename %s (error %lu); the clip is complete and kept under that name\n",
                       partial, GetLastError());
-            strncpy(job->path, partial, MAX_PATH - 1);
+            strncpy(job->target.path, partial, MAX_PATH - 1);
         }
-        job->path[MAX_PATH - 1] = '\0';
+        job->target.path[MAX_PATH - 1] = '\0';
     }
     
 cleanup:
     ReplayLog("SAVE %s\n", job->ok ? "OK" : "FAILED");
-    if (job->ok) ReplayLog("  Saved %s\n", job->path);
+    if (job->ok) ReplayLog("  Saved %s\n", job->target.path);
     SAFE_FREE(samples);
     SaveJob_ReleaseSamples(job);
     if (SUCCEEDED(hrMf)) MFShutdown();
@@ -1582,7 +1589,7 @@ static void BufferThread_UpdateAutoClipSampler(ReplayBufferState* state,
                                   autoClip->currentProfile ? autoClip->currentProfile->id : "<none>");
                     }
                     autoClip->currentProfile = matched;
-                    if (matched && matched->userEnabled) {
+                    if (matched && matched->hasDetection && matched->userEnabled) {
                         autoClip->sampler = KillFeedSampler_Init(matched, capture,
                                                                  state->autoClipWnd);
                         if (autoClip->sampler) {
@@ -1632,79 +1639,114 @@ static void BufferThread_FeedAutoClipSampler(CaptureState* capture,
     }
 }
 
-/* Every accepted save request ends here, with the job that wrote the clip or
- * NULL when nothing was saved. The UI clears its in-flight flag only on the
- * posted message, so a request that skips it blocks all later saves. */
-static void BufferThread_CompleteSave(ReplayBufferState* state, const SaveJob* job) {
+/* Files from snapshot to close. Only the buffer thread touches them. */
+typedef struct BufferSaveSlots {
+    SaveJob* running;   /* its worker is writing the file */
+    SaveJob* queued;    /* snapshot taken; starts when the running one has closed its file */
+} BufferSaveSlots;
+
+/* Every clip the queue handed out ends here, with the job that wrote it or
+ * NULL when nothing was saved. Posts before releasing the clip's place, and
+ * holds no lock while posting. */
+static void BufferThread_CompleteSave(ReplayBufferState* state, const ClipTarget* target,
+                                      const SaveJob* job) {
     BOOL saveOk = job && job->ok;
     ReplaySaveResult* result = NULL;
     if (saveOk) {
         result = (ReplaySaveResult*)malloc(sizeof(*result));
         if (result) {
             result->clipMs = job->clipMs;
-            memcpy(result->path, job->path, sizeof(result->path));
+            result->endMs = job->endMs;
+            memcpy(result->path, job->target.path, sizeof(result->path));
         }
     }
-    InterlockedExchange(&state->saveSuccess, saveOk);
 
-    /* Snapshot notification target before signaling/clearing so a fast
-     * second SaveAsync cannot race the read against its own write.
-     * SaveAsync gates new requests on savePending until we clear it below. */
-    HWND notifyWnd = state->notifyWindow;
-    UINT notifyMsg = state->notifyMessage;
-    state->notifyWindow = NULL;
-    state->notifyMessage = 0;
-
-    SetEvent(state->hSaveCompleteEvent);
-
-    if (notifyWnd && notifyMsg &&
-        PostMessage(notifyWnd, notifyMsg, (WPARAM)saveOk, (LPARAM)result)) {
+    if (target->notifyWnd && target->notifyMsg &&
+        PostMessage(target->notifyWnd, target->notifyMsg, (WPARAM)saveOk, (LPARAM)result)) {
         ReplayLog("Posted save completion to hwnd=%p msg=%u success=%d\n",
-                  (void*)notifyWnd, notifyMsg, saveOk);
+                  (void*)target->notifyWnd, target->notifyMsg, saveOk);
     } else {
         free(result);
     }
 
-    InterlockedExchange(&state->savePending, 0);
+    EnterCriticalSection(&state->clipLock);
+    ClipQueue_JobDone(&state->clips);
+    LeaveCriticalSection(&state->clipLock);
 }
 
-/* Returns the job now being written, or NULL after completing the request as failed */
-static SaveJob* BufferThread_StartSave(ReplayBufferState* state, ReplayVideoState* video,
-                                       ReplayAudioState* audio) {
-    SaveJob* job = SaveJob_Create(state, video, audio);
-    if (job) {
-        job->worker = CreateThread(NULL, 0, SaveJob_WorkerProc, job, 0, NULL);
-        if (job->worker) return job;
-        ReplayLog("  CreateThread(save worker) failed (GetLastError=%lu)\n", GetLastError());
-        SaveJob_ReleaseSamples(job);
-        free(job);
-    }
-    BufferThread_CompleteSave(state, NULL);
+/* Returns the job now being written, or NULL after completing it as failed */
+static SaveJob* BufferThread_RunJob(ReplayBufferState* state, SaveJob* job) {
+    job->worker = CreateThread(NULL, 0, SaveJob_WorkerProc, job, 0, NULL);
+    if (job->worker) return job;
+    ReplayLog("  CreateThread(save worker) failed (GetLastError=%lu)\n", GetLastError());
+    SaveJob_ReleaseSamples(job);
+    BufferThread_CompleteSave(state, &job->target, NULL);
+    free(job);
     return NULL;
 }
 
-/* Call once the job's worker has exited, which is after its file was closed */
-static void BufferThread_FinishSave(ReplayBufferState* state, SaveJob* job) {
+/* Call once the running job's worker has exited, which is after its file
+ * was closed. The queued job starts next. */
+static void BufferThread_FinishRunning(ReplayBufferState* state, BufferSaveSlots* slots) {
+    SaveJob* job = slots->running;
     LWSR_ASSERT(WaitForSingleObject(job->worker, 0) == WAIT_OBJECT_0);
-    BufferThread_CompleteSave(state, job);
+    BufferThread_CompleteSave(state, &job->target, job);
     SAFE_CLOSE_HANDLE(job->worker);
     free(job);
+    slots->running = slots->queued ? BufferThread_RunJob(state, slots->queued) : NULL;
+    slots->queued = NULL;
+}
+
+/* Takes the snapshot of each clip that is due, or of every waiting clip
+ * once the queue is closed. The queue reserved a slot for each, so a running
+ * job leaves the queued slot free. */
+static void BufferThread_TakeDueClips(ReplayBufferState* state, ReplayVideoState* video,
+                                      ReplayAudioState* audio, BufferSaveSlots* slots) {
+    ClipOrder order;
+    for (;;) {
+        EnterCriticalSection(&state->clipLock);
+        BOOL due = ClipQueue_TakeDue(&state->clips, state->durationSeconds, GetTickCount64(), &order);
+        LeaveCriticalSection(&state->clipLock);
+        if (!due) return;
+
+        LARGE_INTEGER freq, t0, t1;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        SaveJob* job = SaveJob_Create(video, audio, &order);
+        QueryPerformanceCounter(&t1);
+        ReplayLog("SAVE REQUEST: %d s to %s, snapshot took %.2f ms of the buffer thread\n",
+                  order.seconds, order.target.path,
+                  (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart);
+        if (!job) {
+            BufferThread_CompleteSave(state, &order.target, NULL);
+        } else if (!slots->running) {
+            slots->running = BufferThread_RunJob(state, job);
+        } else {
+            LWSR_ASSERT(slots->queued == NULL);
+            slots->queued = job;
+        }
+    }
+}
+
+/* Every way out of the capture loop passes here before the ring is torn
+ * down. No trigger is taken after it, and a waiting clip is snapshot now at
+ * its current length. The files are finished in BufferThread_CleanupRun. */
+static void BufferThread_CloseClips(ReplayBufferState* state, ReplayVideoState* video,
+                                    ReplayAudioState* audio, BufferSaveSlots* slots) {
+    EnterCriticalSection(&state->clipLock);
+    ClipQueue_Close(&state->clips);
+    LeaveCriticalSection(&state->clipLock);
+    BufferThread_TakeDueClips(state, video, audio, slots);
 }
 
 static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
                                           CaptureState* capture,
-                                          HANDLE* waitHandles,
                                           int* captureNullCount) {
     ReplayLog("DXGI access lost detected - reinitializing duplication...\n");
 
-    DWORD stabilizeWait = WaitForMultipleObjects(2, waitHandles, FALSE, 500);
-    if (stabilizeWait == WAIT_OBJECT_0) {
+    if (WaitForSingleObject(state->hStopEvent, 500) == WAIT_OBJECT_0) {
         ReplayLog("Stop event during reinit wait\n");
         return TRUE;
-    }
-    if (stabilizeWait == WAIT_OBJECT_0 + 1) {
-        ReplayLog("Save requested during reinit - rejecting (access lost)\n");
-        BufferThread_CompleteSave(state, NULL);
     }
 
     if (Capture_ReinitDuplication(capture)) {
@@ -1713,7 +1755,7 @@ static BOOL BufferThread_HandleAccessLost(ReplayBufferState* state,
         *captureNullCount = 0;
     } else {
         ReplayLog("WARNING: Failed to reinit duplication, will retry...\n");
-        WaitForMultipleObjects(2, waitHandles, FALSE, 1000);
+        WaitForSingleObject(state->hStopEvent, 1000);
     }
 
     return FALSE;
@@ -1726,7 +1768,6 @@ static BufferThreadFrameResult BufferThread_CaptureConvertSubmitFrame(
     GPUConverter* gpuConverter,
     BufferAutoClipState* autoClip,
     BufferFrameTimingState* frameTiming,
-    HANDLE* waitHandles,
     LARGE_INTEGER perfFreq,
     UINT64 newFrameTimestamp,
     LONGLONG currentSlot,
@@ -1786,7 +1827,7 @@ static BufferThreadFrameResult BufferThread_CaptureConvertSubmitFrame(
         (*captureNullCount)++;
 
         if (capture->accessLost) {
-            if (BufferThread_HandleAccessLost(state, capture, waitHandles, captureNullCount)) {
+            if (BufferThread_HandleAccessLost(state, capture, captureNullCount)) {
                 return BUFFER_THREAD_FRAME_BREAK;
             }
         }
@@ -1863,7 +1904,7 @@ static void BufferThread_LogFrameStatus(ReplayVideoState* video,
 }
 
 static void BufferThread_CleanupRun(ReplayBufferState* state,
-                                    SaveJob* save,
+                                    BufferSaveSlots* slots,
                                     BufferAutoClipState* autoClip,
                                     ReplayAudioState* audio,
                                     BOOL audioActive,
@@ -1884,11 +1925,12 @@ static void BufferThread_CleanupRun(ReplayBufferState* state,
     ShutdownVideoPipeline(video, gpuConverter);
 
     /* After the teardown: if Stop gives up on this thread, it drops the encoder
-     * pointer, so a save still writing must not keep NVENC open. */
-    if (save) {
-        ReplayLog("Waiting for the save in flight to finish\n");
-        WaitForSingleObject(save->worker, INFINITE);
-        BufferThread_FinishSave(state, save);
+     * pointer, so a save still writing must not keep NVENC open. The jobs own
+     * their frames and audio, so the ring is no longer needed. */
+    while (slots->running) {
+        ReplayLog("Waiting for a clip being written\n");
+        WaitForSingleObject(slots->running->worker, INFINITE);
+        BufferThread_FinishRunning(state, slots);
     }
 
     BufferThread_UninitCOM(coInitialized);
@@ -1898,50 +1940,18 @@ static void BufferThread_CleanupRun(ReplayBufferState* state,
 static BufferThreadEventResult BufferThread_HandleLoopEvents(ReplayBufferState* state,
                                                              ReplayVideoState* video,
                                                              ReplayAudioState* audio,
-                                                             SaveJob** save,
-                                                             HANDLE* waitHandles,
-                                                             LARGE_INTEGER captureStartTime,
-                                                             LARGE_INTEGER perfFreq,
-                                                             int frameCount,
-                                                             int fps) {
-    HANDLE handles[3] = { waitHandles[0], waitHandles[1], *save ? (*save)->worker : NULL };
-    DWORD waitResult = WaitForMultipleObjects(*save ? 3 : 2, handles, FALSE, 1);
+                                                             BufferSaveSlots* slots) {
+    HANDLE handles[2] = { state->hStopEvent, slots->running ? slots->running->worker : NULL };
+    DWORD waitResult = WaitForMultipleObjects(slots->running ? 2 : 1, handles, FALSE, 1);
 
     if (waitResult == WAIT_OBJECT_0) {
         ReplayLog("Stop event received\n");
         return BUFFER_THREAD_EVENT_STOP;
     }
-
     if (waitResult == WAIT_OBJECT_0 + 1) {
-        double duration = FrameBuffer_GetDuration(&video->frameBuffer);
-        int count = FrameBuffer_GetCount(&video->frameBuffer);
-
-        LARGE_INTEGER nowTime = {0};
-        QueryPerformanceCounter(&nowTime);
-        double realElapsedSec = (double)(nowTime.QuadPart - captureStartTime.QuadPart) / perfFreq.QuadPart;
-        double actualFPS = (realElapsedSec > 0) ? frameCount / realElapsedSec : 0;
-
-        int audioSampleSnapshot = 0;
-        EnterCriticalSection(&audio->mixed.lock);
-        audioSampleSnapshot = audio->mixed.sampleCount;
-        LeaveCriticalSection(&audio->mixed.lock);
-
-        ReplayLog("SAVE REQUEST: %d video samples (%.2fs), %d audio samples, after %.2fs real time\n",
-                  count, duration, audioSampleSnapshot, realElapsedSec);
-        ReplayLog("  Actual capture rate: %.2f fps (target: %d fps)\n", actualFPS, fps);
-        ReplayLog("  Output path: %s\n", state->savePath);
-
-        LARGE_INTEGER handoffStart, handoffEnd;
-        QueryPerformanceCounter(&handoffStart);
-        *save = BufferThread_StartSave(state, video, audio);
-        QueryPerformanceCounter(&handoffEnd);
-        ReplayLog("  Save request took %.2f ms of the buffer thread\n",
-                  (double)(handoffEnd.QuadPart - handoffStart.QuadPart) * 1000.0 / perfFreq.QuadPart);
-    } else if (waitResult == WAIT_OBJECT_0 + 2) {
-        BufferThread_FinishSave(state, *save);
-        *save = NULL;
+        BufferThread_FinishRunning(state, slots);
     }
-
+    BufferThread_TakeDueClips(state, video, audio, slots);
     return BUFFER_THREAD_EVENT_NONE;
 }
 
@@ -2067,13 +2077,14 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
     ULONGLONG lastCaptureStatsTick = 0;
     const ULONGLONG CAPTURE_STATS_INTERVAL_MS = 5000;
 
+    BufferSaveSlots slots = {0};
+    EnterCriticalSection(&state->clipLock);
+    ClipQueue_Open(&state->clips);
+    LeaveCriticalSection(&state->clipLock);
+
     // Transition to CAPTURING state. Readiness is signaled once we have frames.
     InterlockedExchange(&state->state, REPLAY_STATE_CAPTURING);
     ReplayLog("Buffer thread ready, entering capture loop\n");
-
-    // Build wait handle array for event-driven loop
-    HANDLE waitHandles[2] = { state->hStopEvent, state->hSaveRequestEvent };
-    SaveJob* save = NULL;
     
     while (InterlockedCompareExchange(&state->state, 0, 0) == REPLAY_STATE_CAPTURING) {
         BufferThread_RunLoopHeartbeats(capture, frameCount, attemptCount,
@@ -2084,12 +2095,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
                                        &lastCaptureStatsTick,
                                        CAPTURE_STATS_INTERVAL_MS);
 
-        BufferThreadEventResult eventResult = BufferThread_HandleLoopEvents(state, video, audio, &save,
-                                                                            waitHandles,
-                                                                            captureStartTime,
-                                                                            perfFreq,
-                                                                            frameCount,
-                                                                            fps);
+        BufferThreadEventResult eventResult = BufferThread_HandleLoopEvents(state, video, audio, &slots);
         if (eventResult == BUFFER_THREAD_EVENT_STOP) {
             break;
         }
@@ -2116,7 +2122,7 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
 
             BufferThreadFrameResult frameResult = BufferThread_CaptureConvertSubmitFrame(
                 state, capture, video, &gpuConverter, &autoClip, &frameTiming,
-                waitHandles, perfFreq, newFrameTimestamp, currentSlot,
+                perfFreq, newFrameTimestamp, currentSlot,
                 &frameCount, &captureNullCount, &convertNullCount, &encodeFailCount,
                 &totalCaptureMs, &totalConvertMs, &totalSubmitMs, &timingCount);
             if (frameResult == BUFFER_THREAD_FRAME_BREAK) {
@@ -2132,13 +2138,8 @@ static DWORD WINAPI BufferThreadProc(LPVOID param) {
         /* No Sleep() needed - WaitForMultipleObjects provides timing */
     }
     
-    /* A request accepted just before the stop still gets its clip */
-    if (!save && WaitForSingleObject(state->hSaveRequestEvent, 0) == WAIT_OBJECT_0) {
-        ReplayLog("Save requested as the loop stopped, saving before shutdown\n");
-        save = BufferThread_StartSave(state, video, audio);
-    }
-    
-    BufferThread_CleanupRun(state, save, &autoClip, audio, audioActive, video, &gpuConverter,
+    BufferThread_CloseClips(state, video, audio, &slots);
+    BufferThread_CleanupRun(state, &slots, &autoClip, audio, audioActive, video, &gpuConverter,
                             timerPeriodActive, coInitialized);
     return 0;
 }

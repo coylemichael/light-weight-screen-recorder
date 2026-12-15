@@ -80,15 +80,19 @@ int FrameBuffer_GetCount(FrameBuffer* buf);
 // Get total memory usage in bytes
 size_t FrameBuffer_GetMemoryUsage(FrameBuffer* buf);
 
-// Reference every frame from the first keyframe to the newest, without copying
-// their bytes. Timestamps are rebased so the first frame is at 0.
-// Release the result with FrameBuffer_ReleaseFrames.
+// Reference the frames of a clip without copying their bytes. The clip starts at
+// the last keyframe at or before (end of the newest frame - maxDuration), or at
+// the first keyframe when the ring holds less, so it runs from maxDuration to
+// maxDuration plus one GOP. maxDuration 0 (100-ns units) means the whole ring.
+// Returns FALSE when the ring holds no keyframe. Timestamps are rebased so the
+// first frame is at 0. Release the result with FrameBuffer_ReleaseFrames.
 // On success, *originTimestamp (if non-NULL) receives the absolute (t0-relative,
 // pre-rebase) timestamp of the first kept frame (the IDR the clip starts at).
 // Callers MUST use this value to rebase audio streams to the same origin,
 // otherwise A/V will drift by up to one GOP because the buffer skips leading
 // non-keyframes while audio retains all its samples.
-BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, BufferedFrame** frames, int* count,
+BOOL FrameBuffer_GetFramesForMuxing(FrameBuffer* buf, LONGLONG maxDuration,
+                                    BufferedFrame** frames, int* count,
                                     LONGLONG* originTimestamp);
 
 // Drop the references taken by FrameBuffer_GetFramesForMuxing and free the array.

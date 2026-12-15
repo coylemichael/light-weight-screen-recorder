@@ -1,16 +1,22 @@
 /*
- * test_main.c - CPU tests for util, config, game profiles, and markers
+ * test_main.c - CPU tests for util, config, game profiles, markers, and the frame buffer
  */
 
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "clip_request.h"
 #include "config.h"
 #include "constants.h"
+#include "frame_buffer.h"
 #include "game_profile.h"
 #include "markers.h"
 #include "util.h"
+
+/* frame_buffer.c's leak counters read g_config, which main.c defines in the app. */
+AppConfig g_config;
 
 static int g_failed = 0;
 static int g_ran = 0;
@@ -181,6 +187,8 @@ static void test_config(const char* iniPath) {
     EXPECT(write_ini(iniPath, "Recording", "SavePath", savePath));
 
     Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == VK_F7);
+    EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_DEFAULT_SECS);
     EXPECT(cfg.replayFPS == DEFAULT_FPS);
     EXPECT(cfg.replayDuration == REPLAY_DURATION_MIN_SECS);
     EXPECT(cfg.quality == QUALITY_MEDIUM);
@@ -314,7 +322,24 @@ static void test_profiles(const char* exeDir) {
     EXPECT(join_path(marathonIni, sizeof(marathonIni), exeDir, "games\\marathon-test.ini"));
     EXPECT(GetFileAttributesA(marathonIni) != INVALID_FILE_ATTRIBUTES);
 
-    EXPECT(GameProfile_LoadCatalog() == 2);
+    EXPECT(GameProfile_LoadCatalog() == 4);
+    hit = GameProfile_GetByIndex(0);
+    EXPECT(hit != NULL && hit == GameProfile_Default());
+    if (hit) {
+        EXPECT(strcmp(hit->id, "default") == 0);
+        EXPECT(strcmp(hit->displayName, "Everything else") == 0);
+        EXPECT(hit->exeCount == 0);
+        EXPECT(!hit->hasDetection);
+    }
+    hit = GameProfile_FindByExe("Destiny2.EXE");
+    EXPECT(hit != NULL);
+    if (hit) {
+        EXPECT(strcmp(hit->id, "destiny2") == 0);
+        EXPECT(strcmp(hit->displayName, "Destiny 2") == 0);
+        EXPECT(!hit->hasDetection);
+        EXPECT(hit->templateCount == 0);
+        EXPECT(!hit->userAdded);
+    }
     hit = GameProfile_FindByExe("Marathon.EXE");
     EXPECT(hit != NULL);
     if (hit) {
@@ -324,6 +349,7 @@ static void test_profiles(const char* exeDir) {
         EXPECT(strcmp(hit->templates[1], "runner_down_assist") == 0);
         EXPECT(strcmp(hit->templates[2], "runner_elim") == 0);
         EXPECT(strcmp(hit->templates[3], "finisher") == 0);
+        EXPECT(hit->hasDetection);
     }
     EXPECT(GameProfile_FindByExe("marathon") == hit);
 
@@ -332,14 +358,15 @@ static void test_profiles(const char* exeDir) {
     if (disabled) {
         EXPECT(disabled->userEnabled == FALSE);
     }
-    EXPECT(GameProfile_FindByExe("disabledgame.exe") == NULL);
-    EXPECT(GameProfile_FindByExe("disabledgame") == NULL);
+    /* Clip lengths and file names ignore the auto-clip switches. */
+    EXPECT(disabled != NULL && GameProfile_FindByExe("disabledgame.exe") == disabled);
+    EXPECT(disabled != NULL && GameProfile_FindByExe("disabledgame") == disabled);
     EXPECT(GameProfile_FindByExe("notepad.exe") == NULL);
 
     EXPECT(join_path(userIni, sizeof(userIni), exeDir, "lwsr_config.ini"));
     EXPECT(write_ini(userIni, "AutoClip", "CooldownSec", "5"));
     GameProfile_Shutdown();
-    EXPECT(GameProfile_LoadCatalog() == 2);
+    EXPECT(GameProfile_LoadCatalog() == 4);
     hit = GameProfile_FindById("marathon-test");
     EXPECT(hit != NULL);
     if (hit) {
@@ -349,7 +376,7 @@ static void test_profiles(const char* exeDir) {
         GameProfile_SaveUserOverrides(hit);
     }
     GameProfile_Shutdown();
-    EXPECT(GameProfile_LoadCatalog() == 2);
+    EXPECT(GameProfile_LoadCatalog() == 4);
     hit = GameProfile_FindById("marathon-test");
     EXPECT(hit != NULL);
     if (hit) {
@@ -359,6 +386,188 @@ static void test_profiles(const char* exeDir) {
     }
     EXPECT(GetPrivateProfileIntA("AutoClip.marathon-test", "CooldownSec", -1, userIni) == 12);
     EXPECT(GetPrivateProfileIntA("AutoClip", "CooldownSec", -1, userIni) == 5);
+}
+
+static const char* const k_catalogIds[] = { "default", "destiny2", "disabled-game", "marathon-test" };
+
+static void clear_game_sections(const char* userIni) {
+    char section[80];
+    for (int i = 0; i < (int)ARRAYSIZE(k_catalogIds); i++) {
+        snprintf(section, sizeof(section), "Game.%s", k_catalogIds[i]);
+        WritePrivateProfileStringA(section, NULL, NULL, userIni);
+    }
+}
+
+static void reload_catalog(void) {
+    GameProfile_Shutdown();
+    GameProfile_LoadCatalog();
+}
+
+static int clip_is(const char* id, int before, int after) {
+    const GameProfile* p = GameProfile_FindById(id);
+    int b, a;
+    if (!p) return 0;
+    GameProfile_GetClip(p, &b, &a);
+    if (b == before && a == after) return 1;
+    fprintf(stderr, "  %s is %d/%d, want %d/%d\n", id, b, a, before, after);
+    return 0;
+}
+
+static int saved_clip_is(const char* userIni, const char* id, int before, int after) {
+    char section[80];
+    snprintf(section, sizeof(section), "Game.%s", id);
+    return (int)GetPrivateProfileIntA(section, "BeforeSec", -1, userIni) == before &&
+           (int)GetPrivateProfileIntA(section, "AfterSec", -1, userIni) == after;
+}
+
+/* The owner's 1.5.0 config: Duration=60, auto-clip on with a 30 s delay. */
+static void test_profile_migration(const char* exeDir) {
+    char userIni[MAX_PATH];
+    const GameProfile* longest = NULL;
+
+    EXPECT(join_path(userIni, sizeof(userIni), exeDir, "lwsr_config.ini"));
+    clear_game_sections(userIni);
+    EXPECT(write_ini(userIni, "ReplayBuffer", "Duration", "60"));
+    EXPECT(write_ini(userIni, "AutoClip", "Enabled", "1"));
+    EXPECT(write_ini(userIni, "AutoClip", "DelaySec", "30"));
+    EXPECT(write_ini(userIni, "AutoClip.marathon-test", "Enabled", "1"));
+    reload_catalog();
+
+    EXPECT(clip_is("default", 60, 0));
+    EXPECT(clip_is("marathon-test", 60, 30));
+    EXPECT(clip_is("destiny2", 60, 0));
+    EXPECT(clip_is("disabled-game", 60, 0));
+    EXPECT(GameProfile_BufferSeconds(30, &longest) == 90);
+    EXPECT(longest == GameProfile_FindById("marathon-test"));
+    EXPECT(saved_clip_is(userIni, "default", 60, 0));
+    EXPECT(saved_clip_is(userIni, "marathon-test", 60, 30));
+    EXPECT(saved_clip_is(userIni, "destiny2", 60, 0));
+
+    /* Runs once: the app then writes the derived length to Duration, and a
+     * later start must not read it back into Default. */
+    EXPECT(write_ini(userIni, "ReplayBuffer", "Duration", "140"));
+    EXPECT(write_ini(userIni, "AutoClip", "DelaySec", "5"));
+    reload_catalog();
+    EXPECT(clip_is("default", 60, 0));
+    EXPECT(clip_is("marathon-test", 60, 30));
+
+    GameProfile_SetClip(GameProfile_FindById("marathon-test"), 120, 20);
+    EXPECT(GameProfile_BufferSeconds(30, &longest) == 140);
+    reload_catalog();
+    EXPECT(clip_is("marathon-test", 120, 20));
+    EXPECT(clip_is("default", 60, 0));
+    GameProfile_SetClip(GameProfile_FindById("marathon-test"), 15, 15);
+    EXPECT(GameProfile_BufferSeconds(30, &longest) == 60);
+    EXPECT(longest == GameProfile_Default());
+
+    /* A profile first seen after the migration takes Default's numbers. */
+    GameProfile_SetClip(GameProfile_Default(), 20, 5);
+    WritePrivateProfileStringA("Game.destiny2", NULL, NULL, userIni);
+    reload_catalog();
+    EXPECT(clip_is("destiny2", 20, 5));
+    EXPECT(saved_clip_is(userIni, "destiny2", 20, 5));
+
+    EXPECT(GameProfile_BufferSeconds(75, &longest) == 75);
+    EXPECT(longest == NULL);
+    EXPECT(GameProfile_BufferSeconds(5000, NULL) == REPLAY_DURATION_MAX_SECS);
+
+    GameProfile_SetClip(GameProfile_Default(), 1, 999);
+    EXPECT(clip_is("default", PROFILE_BEFORE_MIN_SECS, PROFILE_AFTER_MAX_SECS));
+    GameProfile_SetClip(GameProfile_Default(), 1200, 300);
+    EXPECT(clip_is("default", REPLAY_DURATION_MAX_SECS - 300, 300));
+    EXPECT(GameProfile_BufferSeconds(30, NULL) == REPLAY_DURATION_MAX_SECS);
+
+    /* Auto-clip off: nobody waits, and a 1 s buffer still keeps 5 s before. */
+    clear_game_sections(userIni);
+    EXPECT(write_ini(userIni, "ReplayBuffer", "Duration", "1"));
+    EXPECT(write_ini(userIni, "AutoClip", "Enabled", "0"));
+    EXPECT(write_ini(userIni, "AutoClip", "DelaySec", "30"));
+    reload_catalog();
+    EXPECT(clip_is("default", PROFILE_BEFORE_MIN_SECS, 0));
+    EXPECT(clip_is("marathon-test", PROFILE_BEFORE_MIN_SECS, 0));
+
+    clear_game_sections(userIni);
+    WritePrivateProfileStringA("AutoClip", "Enabled", NULL, userIni);
+    WritePrivateProfileStringA("AutoClip", "DelaySec", NULL, userIni);
+    reload_catalog();
+}
+
+static void test_profile_user_games(const char* exeDir) {
+    char userIni[MAX_PATH];
+    char buf[64];
+    GameProfile* marathon;
+    GameProfile* added;
+    GameProfile* extra[GAME_PROFILE_MAX_PROFILES];
+    int extraCount = 0;
+    int addedIndex = -1;
+
+    EXPECT(join_path(userIni, sizeof(userIni), exeDir, "lwsr_config.ini"));
+    reload_catalog();
+    GameProfile_SetClip(GameProfile_Default(), 25, 3);
+    marathon = GameProfile_FindById("marathon-test");
+
+    added = GameProfile_AddUser("PioneerGame.exe");
+    EXPECT(added != NULL);
+    if (!added) return;
+    EXPECT(strcmp(added->id, "pioneergame") == 0);
+    EXPECT(strcmp(added->displayName, "PioneerGame") == 0);
+    EXPECT(added->userAdded && !added->hasDetection);
+    EXPECT(added->clipBeforeSec == 25 && added->clipAfterSec == 3);
+    EXPECT(GameProfile_FindByExe("pioneergame.exe") == added);
+    EXPECT(GameProfile_FindById("marathon-test") == marathon);
+    GetPrivateProfileStringA("Game.pioneergame", "Name", "", buf, sizeof(buf), userIni);
+    EXPECT(strcmp(buf, "PioneerGame") == 0);
+    GetPrivateProfileStringA("Game.pioneergame", "Exes", "", buf, sizeof(buf), userIni);
+    EXPECT(strcmp(buf, "pioneergame.exe") == 0);
+    EXPECT(saved_clip_is(userIni, "pioneergame", 25, 3));
+
+    EXPECT(GameProfile_AddUser("pioneergame") == NULL);
+    EXPECT(GameProfile_AddUser("marathon.exe") == NULL);
+    EXPECT(GameProfile_AddUser("default") == NULL);
+    EXPECT(GameProfile_AddUser("") == NULL);
+
+    reload_catalog();
+    added = GameProfile_FindByExe("PioneerGame");
+    EXPECT(added != NULL);
+    if (!added) return;
+    EXPECT(added->userAdded && !added->hasDetection);
+    EXPECT(strcmp(added->displayName, "PioneerGame") == 0);
+    EXPECT(added->clipBeforeSec == 25 && added->clipAfterSec == 3);
+    for (int i = 0; i < GameProfile_GetCount(); i++) {
+        if (GameProfile_GetByIndex(i) == added) addedIndex = i;
+    }
+    EXPECT(addedIndex > 0);
+
+    GameProfile_SetClip(added, 600, 0);
+    EXPECT(GameProfile_BufferSeconds(30, NULL) == 600);
+    EXPECT(!GameProfile_Remove(GameProfile_FindById("marathon-test")));
+    EXPECT(!GameProfile_Remove(GameProfile_Default()));
+    EXPECT(GameProfile_Remove(added));
+    EXPECT(!GameProfile_Remove(added));
+    EXPECT(GameProfile_FindByExe("pioneergame") == NULL);
+    EXPECT(GameProfile_FindById("pioneergame") == NULL);
+    EXPECT(GameProfile_GetByIndex(addedIndex) == NULL);
+    EXPECT(GameProfile_BufferSeconds(30, NULL) == 30);
+    EXPECT(GetPrivateProfileIntA("Game.pioneergame", "BeforeSec", -1, userIni) == -1);
+    EXPECT(strcmp(added->id, "pioneergame") == 0);
+
+    /* The catalog is fixed-capacity: Add refuses when it is full and never
+     * moves a slot. */
+    for (int i = 0; i < GAME_PROFILE_MAX_PROFILES; i++) {
+        char exe[32];
+        snprintf(exe, sizeof(exe), "filler%d.exe", i);
+        GameProfile* p = GameProfile_AddUser(exe);
+        if (!p) break;
+        extra[extraCount++] = p;
+    }
+    EXPECT(GameProfile_GetCount() == GAME_PROFILE_MAX_PROFILES);
+    EXPECT(extraCount == GAME_PROFILE_MAX_PROFILES - addedIndex - 1);
+    EXPECT(GameProfile_FindById("marathon-test") == marathon);
+    for (int i = 0; i < extraCount; i++) GameProfile_Remove(extra[i]);
+    reload_catalog();
+    EXPECT(GameProfile_GetCount() == 4);
+    clear_game_sections(userIni);
+    reload_catalog();
 }
 
 static int write_text(const char* path, const char* text) {
@@ -681,6 +890,289 @@ static void test_clip_pick(void) {
 #undef FG
 #undef VIS
 
+#define HNS_PER_SEC 10000000LL
+#define TEST_FRAME_HNS 1000000LL   /* 10 fps */
+#define TEST_T0 (7 * HNS_PER_SEC)  /* the ring's oldest frame is not at 0 */
+
+/* Frame i is at TEST_T0 + i frames; a keyframe when i % gop == keyPhase, and
+ * none when gop is 0. */
+static int fill_ring(FrameBuffer* buf, int frames, int gop, int keyPhase) {
+    if (!FrameBuffer_Init(buf, 60, 10, 64, 64, QUALITY_MEDIUM)) return 0;
+    for (int i = 0; i < frames; i++) {
+        EncodedFrame f;
+        f.data = (BYTE*)malloc(4);
+        f.size = 4;
+        f.timestamp = TEST_T0 + i * TEST_FRAME_HNS;
+        f.duration = TEST_FRAME_HNS;
+        f.isKeyframe = gop > 0 && i % gop == keyPhase;
+        if (!f.data || !FrameBuffer_Add(buf, &f)) return 0;
+    }
+    return 1;
+}
+
+static LONGLONG clip_hns(const BufferedFrame* frames, int count) {
+    return frames[count - 1].timestamp + frames[count - 1].duration;
+}
+
+/* 60 frames over 6 s, a keyframe every 5 frames (0.5 s) at frames 2, 7, ..., 57. */
+static void test_frame_buffer_trim(void) {
+    FrameBuffer buf;
+    BufferedFrame* frames = NULL;
+    int count = 0;
+    LONGLONG origin = 0;
+    const LONGLONG gopHns = 5 * TEST_FRAME_HNS;
+
+    EXPECT(fill_ring(&buf, 60, 5, 2));
+
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 0, &frames, &count, &origin));
+    EXPECT(count == 58);
+    EXPECT(origin == TEST_T0 + 2 * TEST_FRAME_HNS);
+    EXPECT(count > 0 && frames[0].isKeyframe);
+    {
+        int rebased = 1;
+        for (int i = 0; i < count; i++) rebased &= frames[i].timestamp == i * TEST_FRAME_HNS;
+        EXPECT(rebased);
+    }
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 2 * HNS_PER_SEC, &frames, &count, &origin));
+    EXPECT(count == 23);
+    EXPECT(origin == TEST_T0 + 37 * TEST_FRAME_HNS);
+    EXPECT(count > 0 && frames[0].isKeyframe && frames[0].timestamp == 0);
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    /* The newest frame ends at frame 60, so 1.8 s lands exactly on keyframe 42. */
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 18 * TEST_FRAME_HNS, &frames, &count, &origin));
+    EXPECT(count == 18);
+    EXPECT(origin == TEST_T0 + 42 * TEST_FRAME_HNS);
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    {
+        int inRange = 1;
+        int keyStart = 1;
+        for (LONGLONG want = 5 * TEST_FRAME_HNS; want <= 58 * TEST_FRAME_HNS; want += TEST_FRAME_HNS) {
+            if (!FrameBuffer_GetFramesForMuxing(&buf, want, &frames, &count, &origin)) {
+                inRange = 0;
+                continue;
+            }
+            LONGLONG got = clip_hns(frames, count);
+            inRange &= got >= want && got < want + gopHns;
+            keyStart &= frames[0].isKeyframe;
+            FrameBuffer_ReleaseFrames(frames, count);
+        }
+        EXPECT(inRange);
+        EXPECT(keyStart);
+    }
+
+    EXPECT(FrameBuffer_GetFramesForMuxing(&buf, 100 * HNS_PER_SEC, &frames, &count, &origin));
+    EXPECT(count == 58);
+    EXPECT(origin == TEST_T0 + 2 * TEST_FRAME_HNS);
+    FrameBuffer_ReleaseFrames(frames, count);
+
+    FrameBuffer_Shutdown(&buf);
+
+    EXPECT(fill_ring(&buf, 3, 0, 0));
+    frames = (BufferedFrame*)1;
+    count = -1;
+    EXPECT(!FrameBuffer_GetFramesForMuxing(&buf, 0, &frames, &count, &origin));
+    EXPECT(frames == NULL && count == 0);
+    EXPECT(!FrameBuffer_GetFramesForMuxing(&buf, HNS_PER_SEC, &frames, &count, &origin));
+    FrameBuffer_Shutdown(&buf);
+}
+
+static void test_clip_length_config(const char* iniPath) {
+    AppConfig cfg;
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "SaveKey", "116"));
+    EXPECT(write_ini(iniPath, "Markers", "Key", "117"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "120"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "45"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == 120);
+    EXPECT(cfg.replayShortClipSeconds == 45);
+
+    cfg.replayShortSaveKey = 0;
+    cfg.replayShortClipSeconds = 600;
+    Config_Save(&cfg);
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == 0);
+    EXPECT(cfg.replayShortClipSeconds == 600);
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "4"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "300"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_MIN_SECS);
+    EXPECT(cfg.replayShortSaveKey == VK_F7);
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortClipSeconds", "601"));
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "116"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortClipSeconds == SHORT_CLIP_MAX_SECS);
+    EXPECT(cfg.replayShortSaveKey == 0);
+
+    EXPECT(write_ini(iniPath, "ReplayBuffer", "ShortSaveKey", "117"));
+    Config_Load(&cfg);
+    EXPECT(cfg.replayShortSaveKey == 0);
+
+    /* DelaySec is the clip-length migration's source: Config_Save leaves it,
+     * and no longer writes the removed BeforeSec. */
+    EXPECT(write_ini(iniPath, "AutoClip", "DelaySec", "30"));
+    EXPECT(WritePrivateProfileStringA("AutoClip", "BeforeSec", NULL, iniPath));
+    Config_Load(&cfg);
+    Config_Save(&cfg);
+    EXPECT(GetPrivateProfileIntA("AutoClip", "DelaySec", -1, iniPath) == 30);
+    EXPECT(GetPrivateProfileIntA("AutoClip", "BeforeSec", -1, iniPath) == (UINT)-1);
+}
+
+#define T0 5000000ULL  /* GetTickCount64 is not 0 at a press */
+
+static ClipTarget make_target(const char* path, UINT msg) {
+    ClipTarget t;
+    memset(&t, 0, sizeof(t));
+    strncpy(t.path, path, sizeof(t.path) - 1);
+    t.notifyWnd = (HWND)(ULONG_PTR)0x1234;
+    t.notifyMsg = msg;
+    return t;
+}
+
+static void test_clip_request(void) {
+    ClipRequest req;
+    ClipTarget desktop = make_target("Desktop", 1);
+    ClipTarget marathon = make_target("Marathon", 1);
+    ClipTarget other = make_target("Other", 1);
+    ClipTarget kill = make_target("Marathon_Kill", 2);
+    ClipTarget otherKill = make_target("Other_Kill", 2);
+
+    ClipRequest_Clear(&req);
+    EXPECT(req.state == CLIP_IDLE);
+
+    /* after 0: due at the press, length = before. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 0, &desktop, T0) == CLIP_STARTED);
+    EXPECT(req.state == CLIP_PENDING && req.manual);
+    EXPECT(ClipRequest_MsLeft(&req, T0) == 0);
+    EXPECT(ClipRequest_Seconds(&req, 90, T0) == 60);
+    EXPECT(strcmp(req.target.path, "Desktop") == 0 && req.target.notifyMsg == 1);
+    ClipRequest_Clear(&req);
+    EXPECT(req.state == CLIP_IDLE);
+
+    /* after is seconds; the due time is milliseconds. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, &marathon, T0) == CLIP_STARTED);
+    EXPECT(ClipRequest_MsLeft(&req, T0) == 20000);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 19999) == 1);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 20000) == 0);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 25000) == 0);
+    EXPECT(ClipRequest_Seconds(&req, 140, T0 + 20000) == 140);
+    /* Rounded to the nearest second. */
+    EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 20499) == 140);
+    EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 20500) == 141);
+
+    /* A second press extends the due time and the clip, still one request. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 120, 20, &other, T0 + 10000) == CLIP_EXTENDED);
+    EXPECT(req.firstMs == T0);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 10000) == 20000);
+    EXPECT(strcmp(req.target.path, "Marathon") == 0);
+    /* Capped to the buffer: the newest footage wins. */
+    EXPECT(ClipRequest_Seconds(&req, 140, T0 + 30000) == 140);
+    EXPECT(ClipRequest_Seconds(&req, 1000, T0 + 30000) == 150);
+
+    /* A shorter after never pulls the due time in, and after 0 joins too. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 5, 0, &other, T0 + 11000) == CLIP_EXTENDED);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 11000) == 19000);
+    EXPECT(req.beforeSec == 120);
+    ClipRequest_Clear(&req);
+
+    /* An auto-clip pending, a press joins: the longer before wins, the press
+     * names the file, takes the notification and makes it manual. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, &kill, T0) == CLIP_STARTED);
+    EXPECT(!req.manual);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_SAVE_KEY, 60, 5, &marathon, T0 + 2000) == CLIP_JOINED);
+    EXPECT(req.manual);
+    EXPECT(strcmp(req.target.path, "Marathon") == 0 && req.target.notifyMsg == 1);
+    EXPECT(req.beforeSec == 60);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 2000) == 13000);
+    EXPECT(ClipRequest_Seconds(&req, 75, T0 + 15000) == 75);
+    /* A later kill joins and keeps the press's target. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 15, 15, &kill, T0 + 14000) == CLIP_EXTENDED);
+    EXPECT(strcmp(req.target.path, "Marathon") == 0 && req.target.notifyMsg == 1);
+    EXPECT(ClipRequest_MsLeft(&req, T0 + 14000) == 15000);
+    ClipRequest_Clear(&req);
+
+    /* Two kills: one clip named by the first. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, &kill, T0) == CLIP_STARTED);
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 30, 30, &otherKill, T0 + 5000) == CLIP_JOINED);
+    EXPECT(!req.manual && strcmp(req.target.path, "Marathon_Kill") == 0);
+    EXPECT(ClipRequest_Seconds(&req, 90, T0 + 35000) == 65);
+    ClipRequest_Clear(&req);
+
+    /* A NULL target is empty. */
+    EXPECT(ClipRequest_OnTrigger(&req, CLIP_TRIGGER_AUTO_CLIP, 6, 4, NULL, T0) == CLIP_STARTED);
+    EXPECT(req.target.path[0] == '\0' && req.target.notifyWnd == NULL);
+    EXPECT(ClipRequest_Seconds(&req, 10, T0 + 4000) == 10);
+}
+
+static void test_clip_queue(void) {
+    ClipQueue q;
+    ClipOrder order;
+    ClipJoin join;
+    ULONGLONG msLeft;
+    ClipTarget profile = make_target("Replay_profile.mp4", 1);
+    ClipTarget shortClip = make_target("Replay_short.mp4", 1);
+    ClipTarget kill = make_target("AutoClip_kill.mp4", 2);
+
+    memset(&q, 0, sizeof(q));
+    /* Closed until the buffer loop opens it. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 4, &profile, T0, &join, &msLeft) == CLIP_QUEUE_CLOSED);
+    ClipQueue_Open(&q);
+
+    /* A save with after 4 waits; nothing is due until then. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 4, &profile, T0, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+    EXPECT(join == CLIP_STARTED && msLeft == 4000);
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 3999, &order));
+
+    /* The short key during the wait is its own clip, due at once, with no after. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SHORT_KEY, 8, 30, &shortClip, T0 + 1000, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+    EXPECT(join == CLIP_STARTED && msLeft == 0);
+    EXPECT(ClipQueue_TakeDue(&q, 60, T0 + 1000, &order));
+    EXPECT(order.seconds == 8 && strcmp(order.target.path, "Replay_short.mp4") == 0);
+    EXPECT(q.jobs == 1);
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 1000, &order));
+
+    /* One file writing and one clip waiting fill both places: a new clip is
+     * refused at the trigger, a join is not. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SHORT_KEY, 8, 0, &shortClip, T0 + 1500, &join, &msLeft) == CLIP_QUEUE_FULL);
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_AUTO_CLIP, 6, 4, &kill, T0 + 2000, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+    EXPECT(join == CLIP_EXTENDED && msLeft == 4000);
+
+    /* Due at the joined time: before 6 plus 6 s since the press. */
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 5999, &order));
+    EXPECT(ClipQueue_TakeDue(&q, 60, T0 + 6000, &order));
+    EXPECT(order.seconds == 12 && strcmp(order.target.path, "Replay_profile.mp4") == 0);
+    EXPECT(q.jobs == 2);
+
+    /* Running and queued: every new clip is refused until one file closes. */
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 4, &profile, T0 + 6500, &join, &msLeft) == CLIP_QUEUE_FULL);
+    ClipQueue_JobDone(&q);
+    EXPECT(q.jobs == 1);
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_SAVE_KEY, 6, 6, &profile, T0 + 7000, &join, &msLeft) == CLIP_QUEUE_ACCEPTED);
+
+    /* Closing refuses triggers and makes every waiting clip due at its current length. */
+    ClipQueue_Close(&q);
+    EXPECT(ClipQueue_Trigger(&q, CLIP_TRIGGER_AUTO_CLIP, 6, 4, &kill, T0 + 9000, &join, &msLeft) == CLIP_QUEUE_CLOSED);
+    EXPECT(ClipQueue_TakeDue(&q, 60, T0 + 9000, &order));
+    EXPECT(order.seconds == 8 && strcmp(order.target.path, "Replay_profile.mp4") == 0);
+    EXPECT(!ClipQueue_TakeDue(&q, 60, T0 + 9000, &order));
+    EXPECT(q.jobs == 2);
+    ClipQueue_JobDone(&q);
+    ClipQueue_JobDone(&q);
+    EXPECT(q.jobs == 0);
+
+    /* Reopened for the next run with nothing waiting. */
+    ClipQueue_Open(&q);
+    EXPECT(q.open && !ClipQueue_TakeDue(&q, 60, T0 + 9000, &order));
+}
+
+#undef T0
+
 int main(void) {
     char exeDir[MAX_PATH];
     char iniPath[MAX_PATH];
@@ -691,12 +1183,18 @@ int main(void) {
 
     printf("config ini: %s\n", iniPath);
     test_util();
+    test_clip_request();
+    test_clip_queue();
     test_clip_names();
     test_clip_publish();
     test_clip_publish_with_reader();
     test_config(iniPath);
+    test_clip_length_config(iniPath);
+    test_frame_buffer_trim();
     test_markers();
     test_profiles(exeDir);
+    test_profile_migration(exeDir);
+    test_profile_user_games(exeDir);
     test_clip_pick();
     test_create_directory_tree();
     test_place_by_anchor();

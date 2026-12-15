@@ -1,8 +1,9 @@
 /*
- * game_profile.c - Catalog loader for per-game auto-clip profiles
+ * game_profile.c - Catalog of game profiles: clip lengths and auto-clip detection
  *
- * Profiles live in <exeDir>\games\*.ini. The filename (without extension,
- * lowercased) is the profile id and the section suffix in lwsr_config.ini.
+ * Shipped profiles live in <exeDir>\games\*.ini. The filename (without
+ * extension, lowercased) is the profile id and the section suffix in
+ * lwsr_config.ini. Games the user added live in [Game.<id>] sections.
  *
  * Foreground-match lookup is O(profiles * exes) — linear is fine at this
  * scale and we only hit it on HWND changes from the buffer thread.
@@ -19,10 +20,15 @@
 
 #pragma comment(lib, "psapi.lib")
 
-/* Catalog (single instance per process; built once at startup). */
+/* Catalog (single instance per process). Slots never move; see the header. */
 static GameProfile g_profiles[GAME_PROFILE_MAX_PROFILES];
-static int g_profileCount = 0;
+static volatile LONG g_profileCount = 0;
 static BOOL g_loaded = FALSE;
+
+static int ClampInt(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
 
 /* ─── Helpers ─── */
 
@@ -126,11 +132,96 @@ static float ReadFloat(const char* section, const char* key, float fallback,
 /* GetPrivateProfileString that distinguishes "missing" from "present with default". */
 static BOOL ReadKeyExists(const char* section, const char* key, const char* path)
 {
-    char buf[8];
+    char buf[16];  /* holds the whole sentinel, or the compare below never matches */
     /* Use a sentinel that no legit value will match. */
     DWORD n = GetPrivateProfileStringA(section, key, "\x01__missing__", buf, sizeof(buf), path);
     if (n == 0) return FALSE;
     return strcmp(buf, "\x01__missing__") != 0;
+}
+
+static void ParseExes(GameProfile* p, const char* csv)
+{
+    p->exeCount = ParseCsvList(csv, (char (*)[GAME_PROFILE_TEMPLATE_LEN])p->exes,
+                               GAME_PROFILE_MAX_EXES);
+    /* Strip .exe suffix and lowercase each exe for fast compare */
+    for (int i = 0; i < p->exeCount; i++) {
+        StrTrim(p->exes[i]);
+        StripExeSuffix(p->exes[i]);
+        StrLowerAscii(p->exes[i]);
+    }
+}
+
+/* ─── Clip lengths ─── */
+
+/* The UI thread writes a profile's clip pair and the scan worker reads it,
+ * so a kill never pairs a new after with an old before. Leaf lock. */
+static SRWLOCK g_clipLock = SRWLOCK_INIT;
+
+static void StoreClip(GameProfile* p, int beforeSec, int afterSec)
+{
+    int after = ClampInt(afterSec, 0, PROFILE_AFTER_MAX_SECS);
+    int before = ClampInt(beforeSec, PROFILE_BEFORE_MIN_SECS, REPLAY_DURATION_MAX_SECS - after);
+    AcquireSRWLockExclusive(&g_clipLock);
+    p->clipBeforeSec = before;
+    p->clipAfterSec = after;
+    ReleaseSRWLockExclusive(&g_clipLock);
+}
+
+void GameProfile_GetClip(const GameProfile* p, int* beforeSec, int* afterSec)
+{
+    LWSR_ASSERT(p != NULL && beforeSec != NULL && afterSec != NULL);
+    AcquireSRWLockShared(&g_clipLock);
+    *beforeSec = p->clipBeforeSec;
+    *afterSec = p->clipAfterSec;
+    ReleaseSRWLockShared(&g_clipLock);
+}
+
+static void WriteClip(const GameProfile* p, const char* userConfigPath)
+{
+    char section[GAME_PROFILE_ID_LEN + 8];
+    char buf[16];
+    snprintf(section, sizeof(section), "Game.%s", p->id);
+    snprintf(buf, sizeof(buf), "%d", p->clipBeforeSec);
+    WritePrivateProfileStringA(section, "BeforeSec", buf, userConfigPath);
+    snprintf(buf, sizeof(buf), "%d", p->clipAfterSec);
+    WritePrivateProfileStringA(section, "AfterSec", buf, userConfigPath);
+}
+
+/* Runs once: the first load that finds no [Game.default] gives every profile
+ * the 1.5.0 Duration before the trigger, so no save key reaches back less
+ * than before, and an after of DelaySec only where auto-clip was on, so an
+ * auto-clip keeps its wait. Every later load reads the saved numbers, and a
+ * profile without them takes Default's. Every profile ends with saved
+ * numbers. */
+static void LoadClipLengths(const char* userConfigPath)
+{
+    int count = (int)g_profileCount;
+    BOOL migrate = !ReadKeyExists("Game." GAME_PROFILE_DEFAULT_ID, "BeforeSec", userConfigPath);
+    int duration = GetPrivateProfileIntA("ReplayBuffer", "Duration", REPLAY_DURATION_DEFAULT, userConfigPath);
+    int delay = ClampInt(GetPrivateProfileIntA("AutoClip", "DelaySec", AUTOCLIP_DELAY_DEFAULT_SEC, userConfigPath),
+                         AUTOCLIP_DELAY_MIN_SEC, AUTOCLIP_DELAY_MAX_SEC);
+    BOOL autoClipOn = GetPrivateProfileIntA("AutoClip", "Enabled", 0, userConfigPath) != 0;
+
+    for (int i = 0; i < count; i++) {
+        GameProfile* p = &g_profiles[i];
+        char section[GAME_PROFILE_ID_LEN + 8];
+        snprintf(section, sizeof(section), "Game.%s", p->id);
+        if (migrate) {
+            BOOL autoClipped = autoClipOn && p->hasDetection && p->userEnabled;
+            StoreClip(p, duration, autoClipped ? delay : 0);
+        } else if (ReadKeyExists(section, "BeforeSec", userConfigPath)) {
+            StoreClip(p, GetPrivateProfileIntA(section, "BeforeSec", 0, userConfigPath),
+                      GetPrivateProfileIntA(section, "AfterSec", 0, userConfigPath));
+            continue;
+        } else {
+            StoreClip(p, g_profiles[0].clipBeforeSec, g_profiles[0].clipAfterSec);
+        }
+        WriteClip(p, userConfigPath);
+    }
+    if (migrate) {
+        Logger_Log("GameProfile: migrated clip lengths (Duration=%d, DelaySec=%d, auto-clip %s)\n",
+                   duration, delay, autoClipOn ? "on" : "off");
+    }
 }
 
 /* ─── User overrides ─── */
@@ -225,16 +316,16 @@ static BOOL ParseProfileFile(const char* iniPath, const char* filename, GameProf
         Logger_Log("GameProfile: '%s' has no Exes= entry, skipping\n", filename);
         return FALSE;
     }
-    p->exeCount = ParseCsvList(exesBuf, (char (*)[GAME_PROFILE_TEMPLATE_LEN])p->exes,
-                               GAME_PROFILE_MAX_EXES);
-    /* Strip .exe suffix and lowercase each exe for fast compare */
-    for (int i = 0; i < p->exeCount; i++) {
-        StrTrim(p->exes[i]);
-        StripExeSuffix(p->exes[i]);
-        StrLowerAscii(p->exes[i]);
-    }
+    ParseExes(p, exesBuf);
 
-    /* [Detection] */
+    /* [Detection] is optional: without templates the profile sets clip lengths only. */
+    char tmplsBuf[GAME_PROFILE_MAX_TEMPLATES * GAME_PROFILE_TEMPLATE_LEN];
+    GetPrivateProfileStringA("Detection", "Templates", "", tmplsBuf, sizeof(tmplsBuf), iniPath);
+    p->templateCount = ParseCsvList(tmplsBuf, p->templates, GAME_PROFILE_MAX_TEMPLATES);
+    for (int i = 0; i < p->templateCount; i++) StrTrim(p->templates[i]);
+    p->hasDetection = p->templateCount > 0;
+    if (!p->hasDetection) return TRUE;
+
     char methodBuf[32];
     GetPrivateProfileStringA("Detection", "Method", "Template",
                              methodBuf, sizeof(methodBuf), iniPath);
@@ -246,16 +337,6 @@ static BOOL ParseProfileFile(const char* iniPath, const char* filename, GameProf
 
     GetPrivateProfileStringA("Detection", "TemplatesDir", p->id,
                              p->templatesDir, sizeof(p->templatesDir), iniPath);
-
-    char tmplsBuf[GAME_PROFILE_MAX_TEMPLATES * GAME_PROFILE_TEMPLATE_LEN];
-    GetPrivateProfileStringA("Detection", "Templates", "", tmplsBuf, sizeof(tmplsBuf), iniPath);
-    p->templateCount = ParseCsvList(tmplsBuf, p->templates, GAME_PROFILE_MAX_TEMPLATES);
-    for (int i = 0; i < p->templateCount; i++) StrTrim(p->templates[i]);
-
-    if (p->templateCount == 0) {
-        Logger_Log("GameProfile: '%s' has no Templates= entry, skipping\n", filename);
-        return FALSE;
-    }
 
     p->templateThreshold = ReadFloat("Detection", "TemplateThreshold", 0.80f, iniPath);
     if (p->templateThreshold < 0.1f) p->templateThreshold = 0.1f;
@@ -284,18 +365,8 @@ static BOOL ParseProfileFile(const char* iniPath, const char* filename, GameProf
 
 /* ─── Public API ─── */
 
-int GameProfile_LoadCatalog(void)
+static void LoadShippedProfiles(const char* exeDir)
 {
-    if (g_loaded) return g_profileCount;
-    g_loaded = TRUE;
-    g_profileCount = 0;
-
-    char exeDir[MAX_PATH];
-    if (!GetExeDir(exeDir, sizeof(exeDir))) {
-        Logger_Log("GameProfile: cannot resolve exe dir, catalog empty\n");
-        return 0;
-    }
-
     char glob[MAX_PATH];
     snprintf(glob, sizeof(glob), "%sgames\\*.ini", exeDir);
 
@@ -303,11 +374,8 @@ int GameProfile_LoadCatalog(void)
     HANDLE hFind = FindFirstFileA(glob, &fd);
     if (hFind == INVALID_HANDLE_VALUE) {
         Logger_Log("GameProfile: no games\\*.ini found at %s\n", glob);
-        return 0;
+        return;
     }
-
-    char userConfigPath[MAX_PATH];
-    GetUserConfigPath(userConfigPath, sizeof(userConfigPath));
 
     do {
         if (g_profileCount >= GAME_PROFILE_MAX_PROFILES) {
@@ -322,18 +390,85 @@ int GameProfile_LoadCatalog(void)
 
         GameProfile* p = &g_profiles[g_profileCount];
         if (!ParseProfileFile(iniPath, fd.cFileName, p)) continue;
-
-        LoadUserOverrides(p, userConfigPath);
+        if (GameProfile_FindById(p->id)) {
+            Logger_Log("GameProfile: '%s' reuses id '%s', skipping\n", fd.cFileName, p->id);
+            continue;
+        }
         g_profileCount++;
-
-        Logger_Log("GameProfile: loaded '%s' (id=%s, exes=%d, templates=%d, enabled=%d)\n",
-                   p->displayName, p->id, p->exeCount, p->templateCount, p->userEnabled);
     } while (FindNextFileA(hFind, &fd));
     FindClose(hFind);
+}
 
+/* [Game.<id>] sections with Exes= are games the user added. The others only
+ * hold the lengths of a shipped profile or Default. */
+static void LoadUserGames(const char* userConfigPath)
+{
+    char names[8192];
+    DWORD n = GetPrivateProfileSectionNamesA(names, sizeof(names), userConfigPath);
+    for (const char* s = names; n > 0 && *s; s += strlen(s) + 1) {
+        char exesBuf[GAME_PROFILE_MAX_EXES * GAME_PROFILE_EXE_LEN];
+        char id[GAME_PROFILE_ID_LEN];
+        if (_strnicmp(s, "Game.", 5) != 0) continue;
+        GetPrivateProfileStringA(s, "Exes", "", exesBuf, sizeof(exesBuf), userConfigPath);
+        if (!exesBuf[0]) continue;
+        strncpy(id, s + 5, sizeof(id) - 1);
+        id[sizeof(id) - 1] = '\0';
+        StrLowerAscii(id);
+        if (!id[0] || GameProfile_FindById(id)) {
+            Logger_Log("GameProfile: [%s] has no new id, skipping\n", s);
+            continue;
+        }
+        if (g_profileCount >= GAME_PROFILE_MAX_PROFILES) {
+            Logger_Log("GameProfile: catalog cap (%d) reached, ignoring [%s]\n",
+                       GAME_PROFILE_MAX_PROFILES, s);
+            break;
+        }
+        GameProfile* p = &g_profiles[g_profileCount];
+        memset(p, 0, sizeof(*p));
+        strncpy(p->id, id, sizeof(p->id) - 1);
+        GetPrivateProfileStringA(s, "Name", p->id, p->displayName, sizeof(p->displayName), userConfigPath);
+        ParseExes(p, exesBuf);
+        p->userAdded = TRUE;
+        p->userEnabled = TRUE;
+        g_profileCount++;
+    }
+}
+
+int GameProfile_LoadCatalog(void)
+{
+    char exeDir[MAX_PATH];
+    char userConfigPath[MAX_PATH];
+
+    if (g_loaded) return g_profileCount;
+    g_loaded = TRUE;
+
+    GameProfile* def = &g_profiles[0];
+    memset(def, 0, sizeof(*def));
+    strncpy(def->id, GAME_PROFILE_DEFAULT_ID, sizeof(def->id) - 1);
+    strncpy(def->displayName, "Everything else", sizeof(def->displayName) - 1);
+    def->userEnabled = TRUE;
+    g_profileCount = 1;
+
+    GetUserConfigPath(userConfigPath, sizeof(userConfigPath));
+    if (GetExeDir(exeDir, sizeof(exeDir))) {
+        LoadShippedProfiles(exeDir);
+    } else {
+        Logger_Log("GameProfile: cannot resolve exe dir, no shipped profiles\n");
+    }
+    LoadUserGames(userConfigPath);
+    for (int i = 1; i < g_profileCount; i++) {
+        LoadUserOverrides(&g_profiles[i], userConfigPath);
+    }
     MigrateLegacyMarathonRegion(userConfigPath);
+    LoadClipLengths(userConfigPath);
 
-    Logger_Log("GameProfile: catalog loaded with %d profile(s)\n", g_profileCount);
+    for (int i = 0; i < g_profileCount; i++) {
+        const GameProfile* p = &g_profiles[i];
+        Logger_Log("GameProfile: loaded '%s' (id=%s, exes=%d, templates=%d, enabled=%d, user=%d, before=%d, after=%d)\n",
+                   p->displayName, p->id, p->exeCount, p->templateCount, p->userEnabled,
+                   p->userAdded, p->clipBeforeSec, p->clipAfterSec);
+    }
+    Logger_Log("GameProfile: catalog loaded with %d profile(s)\n", (int)g_profileCount);
     return g_profileCount;
 }
 
@@ -341,17 +476,107 @@ int GameProfile_GetCount(void) { return g_profileCount; }
 
 GameProfile* GameProfile_GetByIndex(int idx)
 {
-    if (idx < 0 || idx >= g_profileCount) return NULL;
+    if (idx < 0 || idx >= g_profileCount || g_profiles[idx].removed) return NULL;
     return &g_profiles[idx];
+}
+
+GameProfile* GameProfile_Default(void)
+{
+    return g_loaded ? &g_profiles[0] : NULL;
 }
 
 GameProfile* GameProfile_FindById(const char* id)
 {
+    int count = (int)g_profileCount;
     if (!id) return NULL;
-    for (int i = 0; i < g_profileCount; i++) {
-        if (_stricmp(g_profiles[i].id, id) == 0) return &g_profiles[i];
+    for (int i = 0; i < count; i++) {
+        if (!g_profiles[i].removed && _stricmp(g_profiles[i].id, id) == 0) return &g_profiles[i];
     }
     return NULL;
+}
+
+void GameProfile_SetClip(GameProfile* p, int beforeSec, int afterSec)
+{
+    char userConfigPath[MAX_PATH];
+    LWSR_ASSERT(p != NULL);
+    if (!p) return;
+    StoreClip(p, beforeSec, afterSec);
+    GetUserConfigPath(userConfigPath, sizeof(userConfigPath));
+    WriteClip(p, userConfigPath);
+}
+
+int GameProfile_BufferSeconds(int shortClipSeconds, const GameProfile** longest)
+{
+    int count = (int)g_profileCount;
+    int best = shortClipSeconds;
+    const GameProfile* who = NULL;
+    for (int i = 0; i < count; i++) {
+        const GameProfile* p = &g_profiles[i];
+        if (p->removed || p->clipBeforeSec + p->clipAfterSec <= best) continue;
+        best = p->clipBeforeSec + p->clipAfterSec;
+        who = p;
+    }
+    if (longest) *longest = who;
+    return ClampInt(best, REPLAY_DURATION_MIN_SECS, REPLAY_DURATION_MAX_SECS);
+}
+
+GameProfile* GameProfile_AddUser(const char* exeBasename)
+{
+    char name[GAME_PROFILE_NAME_LEN];
+    char id[GAME_PROFILE_ID_LEN];
+    char userConfigPath[MAX_PATH];
+    char section[GAME_PROFILE_ID_LEN + 8];
+    char exeValue[GAME_PROFILE_EXE_LEN + 8];
+
+    if (!g_loaded || !exeBasename || !exeBasename[0]) return NULL;
+    strncpy(name, exeBasename, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    StripExeSuffix(name);
+    strncpy(id, name, sizeof(id) - 1);
+    id[sizeof(id) - 1] = '\0';
+    StrLowerAscii(id);
+    if (!id[0] || GameProfile_FindById(id) || GameProfile_FindByExe(id)) return NULL;
+    if (g_profileCount >= GAME_PROFILE_MAX_PROFILES) {
+        Logger_Log("GameProfile: catalog full (%d), cannot add '%s'\n", GAME_PROFILE_MAX_PROFILES, name);
+        return NULL;
+    }
+
+    GameProfile* p = &g_profiles[g_profileCount];
+    memset(p, 0, sizeof(*p));
+    strncpy(p->id, id, sizeof(p->id) - 1);
+    strncpy(p->displayName, name, sizeof(p->displayName) - 1);
+    ParseExes(p, id);
+    p->userAdded = TRUE;
+    p->userEnabled = TRUE;
+    StoreClip(p, g_profiles[0].clipBeforeSec, g_profiles[0].clipAfterSec);
+
+    GetUserConfigPath(userConfigPath, sizeof(userConfigPath));
+    snprintf(section, sizeof(section), "Game.%s", p->id);
+    snprintf(exeValue, sizeof(exeValue), "%s.exe", p->exes[0]);
+    WritePrivateProfileStringA(section, "Name", p->displayName, userConfigPath);
+    WritePrivateProfileStringA(section, "Exes", exeValue, userConfigPath);
+    WriteClip(p, userConfigPath);
+
+    InterlockedIncrement(&g_profileCount);
+    Logger_Log("GameProfile: added '%s' (id=%s, before=%d, after=%d)\n",
+               p->displayName, p->id, p->clipBeforeSec, p->clipAfterSec);
+    return p;
+}
+
+BOOL GameProfile_Remove(GameProfile* p)
+{
+    char userConfigPath[MAX_PATH];
+    char section[GAME_PROFILE_ID_LEN + 16];
+
+    if (!p || !p->userAdded || p->removed) return FALSE;
+    InterlockedExchange(&p->removed, 1);
+    GetUserConfigPath(userConfigPath, sizeof(userConfigPath));
+    snprintf(section, sizeof(section), "Game.%s", p->id);
+    WritePrivateProfileStringA(section, NULL, NULL, userConfigPath);
+    snprintf(section, sizeof(section), "AutoClip.%s", p->id);
+    WritePrivateProfileStringA(section, NULL, NULL, userConfigPath);
+    Logger_Log("GameProfile: removed '%s' (id=%s)\n", p->displayName, p->id);
+    return TRUE;
 }
 
 GameProfile* GameProfile_FindByExe(const char* exeBasename)
@@ -364,9 +589,10 @@ GameProfile* GameProfile_FindByExe(const char* exeBasename)
     StripExeSuffix(needle);
     StrLowerAscii(needle);
 
-    for (int i = 0; i < g_profileCount; i++) {
+    int count = (int)g_profileCount;
+    for (int i = 0; i < count; i++) {
         GameProfile* p = &g_profiles[i];
-        if (!p->userEnabled) continue;
+        if (p->removed) continue;
         for (int e = 0; e < p->exeCount; e++) {
             if (strcmp(needle, p->exes[e]) == 0) return p;
         }
