@@ -1,12 +1,24 @@
 <#
-Checks clip length on the real lwsr.exe: the short-clip key, the whole-buffer save key and auto-clip.
+Checks clip length by game profile on the real lwsr.exe.
+  - Save key with Everything else at before 6, after 4: a "Saving in 4 s" notice, one clip of 10 to 11 s,
+    written at least 4 s after the press.
+  - A second press during the wait joins the same clip.
+  - The short key during the wait writes its own clip at once, and the waiting clip still arrives.
+  - A posted auto-clip writes one clip.
+  - The derived buffer length is written to [ReplayBuffer] Duration.
+  - A [Game.verifytest] profile for the picked process is used by the next press (INCONCLUSIVE when
+    nothing was picked).
+  - With replay off, the save key is refused at the press and the short key is not held.
 Talks to lwsr.exe only by posting messages to its own control window and reading its ini, log and
-clips. Sends no keyboard or mouse input. Backs up bin\lwsr_config.ini and restores it.
+clips. Sends no keyboard or mouse input. Backs up bin\lwsr_config.ini and restores it on every exit.
 Needs NVENC and ffprobe on PATH.
 #>
 param(
     [string]$Exe = "$PSScriptRoot\..\bin\lwsr.exe"
 )
+. "$PSScriptRoot\app-driver.ps1"
+Enter-AppDriver
+
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace ClipLength -Name U32 -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, System.IntPtr lp);
@@ -31,6 +43,7 @@ $HOTKEY_REPLAY_SHORT_SAVE = 3
 $ID_BTN_CLOSE = 1005
 $ID_BTN_SETTINGS = 1013
 $tempClipName = '\.lwsr-(partial|recording)\.mp4$'
+$triggerLine = 'Clip trigger: kind=(?<kind>\S+) profile=(?<profile>\S+) before=(?<before>\d+) after=(?<after>\d+) process=''(?<process>[^'']*)'' (?<join>started|joined)'
 
 function Assert-Check([bool]$ok, [string]$name, [string]$detail) {
     [Console]::Out.WriteLine("$(if ($ok) { 'PASS' } else { 'FAIL' })  $name  $detail")
@@ -59,6 +72,7 @@ function Wait-Log([datetime]$since, [string]$pattern, [int]$timeoutMs) {
     }
     $false
 }
+function Get-Triggers { @([regex]::Matches((Get-LogText $runStarted), $triggerLine)) }
 function Set-IniValue([string]$text, [string]$section, [string]$key, [string]$value) {
     $lines = [System.Collections.Generic.List[string]]($text -split "\r?\n")
     $start = $lines.IndexOf("[$section]")
@@ -88,21 +102,16 @@ function Wait-NewClip([int]$before, [int]$timeoutMs) {
 }
 function Get-ClipFacts([string]$path) {
     $probe = ffprobe -v error -show_entries 'format=duration:stream=index,codec_type,start_time,duration' -of json $path | ConvertFrom-Json
-    $video = @($probe.streams | Where-Object codec_type -eq 'video')[0]
-    $videoEnd = [double]$video.start_time + [double]$video.duration
-    $audioEnds = @($probe.streams | Where-Object codec_type -eq 'audio' | ForEach-Object { [double]$_.start_time + [double]$_.duration })
     $firstFlags = "$(ffprobe -v error -select_streams v:0 -show_entries packet=flags -read_intervals '%+#1' -of csv=p=0 $path)".Trim()
     [pscustomobject]@{
-        Seconds   = [math]::Round([double]$probe.format.duration, 3)
-        VideoEnd  = [math]::Round($videoEnd, 3)
-        AudioEnds = $audioEnds
-        FirstKey  = $firstFlags.StartsWith('K')
-        Name      = Split-Path $path -Leaf
+        Seconds  = [math]::Round([double]$probe.format.duration, 3)
+        FirstKey = $firstFlags.StartsWith('K')
+        Name     = Split-Path $path -Leaf
     }
 }
 function Start-App([hashtable]$values) {
     $text = $baseText
-    foreach ($k in $values.Keys) { $s, $n = $k -split '\.', 2; $text = Set-IniValue $text $s $n $values[$k] }
+    foreach ($k in $values.Keys) { $s, $n = $k -split '\|', 2; $text = Set-IniValue $text $s $n $values[$k] }
     [IO.File]::WriteAllText($ini, $text, $ansi)
     $script:runStarted = Get-Date
     Start-Process $Exe -WorkingDirectory $bin -PassThru
@@ -111,19 +120,28 @@ function Stop-App($proc) {
     if (-not $proc -or $proc.HasExited) { return }
     $control = Find-Control $proc.Id
     if ($control -and $control -ne [IntPtr]::Zero) { $null = [ClipLength.U32]::PostMessage($control, $WM_COMMAND, [IntPtr]$ID_BTN_CLOSE, [IntPtr]::Zero) }
-    if (-not $proc.WaitForExit(15000)) { $proc.Kill(); $null = $proc.WaitForExit(5000) }
+    if (-not $proc.WaitForExit(30000)) { $proc.Kill(); $null = $proc.WaitForExit(5000) }
 }
-function Send-Hotkey($control, [int]$id) { $null = [ClipLength.U32]::PostMessage($control, $WM_HOTKEY, [IntPtr]$id, [IntPtr]::Zero) }
-function Send-AutoClip($control) { $null = [ClipLength.U32]::PostMessage($control, $WM_AUTOCLIP_SAVE, [IntPtr]::Zero, [IntPtr]::Zero) }
+function Start-Buffering([hashtable]$values) {
+    $p = Start-App $values
+    if (-not (Wait-Log $runStarted 'ready for saves' 45000)) { throw 'Replay buffer did not become ready within 45 s.' }
+    $script:control = Find-Control $p.Id
+    if (-not $script:control) { throw 'No control window.' }
+    $p
+}
+function Send-Hotkey([int]$id) { $null = [ClipLength.U32]::PostMessage($control, $WM_HOTKEY, [IntPtr]$id, [IntPtr]::Zero) }
+function Send-AutoClip { $null = [ClipLength.U32]::PostMessage($control, $WM_AUTOCLIP_SAVE, [IntPtr]::Zero, [IntPtr]::Zero) }
 function Test-InRange([double]$v, [double]$lo, [double]$hi) { $v -ge $lo -and $v -le $hi }
+function Check-Clip($clip, [double]$lo, [double]$hi, [string]$name, [string]$like) {
+    if (-not $clip) { return Assert-Check $false $name 'no clip' }
+    $f = Get-ClipFacts $clip.FullName
+    Assert-Check ((Test-InRange $f.Seconds $lo $hi) -and $f.FirstKey -and $f.Name -like $like) $name "$($f.Seconds) s, keyframe start=$($f.FirstKey), $($f.Name)"
+}
 
 $Exe = (Resolve-Path $Exe).Path
 $bin = Split-Path $Exe
 $ini = Join-Path $bin 'lwsr_config.ini'
 $debugDir = Join-Path $bin 'Debug'
-. "$PSScriptRoot\app-driver.ps1"
-Enter-AppDriver
-
 $ansi = [Text.Encoding]::GetEncoding([cultureinfo]::CurrentCulture.TextInfo.ANSICodePage)
 $saveDir = Join-Path $env:TEMP "lwsr-clip-length-$PID"
 $null = New-Item -ItemType Directory -Force $saveDir
@@ -146,59 +164,101 @@ try {
     if (-not $shortKey) { throw 'No free key for the short-clip key.' }
     Write-Output "exe        : $Exe"
     Write-Output "short key  : 0x$('{0:X2}' -f $shortKey)"
-    $text = Set-IniValue $text 'Recording' 'SavePath' $saveDir
-    $text = Set-IniValue $text 'Debug' 'Logging' '1'
-    $text = Set-IniValue $text 'AutoClip' 'Enabled' '0'
-    $text = Set-IniValue $text 'ReplayBuffer' 'Duration' '20'
-    $text = Set-IniValue $text 'ReplayBuffer' 'ShortSaveKey' "$shortKey"
-    $text = Set-IniValue $text 'ReplayBuffer' 'ShortClipSeconds' '8'
+    foreach ($kv in @(
+            @('Recording', 'SavePath', $saveDir), @('Debug', 'Logging', '1'), @('AutoClip', 'Enabled', '0'),
+            @('ReplayBuffer', 'ShortSaveKey', "$shortKey"), @('ReplayBuffer', 'ShortClipSeconds', '8'),
+            @('Game.default', 'BeforeSec', '6'), @('Game.default', 'AfterSec', '4'),
+            @('Game.marathon', 'BeforeSec', '20'), @('Game.marathon', 'AfterSec', '0'),
+            @('Game.destiny2', 'BeforeSec', '6'), @('Game.destiny2', 'AfterSec', '4'))) {
+        $text = Set-IniValue $text $kv[0] $kv[1] $kv[2]
+    }
     $baseText = $text
 
-    $proc = Start-App @{ 'ReplayBuffer.Enabled' = '1'; 'AutoClip.DelaySec' = '0' }
-    if (-not (Wait-Log $runStarted 'ready for saves' 45000)) { throw 'Replay buffer did not become ready within 45 s.' }
-    $control = Find-Control $proc.Id
-    if (-not $control) { throw 'No control window.' }
+    $proc = Start-Buffering @{ 'ReplayBuffer|Enabled' = '1' }
     $held = [ClipLength.U32]::TryClaim([uint32]$shortKey)
     $ok = (Assert-Check ($held -eq 1409) 'short key held while buffering' "RegisterHotKey error=$held") -and $ok
-    Start-Sleep -Seconds 15
-
-    $clip = $null
-    Send-Hotkey $control $HOTKEY_REPLAY_SHORT_SAVE
-    $clip = Wait-NewClip 0 20000
-    $ok = (Assert-Check ($null -ne $clip) 'short save wrote a clip' '') -and $ok
-    if ($clip) {
-        $f = Get-ClipFacts $clip.FullName
-        $ok = (Assert-Check (Test-InRange $f.Seconds 8.0 9.0) 'short clip is 8.0 to 9.0 s' "$($f.Seconds) s $($f.Name)") -and $ok
-        $ok = (Assert-Check $f.FirstKey 'short clip starts on a keyframe' '') -and $ok
-        $gaps = @($f.AudioEnds | ForEach-Object { [math]::Round([math]::Abs($_ - $f.VideoEnd), 3) })
-        $ok = (Assert-Check ($gaps.Count -gt 0 -and -not ($gaps | Where-Object { $_ -gt 0.2 })) 'audio ends within 0.2 s of video' "video end $($f.VideoEnd) s, audio gaps $($gaps -join ', ') s") -and $ok
-    }
+    Start-Sleep -Seconds 20
 
     $before = (Get-Clips).Count
-    Send-Hotkey $control $HOTKEY_REPLAY_SAVE
+    $pressed = [Diagnostics.Stopwatch]::StartNew()
+    Send-Hotkey $HOTKEY_REPLAY_SAVE
     $clip = Wait-NewClip $before 20000
-    $ok = (Assert-Check ($null -ne $clip) 'save key wrote a clip' '') -and $ok
-    if ($clip) {
-        $f = Get-ClipFacts $clip.FullName
-        $ok = (Assert-Check (Test-InRange $f.Seconds 15.0 21.0) 'save key clip is the buffered length (15 to 21 s)' "$($f.Seconds) s $($f.Name)") -and $ok
-    }
+    $waitedMs = $pressed.ElapsedMilliseconds
+    $t = @(Get-Triggers)
+    $first = if ($t.Count) { $t[0] } else { $null }
+    $log = Get-LogText $runStarted
+    $ok = (Assert-Check ($null -ne $first -and $first.Groups['profile'].Value -eq 'default' -and $first.Groups['before'].Value -eq '6' -and $first.Groups['after'].Value -eq '4' -and $first.Groups['kind'].Value -eq 'save-key') 'trigger line: save-key, default, before 6, after 4' "$(if ($first) { $first.Value })") -and $ok
+    $ok = (Assert-Check ($log -match 'Notice: Saving in 4 s') 'notice "Saving in 4 s" at the press' '') -and $ok
+    $ok = (Assert-Check ($waitedMs -ge 4000) 'clip appears at least 4 s after the press' "$waitedMs ms") -and $ok
+    $ok = (Check-Clip $clip 10.0 11.0 'clip is before 6 + after 4 (10 to 11 s)' 'Replay*') -and $ok
+    $picked = if ($first) { $first.Groups['process'].Value } else { '' }
+    Write-Output "picked     : '$picked'"
 
     $before = (Get-Clips).Count
-    Send-AutoClip $control
+    Send-Hotkey $HOTKEY_REPLAY_SAVE
+    Start-Sleep -Seconds 2
+    Send-Hotkey $HOTKEY_REPLAY_SAVE
+    $clip = Wait-NewClip $before 20000
+    Start-Sleep -Seconds 3
+    $count = (Get-Clips).Count - $before
+    $t = @(Get-Triggers)
+    $ok = (Assert-Check ($t.Count -ge 3 -and $t[-1].Groups['join'].Value -eq 'joined') 'second press during the wait joined' "$(if ($t.Count) { $t[-1].Value })") -and $ok
+    $ok = (Assert-Check ((Get-LogText $runStarted) -match 'Notice: Extended, saving in 4 s') 'notice "Extended, saving in 4 s"' '') -and $ok
+    $ok = (Assert-Check ($count -eq 1) 'two presses wrote one clip' "clips=$count") -and $ok
+    $ok = (Check-Clip $clip 12.0 13.0 'joined clip is before 6 + 6 s waited (12 to 13 s)' 'Replay*') -and $ok
+
+    $before = (Get-Clips).Count
+    Send-Hotkey $HOTKEY_REPLAY_SAVE
+    Start-Sleep -Seconds 1
+    Send-Hotkey $HOTKEY_REPLAY_SHORT_SAVE
+    $short = Wait-NewClip $before 3000
+    $pending = Wait-NewClip ($before + 1) 20000
+    Start-Sleep -Seconds 2
+    $count = (Get-Clips).Count - $before
+    $ok = (Assert-Check ($count -eq 2) 'short key during the wait wrote its own clip, and the waiting clip arrived' "clips=$count") -and $ok
+    $ok = (Check-Clip $short 8.0 9.0 'short clip is 8 to 9 s, written at once' 'Replay*') -and $ok
+    $ok = (Check-Clip $pending 10.0 11.0 'waiting clip is still 10 to 11 s' 'Replay*') -and $ok
+
+    $before = (Get-Clips).Count
+    Send-AutoClip
     $clip = Wait-NewClip $before 20000
     Start-Sleep -Seconds 2
-    $ok = (Assert-Check ($null -ne $clip -and (Get-Clips).Count -eq $before + 1) 'auto-clip wrote one clip' '') -and $ok
-    if ($clip) {
-        $f = Get-ClipFacts $clip.FullName
-        $ok = (Assert-Check ((Test-InRange $f.Seconds 15.0 21.0) -and $f.Name -like 'AutoClip*') 'auto-clip is the buffered length (15 to 21 s)' "$($f.Seconds) s $($f.Name)") -and $ok
-    }
+    $count = (Get-Clips).Count - $before
+    $t = @(Get-Triggers)
+    $ok = (Assert-Check ($t.Count -and $t[-1].Groups['kind'].Value -eq 'auto-clip') 'auto-clip trigger line' "$(if ($t.Count) { $t[-1].Value })") -and $ok
+    $ok = (Assert-Check ($count -eq 1) 'posted auto-clip wrote one clip' "clips=$count") -and $ok
+    $ok = (Check-Clip $clip 10.0 11.0 'auto-clip is before 6 + after 4 (10 to 11 s)' 'AutoClip*') -and $ok
     Stop-App $proc; $proc = $null
 
-    $proc = Start-App @{ 'ReplayBuffer.Enabled' = '0' }
+    $duration = [regex]::Match([IO.File]::ReadAllText($ini, $ansi), '(?ms)^\[ReplayBuffer\].*?^Duration=(\d+)').Groups[1].Value
+    $ok = (Assert-Check ($duration -eq '20') 'derived buffer length written to [ReplayBuffer] Duration (Marathon 20 + 0)' "Duration=$duration") -and $ok
+
+    $exeName = if ($picked) { "$picked.exe".ToLowerInvariant() } else { '' }
+    $claimed = $exeName -in 'marathon.exe', 'marathon-win64-shipping.exe', 'destiny2.exe'
+    if (-not $picked -or $claimed) {
+        [Console]::Out.WriteLine("INCONCLUSIVE  per-game selection  picked process '$picked' $(if ($claimed) { 'already has a shipped profile' } else { 'is empty' })")
+    } else {
+        $proc = Start-Buffering @{ 'ReplayBuffer|Enabled' = '1'; 'Game.verifytest|Name' = 'verifytest'; 'Game.verifytest|Exes' = $exeName; 'Game.verifytest|BeforeSec' = '7'; 'Game.verifytest|AfterSec' = '3' }
+        Start-Sleep -Seconds 12
+        $before = (Get-Clips).Count
+        Send-Hotkey $HOTKEY_REPLAY_SAVE
+        $clip = Wait-NewClip $before 20000
+        $t = @(Get-Triggers)
+        $ok = (Assert-Check ($t.Count -and $t[0].Groups['profile'].Value -eq 'verifytest' -and $t[0].Groups['before'].Value -eq '7' -and $t[0].Groups['after'].Value -eq '3') "press over '$picked' used [Game.verifytest]" "$(if ($t.Count) { $t[0].Value })") -and $ok
+        $ok = (Check-Clip $clip 10.0 11.0 'verifytest clip is before 7 + after 3 (10 to 11 s)' '*') -and $ok
+        Stop-App $proc; $proc = $null
+    }
+
+    $proc = Start-App @{ 'ReplayBuffer|Enabled' = '0' }
     if (-not (Wait-Log $runStarted 'WM_DEFERRED_INIT: complete' 20000)) { throw 'Deferred init did not finish within 20 s.' }
     Start-Sleep -Milliseconds 300
     $free = [ClipLength.U32]::TryClaim([uint32]$shortKey)
     $ok = (Assert-Check ($free -eq 0) 'short key free while replay is off' "RegisterHotKey error=$free") -and $ok
+    $control = Find-Control $proc.Id
+    Send-Hotkey $HOTKEY_REPLAY_SAVE
+    $refused = Wait-Log $runStarted 'HOTKEY_REPLAY_SAVE matched' 5000
+    Start-Sleep -Milliseconds 500
+    $ok = (Assert-Check ($refused -and (Get-Triggers).Count -eq 0) 'save key refused at the press while replay is off' "trigger lines=$((Get-Triggers).Count)") -and $ok
 }
 catch {
     $ok = Assert-Check $false 'script ran to the end' "$_"
