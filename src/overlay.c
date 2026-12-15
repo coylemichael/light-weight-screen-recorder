@@ -561,31 +561,6 @@ static ClipRequest g_clip;
 // Set before SaveAsync, cleared on WM_REPLAY_SAVE_COMPLETE / WM_AUTOCLIP_SAVE_COMPLETE.
 static volatile LONG g_replaySaveInFlight = 0;
 
-static BOOL ProcessBaseNameFromPid(DWORD pid, char* outBuf, int outSize)
-{
-    outBuf[0] = '\0';
-    if (!pid || pid == GetCurrentProcessId()) return FALSE;
-    
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return FALSE;
-    
-    char exePath[MAX_PATH];
-    DWORD pathSize = MAX_PATH;
-    BOOL ok = QueryFullProcessImageNameA(hProc, 0, exePath, &pathSize);
-    CloseHandle(hProc);
-    if (!ok) return FALSE;
-    
-    char* slash = strrchr(exePath, '\\');
-    char* base = slash ? slash + 1 : exePath;
-    char* dot = strrchr(base, '.');
-    int len = dot ? (int)(dot - base) : (int)strlen(base);
-    if (len <= 0 || len >= outSize) return FALSE;
-    
-    memcpy(outBuf, base, len);
-    outBuf[len] = '\0';
-    return TRUE;
-}
-
 static BOOL IsShellWindowClass(const char* cls)
 {
     static const char* const SHELL_CLASSES[] = {
@@ -691,9 +666,9 @@ static GameProfile* ResolveClipGameName(char* outBuf, int outSize, char* process
     }
     top = Util_PickClipWindow(list.wins, list.count, capture, GetCurrentProcessId());
 
-    if (fgIndex >= 0) ProcessBaseNameFromPid(list.wins[fgIndex].processId, fgBase, sizeof(fgBase));
-    if (top >= 0) ProcessBaseNameFromPid(list.wins[top].processId, topBase, sizeof(topBase));
-    if (chosen >= 0) ProcessBaseNameFromPid(list.wins[chosen].processId, chosenBase, sizeof(chosenBase));
+    if (fgIndex >= 0) Util_ProcessBaseName(list.wins[fgIndex].processId, fgBase, sizeof(fgBase));
+    if (top >= 0) Util_ProcessBaseName(list.wins[top].processId, topBase, sizeof(topBase));
+    if (chosen >= 0) Util_ProcessBaseName(list.wins[chosen].processId, chosenBase, sizeof(chosenBase));
     free(list.wins);
 
     Logger_Log("Manual clip resolve: buffer_monitor=%d capture=%ld,%ld,%ld,%ld foreground='%s' top='%s' chosen='%s' source=%s\n",

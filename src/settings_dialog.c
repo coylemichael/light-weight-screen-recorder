@@ -9,6 +9,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shlobj.h>
 #include <stdio.h>
 
@@ -94,8 +95,8 @@ static SettingsTab s_currentTab = SETTINGS_TAB_GENERAL;
                           __FILE__, __LINE__, (unsigned long)GetLastError()); \
 } while (0)
 
-/* Control handle arrays for each tab section (max 48 controls for Video which is larger) */
-#define MAX_SECTION_CONTROLS 48
+/* Control handle arrays for each tab section. General is the largest (46 controls). */
+#define MAX_SECTION_CONTROLS 64
 static HWND s_generalControls[MAX_SECTION_CONTROLS];
 static HWND s_audioControls[MAX_SECTION_CONTROLS];
 static HWND s_videoControls[MAX_SECTION_CONTROLS];
@@ -111,6 +112,9 @@ static int s_autoClipControlCount = 0;
 static HWND s_regionOverlayWnd = NULL;
 static GameProfile* s_selectedProfile = NULL;
 static void UpdateRegionOverlayBitmap(void);
+static void UpdateReplayRAMEstimate(HWND hwnd);
+static void FillProfileList(HWND hwnd);
+static void RefreshProfileEditor(HWND hwnd);
 
 /* ============================================================================
  * HELPER FUNCTIONS
@@ -325,11 +329,9 @@ static int PopulateAudioDropdown(HWND comboBox, const AudioDeviceList* devices, 
  * Update the RAM estimate display for replay buffer settings.
  */
 static void UpdateReplayRAMEstimate(HWND hwnd) {
-    int hours = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_HOURS), CB_GETCURSEL, 0, 0);
-    int mins = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_MINS), CB_GETCURSEL, 0, 0);
-    int secs = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_SECS), CB_GETCURSEL, 0, 0);
-    int duration = hours * 3600 + mins * 60 + secs;
-    if (duration < 1) duration = 1;
+    const GameProfile* longest = NULL;
+    int duration = GameProfile_BufferSeconds(g_config.replayShortClipSeconds, &longest);
+    const char* source = longest ? longest->displayName : "Short Clip";
     
     int fpsIdx = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_FPS), CB_GETCURSEL, 0, 0);
     int fpsValues[] = { 30, 60, 120, 240 };
@@ -376,14 +378,27 @@ static void UpdateReplayRAMEstimate(HWND hwnd) {
     QualityPreset quality = (QualityPreset)SendMessage(GetDlgItem(hwnd, ID_CMB_QUALITY), CB_GETCURSEL, 0, 0);
     int totalMB = ReplayBuffer_EstimateRAMUsage(duration, width, height, fps, quality);
     
+    char ramAmount[32];
     char ramText[128];
+    char line[192];
     if (totalMB >= 1024) {
-        snprintf(ramText, sizeof(ramText), "up to ~%.1f GB RAM", totalMB / 1024.0);
+        snprintf(ramAmount, sizeof(ramAmount), "~%.1f GB", totalMB / 1024.0);
     } else {
-        snprintf(ramText, sizeof(ramText), "up to ~%d MB RAM", totalMB);
+        snprintf(ramAmount, sizeof(ramAmount), "~%d MB", totalMB);
     }
-    
+    snprintf(ramText, sizeof(ramText), "up to %s RAM", ramAmount);
     SetWindowTextA(GetDlgItem(hwnd, ID_STATIC_REPLAY_RAM), ramText);
+
+    snprintf(line, sizeof(line), "Replay keeps the last %d s (longest: %s), up to %s of RAM.",
+             duration, source, ramAmount);
+    SetDlgItemTextA(hwnd, ID_STATIC_PROFILE_BUFFER, line);
+    if (longest) {
+        snprintf(line, sizeof(line), "%d s, from the longest game profile (%s). Set it in General.",
+                 duration, source);
+    } else {
+        snprintf(line, sizeof(line), "%d s, from Short Clip. Set it in General.", duration);
+    }
+    SetDlgItemTextA(hwnd, ID_STATIC_REPLAY_LENGTH, line);
     
     double mbps = Util_VideoBitrateCeiling(width, height, fps, quality) / 1000000.0;
     char calcText[256];
@@ -508,344 +523,350 @@ static void SwitchToTab(SettingsTab tab) {
 }
 
 /* ============================================================================
+ * GAME PROFILES - list, editor, Add game
+ * ============================================================================ */
+
+/* Pixel offsets of the profile list's columns, shared by the header and rows. */
+static const int s_profileColumnX[] = { 8, 250, 350, 450 };
+#define PROFILE_ROW_H 18
+
+static void FillProfileList(HWND hwnd) {
+    HWND list = GetDlgItem(hwnd, ID_LST_PROFILES);
+    int count = GameProfile_GetCount();
+    if (!list) return;
+    SendMessage(list, LB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < count; i++) {
+        GameProfile* p = GameProfile_GetByIndex(i);
+        if (!p) continue;
+        int row = (int)SendMessage(list, LB_ADDSTRING, 0, (LPARAM)i);
+        if (p == s_selectedProfile) SendMessage(list, LB_SETCURSEL, row, 0);
+    }
+    RefreshProfileEditor(hwnd);
+}
+
+static void SetSeconds(HWND hwnd, int sliderId, int editId, int sec) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", sec);
+    SendDlgItemMessage(hwnd, sliderId, TBM_SETPOS, TRUE, sec);
+    SetDlgItemTextA(hwnd, editId, buf);
+}
+
+static void RefreshProfileEditor(HWND hwnd) {
+    const GameProfile* p = s_selectedProfile;
+    char line[GAME_PROFILE_MAX_EXES * (GAME_PROFILE_EXE_LEN + 6) + 16];
+    if (!p) return;
+
+    SetDlgItemTextA(hwnd, ID_STATIC_PROFILE_NAME, p->displayName);
+    if (p->exeCount == 0) {
+        snprintf(line, sizeof(line), "Any program that has no profile of its own");
+    } else {
+        size_t len = (size_t)snprintf(line, sizeof(line), "Matches ");
+        for (int i = 0; i < p->exeCount && len < sizeof(line); i++) {
+            len += (size_t)snprintf(line + len, sizeof(line) - len, "%s%s.exe", i ? ", " : "", p->exes[i]);
+        }
+    }
+    SetDlgItemTextA(hwnd, ID_STATIC_PROFILE_EXES, line);
+
+    SetSeconds(hwnd, ID_SLD_PROFILE_BEFORE, ID_EDT_PROFILE_BEFORE, p->clipBeforeSec);
+    SetSeconds(hwnd, ID_SLD_PROFILE_AFTER, ID_EDT_PROFILE_AFTER, p->clipAfterSec);
+    SetDlgItemTextA(hwnd, ID_STATIC_PROFILE_BEFORE_HINT, p->hasDetection
+                    ? "s before you press Save Clip, or a kill" : "s before you press Save Clip");
+
+    snprintf(line, sizeof(line), p->hasDetection ? "Auto-clip kills in %s" : "No kill detection for %s",
+             p->displayName);
+    SetDlgItemTextA(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED, line);
+    CheckDlgButton(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED,
+                   p->hasDetection && p->userEnabled ? BST_CHECKED : BST_UNCHECKED);
+    SetSeconds(hwnd, ID_SLD_AUTOCLIP_COOLDOWN, ID_LBL_AUTOCLIP_COOLDOWN, GameProfile_GetActiveCooldownSec(p));
+    {
+        static const int detectionIds[] = {
+            ID_CHK_AUTOCLIP_GAME_ENABLED, ID_CHK_AUTOCLIP_SHOW_REGIONS,
+            ID_SLD_AUTOCLIP_COOLDOWN, ID_LBL_AUTOCLIP_COOLDOWN
+        };
+        for (int i = 0; i < (int)ARRAYSIZE(detectionIds); i++) {
+            EnableWindow(GetDlgItem(hwnd, detectionIds[i]), p->hasDetection);
+        }
+    }
+    EnableWindow(GetDlgItem(hwnd, ID_BTN_PROFILE_REMOVE), p->userAdded);
+    if (s_regionOverlayWnd) UpdateRegionOverlayBitmap();
+}
+
+/* Store the selected profile's lengths and show what they clamped to. The
+ * buffer follows when Settings closes. */
+static void CommitSelectedClip(HWND hwnd, int beforeSec, int afterSec) {
+    if (!s_selectedProfile) return;
+    if (beforeSec != s_selectedProfile->clipBeforeSec || afterSec != s_selectedProfile->clipAfterSec) {
+        GameProfile_SetClip(s_selectedProfile, beforeSec, afterSec);
+    }
+    SetSeconds(hwnd, ID_SLD_PROFILE_BEFORE, ID_EDT_PROFILE_BEFORE, s_selectedProfile->clipBeforeSec);
+    SetSeconds(hwnd, ID_SLD_PROFILE_AFTER, ID_EDT_PROFILE_AFTER, s_selectedProfile->clipAfterSec);
+    InvalidateRect(GetDlgItem(hwnd, ID_LST_PROFILES), NULL, FALSE);
+    UpdateReplayRAMEstimate(hwnd);
+}
+
+static void DrawProfileRow(const DRAWITEMSTRUCT* di) {
+    const GameProfile* p = GameProfile_GetByIndex((int)di->itemData);
+    BOOL selected = (di->itemState & ODS_SELECTED) != 0;
+    HBRUSH bg = CreateSolidBrush(selected ? RGB(0, 90, 158) : RGB(45, 45, 45));
+    char cells[4][GAME_PROFILE_NAME_LEN];
+    RECT cell = di->rcItem;
+
+    FillRect(di->hDC, &di->rcItem, bg);
+    DeleteObject(bg);
+    if (di->itemID == (UINT)-1 || !p) return;
+
+    strncpy(cells[0], p->displayName, sizeof(cells[0]) - 1);
+    cells[0][sizeof(cells[0]) - 1] = '\0';
+    snprintf(cells[1], sizeof(cells[1]), "%d s", p->clipBeforeSec);
+    snprintf(cells[2], sizeof(cells[2]), "%d s", p->clipAfterSec);
+    snprintf(cells[3], sizeof(cells[3]), "%s", !p->hasDetection ? "-" : (p->userEnabled ? "On" : "Off"));
+
+    SetBkMode(di->hDC, TRANSPARENT);
+    SetTextColor(di->hDC, RGB(220, 220, 220));
+    for (int i = 0; i < 4; i++) {
+        cell.left = di->rcItem.left + s_profileColumnX[i] - 1;
+        cell.right = i < 3 ? di->rcItem.left + s_profileColumnX[i + 1] - 8 : di->rcItem.right;
+        DrawTextA(di->hDC, cells[i], -1, &cell, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+}
+
+#define ADD_GAME_MAX 30
+
+typedef struct {
+    char names[ADD_GAME_MAX][GAME_PROFILE_NAME_LEN];
+    int count;
+} RunningPrograms;
+
+/* Programs with a visible or minimized top-level window, without ours, the
+ * shell, and programs that already have a profile. */
+static BOOL CALLBACK CollectRunningProgram(HWND w, LPARAM lp) {
+    RunningPrograms* list = (RunningPrograms*)lp;
+    LONG_PTR ex = GetWindowLongPtr(w, GWL_EXSTYLE);
+    DWORD cloaked = 0;
+    DWORD pid = 0;
+    char name[GAME_PROFILE_NAME_LEN];
+
+    if (list->count == ADD_GAME_MAX) return FALSE;
+    if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) || (ex & WS_EX_TOOLWINDOW) ||
+        GetWindowTextLengthW(w) == 0) {
+        return TRUE;
+    }
+    if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+        return TRUE;
+    }
+    GetWindowThreadProcessId(w, &pid);
+    if (!Util_ProcessBaseName(pid, name, sizeof(name))) return TRUE;
+    if (_stricmp(name, "explorer") == 0 || GameProfile_FindByExe(name)) return TRUE;
+    for (int i = 0; i < list->count; i++) {
+        if (_stricmp(list->names[i], name) == 0) return TRUE;
+    }
+    memcpy(list->names[list->count++], name, sizeof(name));
+    return TRUE;
+}
+
+static void ShowAddGameMenu(HWND hwnd) {
+    RunningPrograms programs;
+    RECT button;
+    HMENU menu = CreatePopupMenu();
+    int cmd;
+
+    if (!menu) return;
+    programs.count = 0;
+    EnumWindows(CollectRunningProgram, (LPARAM)&programs);
+    for (int i = 0; i < programs.count; i++) {
+        AppendMenuA(menu, MF_STRING, (UINT_PTR)(i + 1), programs.names[i]);
+    }
+    if (programs.count > 0) AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(menu, MF_STRING | MF_GRAYED, 0, "Not listed? Start the game, then click Add game again.");
+
+    GetWindowRect(GetDlgItem(hwnd, ID_BTN_PROFILE_ADD), &button);
+    cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN,
+                              button.right, button.bottom, 0, hwnd, NULL);
+    DestroyMenu(menu);
+    if (cmd <= 0 || cmd > programs.count) return;
+
+    GameProfile* added = GameProfile_AddUser(programs.names[cmd - 1]);
+    if (!added) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    s_selectedProfile = added;
+    FillProfileList(hwnd);
+    UpdateReplayRAMEstimate(hwnd);
+}
+
+/* ============================================================================
  * SECTION CREATORS - Each creates controls for a specific tab
  * ============================================================================ */
 
+/* One child control of a settings section. */
+static HWND AddControl(HWND* controls, int* count, HWND parent, DWORD exStyle, const WCHAR* cls,
+                       const WCHAR* text, DWORD style, int x, int y, int w, int h, int id, HFONT font) {
+    HWND ctl = CreateWindowExW(exStyle, cls, text, WS_CHILD | style, x, y, w, h, parent,
+                               (HMENU)(INT_PTR)id, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    if (font) SendMessage(ctl, WM_SETFONT, (WPARAM)font, TRUE);
+    AddToSection(ctl, controls, count);
+    return ctl;
+}
+
+#define GENERAL_CTL(ex, cls, text, style, x, y, w, h, id, font) \
+    AddControl(s_generalControls, &s_generalControlCount, hwnd, ex, cls, text, style, x, y, w, h, id, font)
+
+/* A clip-length row of the profile editor: label, slider, number box, hint. */
+static void CreateSecondsRow(HWND hwnd, SettingsLayout* layout, const WCHAR* label,
+                             int sliderId, int editId, int hintId, const WCHAR* hint, int lo, int hi) {
+    HWND ctl;
+    GENERAL_CTL(0, L"STATIC", label, SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, 0, layout->font);
+    ctl = GENERAL_CTL(0, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
+        layout->controlX, layout->y, 150, 26, sliderId, NULL);
+    SendMessage(ctl, TBM_SETRANGE, TRUE, MAKELPARAM(lo, hi));
+    GENERAL_CTL(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_NUMBER | ES_CENTER,
+        layout->controlX + 155, layout->y + 2, 40, 20, editId, layout->smallFont);
+    GENERAL_CTL(0, L"STATIC", hint, SS_CENTERIMAGE,
+        layout->controlX + 200, layout->y, layout->contentW - layout->controlX - 180, 26, hintId,
+        layout->smallFont);
+    layout->y += layout->rowH;
+}
+
 /**
- * Create GENERAL tab controls:
- * - Capture mouse cursor checkbox
- * - Show recording border checkbox  
- * - Time limit (enable + h/m/s dropdowns)
- * - Save to (path + browse)
- * - Debug logging checkbox
+ * Create GENERAL tab controls: save path; the save, short-clip and marker
+ * keys; the game profiles (list, editor, buffer line); control bar; debug.
  */
 static void CreateGeneralSection(HWND hwnd, SettingsLayout* layout) {
     s_generalControlCount = 0;
     HWND ctl;
-    
-    /* Capture mouse cursor */
-    ctl = CreateWindowW(L"BUTTON", L"Capture mouse cursor",
-        WS_CHILD | BS_AUTOCHECKBOX,
-        layout->labelX, layout->y, 200, 24, hwnd, (HMENU)ID_CHK_MOUSE, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    CheckDlgButton(hwnd, ID_CHK_MOUSE, g_config.captureMouse ? BST_CHECKED : BST_UNCHECKED);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Show recording border */
-    ctl = CreateWindowW(L"BUTTON", L"Show recording border",
-        WS_CHILD | BS_AUTOCHECKBOX,
-        layout->labelX + 220, layout->y, 200, 24, hwnd, (HMENU)ID_CHK_BORDER, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    CheckDlgButton(hwnd, ID_CHK_BORDER, g_config.showRecordingBorder ? BST_CHECKED : BST_UNCHECKED);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    layout->y += 38;
-    
-    /* Time limit label */
-    ctl = CreateWindowW(L"STATIC", L"Time limit",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Calculate time from seconds */
-    int totalSecs = g_config.maxRecordingSeconds;
-    if (totalSecs < 0) totalSecs = 0;
-    int hours = totalSecs / 3600;
-    int mins = (totalSecs % 3600) / 60;
-    int secs = totalSecs % 60;
-    
-    /* Hours dropdown */
-    ctl = CreateWindowW(L"COMBOBOX", L"",
-        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
-        layout->controlX, layout->y, 55, 300, hwnd, (HMENU)ID_CMB_HOURS, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    SendMessage(ctl, CB_SETITEMHEIGHT, (WPARAM)-1, 18);
-    for (int i = 0; i <= 24; i++) {
-        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
-        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
-    }
-    SendMessage(ctl, CB_SETCURSEL, hours, 0);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    ctl = CreateWindowW(L"STATIC", L"h",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 58, layout->y, 15, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Minutes dropdown */
-    ctl = CreateWindowW(L"COMBOBOX", L"",
-        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
-        layout->controlX + 78, layout->y, 55, 300, hwnd, (HMENU)ID_CMB_MINUTES, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    SendMessage(ctl, CB_SETITEMHEIGHT, (WPARAM)-1, 18);
-    for (int i = 0; i <= 59; i++) {
-        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
-        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
-    }
-    SendMessage(ctl, CB_SETCURSEL, mins, 0);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    ctl = CreateWindowW(L"STATIC", L"m",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 136, layout->y, 18, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Seconds dropdown */
-    ctl = CreateWindowW(L"COMBOBOX", L"",
-        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
-        layout->controlX + 158, layout->y, 55, 300, hwnd, (HMENU)ID_CMB_SECONDS, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    SendMessage(ctl, CB_SETITEMHEIGHT, (WPARAM)-1, 18);
-    for (int i = 0; i <= 59; i++) {
-        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
-        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
-    }
-    SendMessage(ctl, CB_SETCURSEL, secs, 0);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    ctl = CreateWindowW(L"STATIC", L"s",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 216, layout->y, 15, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    char secBuf[16];
 
-    ctl = CreateWindowW(L"STATIC", L"0 = no limit",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 236, layout->y, 110, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    layout->y += layout->rowH;
-    
-    /* Save path label */
-    ctl = CreateWindowW(L"STATIC", L"Save to",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y + 1, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Save path edit */
-    ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | ES_AUTOHSCROLL,
-        layout->controlX, layout->y, layout->controlW - 80, 22, hwnd, (HMENU)ID_EDT_PATH, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    if (!s_selectedProfile) s_selectedProfile = GameProfile_Default();
+
+    GENERAL_CTL(0, L"STATIC", L"Save to", SS_CENTERIMAGE,
+        layout->labelX, layout->y + 1, layout->labelW, 22, 0, layout->font);
+    ctl = GENERAL_CTL(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_AUTOHSCROLL,
+        layout->controlX, layout->y, layout->controlW - 80, 22, ID_EDT_PATH, layout->font);
     SetWindowTextA(ctl, g_config.savePath);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Browse button */
-    ctl = CreateWindowW(L"BUTTON", L"Browse",
-        WS_CHILD | BS_PUSHBUTTON,
-        layout->controlX + layout->controlW - 72, layout->y, 72, 22, hwnd, (HMENU)ID_BTN_BROWSE, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    GENERAL_CTL(0, L"BUTTON", L"Browse", BS_PUSHBUTTON,
+        layout->controlX + layout->controlW - 72, layout->y, 72, 22, ID_BTN_BROWSE, layout->font);
     layout->y += layout->rowH + 12;
-    
-    /* Separator */
-    ctl = CreateWindowW(L"STATIC", L"",
-        WS_CHILD | SS_ETCHEDHORZ,
-        layout->labelX, layout->y, layout->contentW, 2, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+
+    GENERAL_CTL(0, L"STATIC", L"", SS_ETCHEDHORZ,
+        layout->labelX, layout->y, layout->contentW, 2, 0, NULL);
     layout->y += 14;
-    
-    /* Marker hotkey label */
-    ctl = CreateWindowW(L"STATIC", L"Marker Hotkey",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    /* Marker hotkey button */
-    {
-        char keyName[64];
-        GetKeyNameFromVK(g_config.markerKey, keyName, sizeof(keyName));
-        ctl = CreateWindowExA(0, "BUTTON", keyName,
-            WS_CHILD | BS_PUSHBUTTON,
-            layout->controlX, layout->y, 100, 24, hwnd, (HMENU)ID_BTN_MARKER_HOTKEY, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    }
+
+    GENERAL_CTL(0, L"STATIC", L"Save Clip", SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, 0, layout->font);
+    GENERAL_CTL(0, L"BUTTON", L"", BS_PUSHBUTTON,
+        layout->controlX, layout->y, 100, 24, ID_BTN_REPLAY_HOTKEY, layout->font);
+    ShowHotkey(hwnd, FindHotkeyBinding(ID_BTN_REPLAY_HOTKEY));
+    GENERAL_CTL(0, L"STATIC", L"length from the game's profile below", SS_CENTERIMAGE,
+        layout->controlX + 110, layout->y, 340, 26, 0, layout->smallFont);
     layout->y += layout->rowH;
-    
-    /* Control bar position */
-    ctl = CreateWindowW(L"STATIC", L"Control Bar",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    ctl = CreateWindowW(L"BUTTON", L"Reset position",
-        WS_CHILD | BS_PUSHBUTTON,
-        layout->controlX, layout->y, 100, 24, hwnd, (HMENU)ID_BTN_RESET_BAR, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    
-    ctl = CreateWindowW(L"STATIC", L"Hold Ctrl and drag the bar to move it",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 110, layout->y, 300, 24, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+
+    GENERAL_CTL(0, L"STATIC", L"Short Clip", SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, 0, layout->font);
+    GENERAL_CTL(0, L"BUTTON", L"", BS_PUSHBUTTON,
+        layout->controlX, layout->y, 100, 24, ID_BTN_SHORT_HOTKEY, layout->font);
+    ShowHotkey(hwnd, FindHotkeyBinding(ID_BTN_SHORT_HOTKEY));
+    ctl = GENERAL_CTL(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_NUMBER | ES_CENTER,
+        layout->controlX + 110, layout->y + 2, 40, 20, ID_EDT_SHORT_CLIP_SECS, layout->smallFont);
+    snprintf(secBuf, sizeof(secBuf), "%d", g_config.replayShortClipSeconds);
+    SetWindowTextA(ctl, secBuf);
+    GENERAL_CTL(0, L"STATIC", L"s, saved at once (Delete while choosing the key clears it)", SS_CENTERIMAGE,
+        layout->controlX + 155, layout->y, layout->contentW - layout->controlX - 135, 26, 0,
+        layout->smallFont);
     layout->y += layout->rowH;
-    
-    /* Debug logging checkbox */
-    ctl = CreateWindowW(L"BUTTON", L"Enable debug logging (creates log files in Debug folder)",
-        WS_CHILD | BS_AUTOCHECKBOX,
-        layout->labelX, layout->y, 400, 24, hwnd, (HMENU)ID_CHK_DEBUG_LOGGING, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    CheckDlgButton(hwnd, ID_CHK_DEBUG_LOGGING, g_config.debugLogging ? BST_CHECKED : BST_UNCHECKED);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+
+    GENERAL_CTL(0, L"STATIC", L"Marker", SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, 0, layout->font);
+    GENERAL_CTL(0, L"BUTTON", L"", BS_PUSHBUTTON,
+        layout->controlX, layout->y, 100, 24, ID_BTN_MARKER_HOTKEY, layout->font);
+    ShowHotkey(hwnd, FindHotkeyBinding(ID_BTN_MARKER_HOTKEY));
     layout->y += layout->rowH + 12;
-    
-    /* ── Auto-Clip Section ── */
-    ctl = CreateWindowW(L"STATIC", L"",
-        WS_CHILD | SS_ETCHEDHORZ,
-        layout->labelX, layout->y, layout->contentW, 2, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+
+    GENERAL_CTL(0, L"STATIC", L"", SS_ETCHEDHORZ,
+        layout->labelX, layout->y, layout->contentW, 2, 0, NULL);
     layout->y += 14;
-    
-    /* Enable auto-clip checkbox */
-    ctl = CreateWindowW(L"BUTTON", L"Per-game auto-clip (kill / event detection)",
-        WS_CHILD | BS_AUTOCHECKBOX,
-        layout->labelX, layout->y, 420, 24, hwnd, (HMENU)ID_CHK_AUTOCLIP_ENABLED, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+
+    GENERAL_CTL(0, L"STATIC", L"Game profiles", SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW + 10, 24, 0, layout->font);
+    GENERAL_CTL(0, L"BUTTON", L"Auto-clip kills", BS_AUTOCHECKBOX,
+        layout->controlX, layout->y, 150, 24, ID_CHK_AUTOCLIP_ENABLED, layout->font);
     CheckDlgButton(hwnd, ID_CHK_AUTOCLIP_ENABLED, g_config.autoClipEnabled ? BST_CHECKED : BST_UNCHECKED);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    layout->y += layout->rowH;
+    GENERAL_CTL(0, L"BUTTON", L"Add game...", BS_PUSHBUTTON,
+        layout->labelX + layout->contentW - 190, layout->y, 95, 24, ID_BTN_PROFILE_ADD, layout->font);
+    GENERAL_CTL(0, L"BUTTON", L"Remove", BS_PUSHBUTTON,
+        layout->labelX + layout->contentW - 85, layout->y, 85, 24, ID_BTN_PROFILE_REMOVE, layout->font);
+    layout->y += 30;
 
-    /* Game dropdown — populated from game catalog (bin/games/*.ini) */
     {
-        if (!s_selectedProfile && GameProfile_GetCount() > 0) {
-            s_selectedProfile = GameProfile_GetByIndex(0);
+        static const WCHAR* const headers[] = { L"Game", L"Before", L"After", L"Auto-clip" };
+        for (int i = 0; i < (int)ARRAYSIZE(headers); i++) {
+            GENERAL_CTL(0, L"STATIC", headers[i], SS_CENTERIMAGE,
+                layout->labelX + s_profileColumnX[i], layout->y, 100, 18, 0, layout->smallFont);
         }
-
-        ctl = CreateWindowW(L"STATIC", L"Game",
-            WS_CHILD | SS_CENTERIMAGE,
-            layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
-
-        HWND combo = CreateWindowW(L"COMBOBOX", L"",
-            WS_CHILD | WS_VSCROLL | CBS_DROPDOWNLIST | WS_TABSTOP,
-            layout->controlX, layout->y, 200, 200, hwnd,
-            (HMENU)ID_CMB_AUTOCLIP_GAME, s_hInstance, NULL);
-        CHECK_CTL(combo);
-        SendMessage(combo, WM_SETFONT, (WPARAM)layout->font, TRUE);
-
-        int catalogCount = GameProfile_GetCount();
-        int selectedIdx = 0;
-        if (catalogCount == 0) {
-            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"(no games installed)");
-            EnableWindow(combo, FALSE);
-        } else {
-            for (int i = 0; i < catalogCount; i++) {
-                GameProfile* p = GameProfile_GetByIndex(i);
-                if (!p) continue;
-                SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)p->displayName);
-                if (p == s_selectedProfile) selectedIdx = i;
-            }
-        }
-        SendMessage(combo, CB_SETCURSEL, (WPARAM)selectedIdx, 0);
-        AddToSection(combo, s_generalControls, &s_generalControlCount);
-        layout->y += layout->rowH;
+        layout->y += 18;
     }
+    GENERAL_CTL(0, L"LISTBOX", L"", LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER,
+        layout->labelX, layout->y, layout->contentW, PROFILE_ROW_H * 6 + 2, ID_LST_PROFILES, layout->font);
+    layout->y += PROFILE_ROW_H * 6 + 10;
 
-    /* Per-game enabled checkbox (toggles s_selectedProfile->userEnabled) */
-    {
-        BOOL gameEnabled = s_selectedProfile ? s_selectedProfile->userEnabled : FALSE;
-        ctl = CreateWindowW(L"BUTTON", L"Enable detection for this game",
-            WS_CHILD | BS_AUTOCHECKBOX,
-            layout->labelX + 16, layout->y, 300, 24, hwnd,
-            (HMENU)ID_CHK_AUTOCLIP_GAME_ENABLED, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-        CheckDlgButton(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED, gameEnabled ? BST_CHECKED : BST_UNCHECKED);
-        EnableWindow(ctl, s_selectedProfile != NULL);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
-        layout->y += layout->rowH;
-    }
+    GENERAL_CTL(0, L"STATIC", L"", SS_CENTERIMAGE | SS_ENDELLIPSIS,
+        layout->labelX, layout->y, layout->labelW + 5, 22, ID_STATIC_PROFILE_NAME, layout->font);
+    GENERAL_CTL(0, L"STATIC", L"", SS_CENTERIMAGE | SS_ENDELLIPSIS,
+        layout->controlX, layout->y, layout->controlW, 22, ID_STATIC_PROFILE_EXES, layout->smallFont);
+    layout->y += 26;
 
-    /* Show regions checkbox (debug overlay) */
-    ctl = CreateWindowW(L"BUTTON", L"Show detection region (calibration)",
-        WS_CHILD | BS_AUTOCHECKBOX,
-        layout->labelX + 16, layout->y, 300, 24, hwnd, (HMENU)ID_CHK_AUTOCLIP_SHOW_REGIONS, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    CreateSecondsRow(hwnd, layout, L"Before", ID_SLD_PROFILE_BEFORE, ID_EDT_PROFILE_BEFORE,
+                     ID_STATIC_PROFILE_BEFORE_HINT, L"", PROFILE_BEFORE_MIN_SECS, REPLAY_DURATION_MAX_SECS);
+    CreateSecondsRow(hwnd, layout, L"After", ID_SLD_PROFILE_AFTER, ID_EDT_PROFILE_AFTER,
+                     0, L"s after it. The clip saves when it ends.", 0, PROFILE_AFTER_MAX_SECS);
+
+    GENERAL_CTL(0, L"BUTTON", L"", BS_AUTOCHECKBOX,
+        layout->labelX, layout->y, 280, 24, ID_CHK_AUTOCLIP_GAME_ENABLED, layout->font);
+    GENERAL_CTL(0, L"BUTTON", L"Show detection region", BS_AUTOCHECKBOX,
+        layout->labelX + 290, layout->y, 280, 24, ID_CHK_AUTOCLIP_SHOW_REGIONS, layout->font);
     CheckDlgButton(hwnd, ID_CHK_AUTOCLIP_SHOW_REGIONS, g_config.autoClipShowRegions ? BST_CHECKED : BST_UNCHECKED);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
+    layout->y += 28;
+
+    CreateSecondsRow(hwnd, layout, L"Cooldown", ID_SLD_AUTOCLIP_COOLDOWN, ID_LBL_AUTOCLIP_COOLDOWN,
+                     0, L"s before the next auto-clip can start", AUTOCLIP_COOLDOWN_MIN_SEC, AUTOCLIP_COOLDOWN_MAX_SEC);
+
+    GENERAL_CTL(0, L"STATIC", L"", SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->contentW, 22, ID_STATIC_PROFILE_BUFFER, layout->font);
+    layout->y += 22 + 12;
+
+    GENERAL_CTL(0, L"STATIC", L"", SS_ETCHEDHORZ,
+        layout->labelX, layout->y, layout->contentW, 2, 0, NULL);
+    layout->y += 14;
+
+    GENERAL_CTL(0, L"STATIC", L"Control Bar", SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, 0, layout->font);
+    GENERAL_CTL(0, L"BUTTON", L"Reset position", BS_PUSHBUTTON,
+        layout->controlX, layout->y, 100, 24, ID_BTN_RESET_BAR, layout->font);
+    GENERAL_CTL(0, L"STATIC", L"Hold Ctrl and drag the bar to move it", SS_CENTERIMAGE,
+        layout->controlX + 110, layout->y, 300, 24, 0, layout->font);
     layout->y += layout->rowH;
 
-    /* Debug console checkbox */
-    ctl = CreateWindowW(L"BUTTON", L"Debug console (live detector feed)",
-        WS_CHILD | BS_AUTOCHECKBOX,
-        layout->labelX + 16, layout->y, 300, 24, hwnd, (HMENU)ID_CHK_AUTOCLIP_DEBUG_CONSOLE, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    GENERAL_CTL(0, L"BUTTON", L"Enable debug logging (Debug folder)", BS_AUTOCHECKBOX,
+        layout->labelX, layout->y, 280, 24, ID_CHK_DEBUG_LOGGING, layout->font);
+    CheckDlgButton(hwnd, ID_CHK_DEBUG_LOGGING, g_config.debugLogging ? BST_CHECKED : BST_UNCHECKED);
+    GENERAL_CTL(0, L"BUTTON", L"Debug console (live detector feed)", BS_AUTOCHECKBOX,
+        layout->labelX + 290, layout->y, 280, 24, ID_CHK_AUTOCLIP_DEBUG_CONSOLE, layout->font);
     CheckDlgButton(hwnd, ID_CHK_AUTOCLIP_DEBUG_CONSOLE, DebugConsole_IsOpen() ? BST_CHECKED : BST_UNCHECKED);
-    AddToSection(ctl, s_generalControls, &s_generalControlCount);
     layout->y += layout->rowH;
-    
-    {
-        int cooldownSec = GameProfile_GetActiveCooldownSec(s_selectedProfile);
-        char cdBuf[16];
-        BOOL hasGame = s_selectedProfile != NULL;
-        ctl = CreateWindowW(L"STATIC", L"Cooldown (sec)",
-            WS_CHILD | SS_CENTERIMAGE,
-            layout->labelX, layout->y, layout->labelW, 22, hwnd, NULL, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
 
-        snprintf(cdBuf, sizeof(cdBuf), "%d", cooldownSec);
-        ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | ES_NUMBER | ES_CENTER,
-            layout->controlX + 155, layout->y + 2, 40, 20, hwnd, (HMENU)ID_LBL_AUTOCLIP_COOLDOWN, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
-        SetWindowTextA(ctl, cdBuf);
-        EnableWindow(ctl, hasGame);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
-
-        ctl = CreateWindowW(TRACKBAR_CLASSW, L"",
-            WS_CHILD | TBS_HORZ | TBS_NOTICKS | TBS_TRANSPARENTBKGND,
-            layout->controlX, layout->y, 150, 26, hwnd, (HMENU)ID_SLD_AUTOCLIP_COOLDOWN, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, TBM_SETRANGE, TRUE, MAKELPARAM(AUTOCLIP_COOLDOWN_MIN_SEC, AUTOCLIP_COOLDOWN_MAX_SEC));
-        SendMessage(ctl, TBM_SETPOS, TRUE, cooldownSec);
-        EnableWindow(ctl, hasGame);
-        AddToSection(ctl, s_generalControls, &s_generalControlCount);
-    }
-    layout->y += layout->rowH;
-    
+    FillProfileList(hwnd);
 }
+
+#undef GENERAL_CTL
 
 /**
  * Create VIDEO tab controls:
  * - Quality dropdown
  * - Frame Rate dropdown
- * - Replay Buffer: Enable, Source, Aspect, Duration, RAM, Hotkey
+ * - Capture mouse cursor, recording border, time limit (manual recording)
+ * - Replay Buffer: Enable, Source, Aspect, length (from the game profiles), RAM
  */
 static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
     s_videoControlCount = 0;
@@ -908,6 +929,110 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
     AddToSection(ctl, s_videoControls, &s_videoControlCount);
     layout->y += layout->rowH + 8;
     
+    /* Capture mouse cursor */
+    ctl = CreateWindowW(L"BUTTON", L"Capture mouse cursor",
+        WS_CHILD | BS_AUTOCHECKBOX,
+        layout->labelX, layout->y, 200, 24, hwnd, (HMENU)ID_CHK_MOUSE, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    CheckDlgButton(hwnd, ID_CHK_MOUSE, g_config.captureMouse ? BST_CHECKED : BST_UNCHECKED);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    /* Show recording border */
+    ctl = CreateWindowW(L"BUTTON", L"Show recording border",
+        WS_CHILD | BS_AUTOCHECKBOX,
+        layout->labelX + 220, layout->y, 200, 24, hwnd, (HMENU)ID_CHK_BORDER, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    CheckDlgButton(hwnd, ID_CHK_BORDER, g_config.showRecordingBorder ? BST_CHECKED : BST_UNCHECKED);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    layout->y += 38;
+    
+    /* Time limit label */
+    ctl = CreateWindowW(L"STATIC", L"Time limit",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    /* Calculate time from seconds */
+    int totalSecs = g_config.maxRecordingSeconds;
+    if (totalSecs < 0) totalSecs = 0;
+    int hours = totalSecs / 3600;
+    int mins = (totalSecs % 3600) / 60;
+    int secs = totalSecs % 60;
+    
+    /* Hours dropdown */
+    ctl = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
+        layout->controlX, layout->y, 55, 300, hwnd, (HMENU)ID_CMB_HOURS, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    SendMessage(ctl, CB_SETITEMHEIGHT, (WPARAM)-1, 18);
+    for (int i = 0; i <= 24; i++) {
+        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
+        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
+    }
+    SendMessage(ctl, CB_SETCURSEL, hours, 0);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    ctl = CreateWindowW(L"STATIC", L"h",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 58, layout->y, 15, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    /* Minutes dropdown */
+    ctl = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
+        layout->controlX + 78, layout->y, 55, 300, hwnd, (HMENU)ID_CMB_MINUTES, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    SendMessage(ctl, CB_SETITEMHEIGHT, (WPARAM)-1, 18);
+    for (int i = 0; i <= 59; i++) {
+        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
+        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
+    }
+    SendMessage(ctl, CB_SETCURSEL, mins, 0);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    ctl = CreateWindowW(L"STATIC", L"m",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 136, layout->y, 18, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    /* Seconds dropdown */
+    ctl = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
+        layout->controlX + 158, layout->y, 55, 300, hwnd, (HMENU)ID_CMB_SECONDS, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    SendMessage(ctl, CB_SETITEMHEIGHT, (WPARAM)-1, 18);
+    for (int i = 0; i <= 59; i++) {
+        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
+        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
+    }
+    SendMessage(ctl, CB_SETCURSEL, secs, 0);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    
+    ctl = CreateWindowW(L"STATIC", L"s",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 216, layout->y, 15, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+
+    ctl = CreateWindowW(L"STATIC", L"0 = no limit",
+        WS_CHILD | SS_CENTERIMAGE,
+        layout->controlX + 236, layout->y, 110, 26, hwnd, NULL, s_hInstance, NULL);
+    CHECK_CTL(ctl);
+    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
+    AddToSection(ctl, s_videoControls, &s_videoControlCount);
+    layout->y += layout->rowH;
     /* ========== REPLAY BUFFER SECTION ========== */
     
     /* Enable replay checkbox */
@@ -1001,76 +1126,15 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
     AddToSection(cmbAspect, s_videoControls, &s_videoControlCount);
     layout->y += layout->rowH;
     
-    /* Duration label */
-    ctl = CreateWindowW(L"STATIC", L"Duration",
+    ctl = CreateWindowW(L"STATIC", L"Replay length",
         WS_CHILD | SS_CENTERIMAGE,
         layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
     CHECK_CTL(ctl);
     SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
     AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    int durSecs = g_config.replayDuration;
-    if (durSecs < 1) durSecs = 30;
-    int durH = durSecs / 3600;
-    int durM = (durSecs % 3600) / 60;
-    int durS = durSecs % 60;
-    
-    /* Duration hours */
-    ctl = CreateWindowW(L"COMBOBOX", L"",
-        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
-        layout->controlX, layout->y, 50, 300, hwnd, (HMENU)ID_CMB_REPLAY_HOURS, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    for (int i = 0; i <= 1; i++) {
-        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
-        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
-    }
-    SendMessage(ctl, CB_SETCURSEL, durH > 1 ? 1 : durH, 0);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    ctl = CreateWindowW(L"STATIC", L"h",
+    ctl = CreateWindowW(L"STATIC", L"",
         WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 53, layout->y, 15, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    /* Duration minutes */
-    ctl = CreateWindowW(L"COMBOBOX", L"",
-        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
-        layout->controlX + 70, layout->y, 50, 300, hwnd, (HMENU)ID_CMB_REPLAY_MINS, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    for (int i = 0; i <= 59; i++) {
-        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
-        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
-    }
-    SendMessage(ctl, CB_SETCURSEL, durM, 0);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    ctl = CreateWindowW(L"STATIC", L"m",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 123, layout->y, 18, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    /* Duration seconds */
-    ctl = CreateWindowW(L"COMBOBOX", L"",
-        WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
-        layout->controlX + 142, layout->y, 50, 300, hwnd, (HMENU)ID_CMB_REPLAY_SECS, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    for (int i = 0; i <= 59; i++) {
-        WCHAR buf[8]; wsprintfW(buf, L"%d", i);
-        SendMessageW(ctl, CB_ADDSTRING, 0, (LPARAM)buf);
-    }
-    SendMessage(ctl, CB_SETCURSEL, durS, 0);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    ctl = CreateWindowW(L"STATIC", L"s",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 195, layout->y, 15, 26, hwnd, NULL, s_hInstance, NULL);
+        layout->controlX, layout->y, layout->controlW, 26, hwnd, (HMENU)ID_STATIC_REPLAY_LENGTH, s_hInstance, NULL);
     CHECK_CTL(ctl);
     SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
     AddToSection(ctl, s_videoControls, &s_videoControlCount);
@@ -1101,58 +1165,6 @@ static void CreateVideoSection(HWND hwnd, SettingsLayout* layout) {
     AddToSection(ctl, s_videoControls, &s_videoControlCount);
     layout->y += layout->rowH;
     
-    /* Save hotkey label */
-    ctl = CreateWindowW(L"STATIC", L"Save Hotkey",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    /* Save hotkey button */
-    char keyName[64];
-    GetKeyNameFromVK(g_config.replaySaveKey, keyName, sizeof(keyName));
-    ctl = CreateWindowExA(0, "BUTTON", keyName,
-        WS_CHILD | BS_PUSHBUTTON,
-        layout->controlX, layout->y, 100, 24, hwnd, (HMENU)ID_BTN_REPLAY_HOTKEY, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    layout->y += layout->rowH;
-    
-    ctl = CreateWindowW(L"STATIC", L"Short Clip",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->labelX, layout->y, layout->labelW, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    ctl = CreateWindowExA(0, "BUTTON", "",
-        WS_CHILD | BS_PUSHBUTTON,
-        layout->controlX, layout->y, 100, 24, hwnd, (HMENU)ID_BTN_SHORT_HOTKEY, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->font, TRUE);
-    ShowHotkey(hwnd, FindHotkeyBinding(ID_BTN_SHORT_HOTKEY));
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    
-    {
-        char secBuf[16];
-        snprintf(secBuf, sizeof(secBuf), "%d", g_config.replayShortClipSeconds);
-        ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | ES_NUMBER | ES_CENTER,
-            layout->controlX + 110, layout->y + 2, 40, 20, hwnd, (HMENU)ID_EDT_SHORT_CLIP_SECS, s_hInstance, NULL);
-        CHECK_CTL(ctl);
-        SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
-        SetWindowTextA(ctl, secBuf);
-        AddToSection(ctl, s_videoControls, &s_videoControlCount);
-    }
-    
-    ctl = CreateWindowW(L"STATIC", L"sec   (Delete while choosing the key clears it)",
-        WS_CHILD | SS_CENTERIMAGE,
-        layout->controlX + 155, layout->y, 280, 26, hwnd, NULL, s_hInstance, NULL);
-    CHECK_CTL(ctl);
-    SendMessage(ctl, WM_SETFONT, (WPARAM)layout->smallFont, TRUE);
-    AddToSection(ctl, s_videoControls, &s_videoControlCount);
 }
 
 /**
@@ -1297,7 +1309,6 @@ static void CreateAudioSection(HWND hwnd, SettingsLayout* layout) {
  * and perform a single Stop/Start only when the settings dialog closes. The
  * actual Stop/Start runs on a worker thread so the UI does not stall (Stop can
  * block up to 5s waiting for the buffer thread to drain). */
-static int s_replayDurationAtOpen = -1;
 /* Reload requests since the worker last caught up; nonzero means a worker is running. */
 static LONG s_replayReloadRequests = 0;
 
@@ -1379,20 +1390,11 @@ static void ScheduleReplayPipelineReload(ReplayReloadReason reason) {
     ScheduleReplayReload(ReplayReloadReasonText(reason));
 }
 
-static void ShowSelectedCooldown(HWND hwnd, int sec) {
-    char buf[16];
-    HWND slider = GetDlgItem(hwnd, ID_SLD_AUTOCLIP_COOLDOWN);
-    HWND edit = GetDlgItem(hwnd, ID_LBL_AUTOCLIP_COOLDOWN);
-    snprintf(buf, sizeof(buf), "%d", sec);
-    if (slider) SendMessage(slider, TBM_SETPOS, TRUE, sec);
-    if (edit) SetWindowTextA(edit, buf);
-}
-
 static void CommitSelectedCooldown(HWND hwnd, int sec) {
     if (!s_selectedProfile) return;
     if (sec < AUTOCLIP_COOLDOWN_MIN_SEC) sec = AUTOCLIP_COOLDOWN_MIN_SEC;
     if (sec > AUTOCLIP_COOLDOWN_MAX_SEC) sec = AUTOCLIP_COOLDOWN_MAX_SEC;
-    ShowSelectedCooldown(hwnd, sec);
+    SetSeconds(hwnd, ID_SLD_AUTOCLIP_COOLDOWN, ID_LBL_AUTOCLIP_COOLDOWN, sec);
     if (GameProfile_GetActiveCooldownSec(s_selectedProfile) == sec) return;
     s_selectedProfile->userCooldownSec = sec;
     s_selectedProfile->userHasCooldown = TRUE;
@@ -1403,7 +1405,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     switch (msg) {
         case WM_CREATE: {
             s_settingsWnd = hwnd;  /* SwitchToTab below sizes the window, before CreateWindowEx returns */
-            s_replayDurationAtOpen = g_config.replayDuration;
             s_capturing = NULL;
             /* Create fonts (NULL-checked: GDI failures yield NULL handles that
              * silently no-op on WM_SETFONT — log so failures aren't invisible). */
@@ -1471,6 +1472,21 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return (LRESULT)s_settingsBgBrush;
         }
         
+        case WM_MEASUREITEM: {
+            MEASUREITEMSTRUCT* mi = (MEASUREITEMSTRUCT*)lParam;
+            if (mi->CtlID != ID_LST_PROFILES) break;
+            mi->itemHeight = PROFILE_ROW_H;
+            return TRUE;
+        }
+
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)lParam;
+            if (di->CtlID != ID_LST_PROFILES) break;
+            DrawProfileRow(di);
+            return TRUE;
+        }
+
+        case WM_CTLCOLORLISTBOX:
         case WM_CTLCOLOREDIT: {
             HDC hdc = (HDC)wParam;
             SetTextColor(hdc, RGB(220, 220, 220));
@@ -1555,21 +1571,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             strcmp(g_config.replayMonitorId, oldMonitorId) != 0) {
                             ScheduleReplayPipelineReload(REPLAY_RELOAD_MONITOR);
                         }
-                    }
-                    break;
-                    
-                case ID_CMB_REPLAY_HOURS:
-                case ID_CMB_REPLAY_MINS:
-                case ID_CMB_REPLAY_SECS:
-                    if (HIWORD(wParam) == CBN_SELCHANGE) {
-                        int h = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_HOURS), CB_GETCURSEL, 0, 0);
-                        int m = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_MINS), CB_GETCURSEL, 0, 0);
-                        int s = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_SECS), CB_GETCURSEL, 0, 0);
-                        int total = h * 3600 + m * 60 + s;
-                        if (total < 1) total = 1;
-                        g_config.replayDuration = total;
-                        UpdateReplayRAMEstimate(hwnd);
-                        /* Applied on WM_CLOSE to avoid Stop/Start races. */
                     }
                     break;
                     
@@ -1700,17 +1701,40 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         DebugConsole_Close();
                     break;
 
-                case ID_CMB_AUTOCLIP_GAME:
-                    if (HIWORD(wParam) == CBN_SELCHANGE) {
-                        int idx = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_AUTOCLIP_GAME), CB_GETCURSEL, 0, 0);
-                        GameProfile* p = GameProfile_GetByIndex(idx);
+                case ID_LST_PROFILES:
+                    if (HIWORD(wParam) == LBN_SELCHANGE) {
+                        HWND list = GetDlgItem(hwnd, ID_LST_PROFILES);
+                        int row = (int)SendMessage(list, LB_GETCURSEL, 0, 0);
+                        GameProfile* p = row >= 0
+                            ? GameProfile_GetByIndex((int)SendMessage(list, LB_GETITEMDATA, row, 0)) : NULL;
                         if (p) {
                             s_selectedProfile = p;
-                            CheckDlgButton(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED,
-                                p->userEnabled ? BST_CHECKED : BST_UNCHECKED);
-                            EnableWindow(GetDlgItem(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED), TRUE);
-                            ShowSelectedCooldown(hwnd, GameProfile_GetActiveCooldownSec(p));
-                            if (s_regionOverlayWnd) UpdateRegionOverlayBitmap();
+                            RefreshProfileEditor(hwnd);
+                        }
+                    }
+                    break;
+
+                case ID_BTN_PROFILE_ADD:
+                    ShowAddGameMenu(hwnd);
+                    break;
+
+                case ID_BTN_PROFILE_REMOVE:
+                    if (s_selectedProfile && GameProfile_Remove(s_selectedProfile)) {
+                        s_selectedProfile = GameProfile_Default();
+                        FillProfileList(hwnd);
+                        UpdateReplayRAMEstimate(hwnd);
+                    }
+                    break;
+
+                case ID_EDT_PROFILE_BEFORE:
+                case ID_EDT_PROFILE_AFTER:
+                    if (HIWORD(wParam) == EN_KILLFOCUS && s_selectedProfile) {
+                        char buf[16];
+                        GetDlgItemTextA(hwnd, LOWORD(wParam), buf, sizeof(buf));
+                        if (LOWORD(wParam) == ID_EDT_PROFILE_BEFORE) {
+                            CommitSelectedClip(hwnd, atoi(buf), s_selectedProfile->clipAfterSec);
+                        } else {
+                            CommitSelectedClip(hwnd, s_selectedProfile->clipBeforeSec, atoi(buf));
                         }
                     }
                     break;
@@ -1720,6 +1744,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         BOOL on = IsDlgButtonChecked(hwnd, ID_CHK_AUTOCLIP_GAME_ENABLED) == BST_CHECKED;
                         s_selectedProfile->userEnabled = on;
                         GameProfile_SaveUserOverrides(s_selectedProfile);
+                        InvalidateRect(GetDlgItem(hwnd, ID_LST_PROFILES), NULL, FALSE);
                         ScheduleReplayPipelineReload(REPLAY_RELOAD_AUTOCLIP_PROFILE);
                     }
                     break;
@@ -1763,6 +1788,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         g_config.replayShortClipSeconds = secs;
                         snprintf(buf, sizeof(buf), "%d", secs);
                         SetWindowTextA(GetDlgItem(hwnd, ID_EDT_SHORT_CLIP_SECS), buf);
+                        UpdateReplayRAMEstimate(hwnd);
                     }
                     break;
 
@@ -1825,6 +1851,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 g_config.audioVolume3 = pos;
                 snprintf(buf, sizeof(buf), "%d", pos);
                 SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUDIO_VOL3), buf);
+            } else if (ctrlId == ID_SLD_PROFILE_BEFORE && s_selectedProfile) {
+                CommitSelectedClip(hwnd, pos, s_selectedProfile->clipAfterSec);
+            } else if (ctrlId == ID_SLD_PROFILE_AFTER && s_selectedProfile) {
+                CommitSelectedClip(hwnd, s_selectedProfile->clipBeforeSec, pos);
             } else if (ctrlId == ID_SLD_AUTOCLIP_COOLDOWN) {
                 snprintf(buf, sizeof(buf), "%d", pos);
                 SetWindowTextA(GetDlgItem(hwnd, ID_LBL_AUTOCLIP_COOLDOWN), buf);
@@ -1861,16 +1891,18 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             break;
 
         case WM_CLOSE: {
-            /* Apply replay duration change once, on close, to avoid the race
-             * where rapid in-place Stop/Start hangs and leaks the encoder.
-             * Runs on a worker thread so the UI close stays responsive. */
-            if (s_replayDurationAtOpen >= 0 &&
-                g_config.replayDuration != s_replayDurationAtOpen) {
-                Logger_Log("Scheduling replay duration change on close: %ds -> %ds (async)\n",
-                           s_replayDurationAtOpen, g_config.replayDuration);
-                ScheduleReplayPipelineReload(REPLAY_RELOAD_DURATION);
+            /* The buffer follows the clip lengths once, on close: rapid
+             * Stop/Start hangs and leaks the encoder. The reload runs on a
+             * worker thread so the close stays responsive. */
+            {
+                int derived = GameProfile_BufferSeconds(g_config.replayShortClipSeconds, NULL);
+                if (derived != g_config.replayDuration) {
+                    Logger_Log("Scheduling replay length change on close: %ds -> %ds (async)\n",
+                               g_config.replayDuration, derived);
+                    g_config.replayDuration = derived;
+                    ScheduleReplayPipelineReload(REPLAY_RELOAD_DURATION);
+                }
             }
-            s_replayDurationAtOpen = -1;
             SaveAreaSelectorPosition();
             AreaSelector_Hide();
             AutoClipRegionOverlay_Hide();
@@ -1883,14 +1915,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             if (mins < 0) mins = 0;
             if (secs < 0) secs = 0;
             g_config.maxRecordingSeconds = hours * 3600 + mins * 60 + secs;
-            
-            /* Save replay duration */
-            int rh = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_HOURS), CB_GETCURSEL, 0, 0);
-            int rm = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_MINS), CB_GETCURSEL, 0, 0);
-            int rs = (int)SendMessage(GetDlgItem(hwnd, ID_CMB_REPLAY_SECS), CB_GETCURSEL, 0, 0);
-            int replayTotal = rh * 3600 + rm * 60 + rs;
-            if (replayTotal < 1) replayTotal = 1;
-            g_config.replayDuration = replayTotal;
             
             /* Save path */
             GetWindowTextA(GetDlgItem(hwnd, ID_EDT_PATH), g_config.savePath, MAX_PATH);
