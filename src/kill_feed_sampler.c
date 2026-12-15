@@ -636,13 +636,17 @@ static DWORD WINAPI ScanWorkerProc(LPVOID param)
         s->triggerPending = TRUE;
         LeaveCriticalSection(&s->triggerLock);
 
-        /* PostMessage with heap-allocated game name (overlay frees) */
         if (s->overlayWnd) {
-            size_t len = strlen(s->saveLabel) + 1;
-            char* nameCopy = (char*)malloc(len);
-            if (nameCopy) {
-                memcpy(nameCopy, s->saveLabel, len);
-                PostMessage(s->overlayWnd, WM_AUTOCLIP_SAVE, 0, (LPARAM)nameCopy);
+            AutoClipTrigger* trigger = (AutoClipTrigger*)calloc(1, sizeof(*trigger));
+            if (trigger) {
+                strncpy(trigger->profileId, s->profile->id, sizeof(trigger->profileId) - 1);
+                strncpy(trigger->saveLabel, s->saveLabel, sizeof(trigger->saveLabel) - 1);
+                trigger->beforeSec = s->profile->clipBeforeSec;
+                trigger->afterSec = s->profile->clipAfterSec;
+                if (!PostMessage(s->overlayWnd, WM_AUTOCLIP_SAVE, 0, (LPARAM)trigger)) {
+                    Logger_Log("KillFeedSampler: PostMessage(WM_AUTOCLIP_SAVE) failed (%lu)\n", GetLastError());
+                    free(trigger);
+                }
             }
         }
 

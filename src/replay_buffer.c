@@ -657,21 +657,13 @@ static void CreateAcceptedSaveDirectory(const char* filePath) {
     ReplayLog("SaveAsync: directory not created: %s (%lu)\n", dir, err);
 }
 
-ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, int maxSeconds,
-                                        HWND notifyWindow, UINT notifyMessage) {
+ReplaySaveStatus ReplayBuffer_SaveReadiness(ReplayBufferState* state) {
     LONG currentState;
     LONG frames;
 
     LWSR_ASSERT(state != NULL);
-    LWSR_ASSERT(outputPath != NULL);
-    LWSR_ASSERT(maxSeconds >= 0);
-    
-    if (!state || !outputPath) {
-        ReplayLog("SaveAsync rejected: state=%p, path=%s\n",
-                  state, outputPath ? outputPath : "NULL");
-        return state ? REPLAY_SAVE_NOT_READY : REPLAY_SAVE_NOT_BUFFERING;
-    }
-    
+    if (!state) return REPLAY_SAVE_NOT_BUFFERING;
+
     currentState = InterlockedCompareExchange(&state->state, 0, 0);
     if (currentState == REPLAY_STATE_ERROR) {
         ReplayLog("SaveAsync rejected: buffer is in ERROR\n");
@@ -692,6 +684,24 @@ ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* ou
         ReplayLog("SaveAsync rejected: only %d frames captured (need %d)\n", frames, MIN_FRAMES_FOR_SAVE);
         return REPLAY_SAVE_NOT_READY;
     }
+    return REPLAY_SAVE_STARTED;
+}
+
+ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, int maxSeconds,
+                                        HWND notifyWindow, UINT notifyMessage) {
+    ReplaySaveStatus ready;
+
+    LWSR_ASSERT(state != NULL);
+    LWSR_ASSERT(outputPath != NULL);
+    LWSR_ASSERT(maxSeconds >= 0);
+    
+    if (!state || !outputPath) {
+        ReplayLog("SaveAsync rejected: state=%p, path=%s\n",
+                  state, outputPath ? outputPath : "NULL");
+        return state ? REPLAY_SAVE_NOT_READY : REPLAY_SAVE_NOT_BUFFERING;
+    }
+    ready = ReplayBuffer_SaveReadiness(state);
+    if (ready != REPLAY_SAVE_STARTED) return ready;
 
     /* No fresh DXGI frame while a window covers the output. Capture then
      * re-emits the last texture, so the ring would be a frozen clip. Lock,

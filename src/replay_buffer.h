@@ -118,6 +118,10 @@ typedef enum {
     REPLAY_SAVE_BUFFER_FAILED
 } ReplaySaveStatus;
 
+/* REPLAY_SAVE_STARTED when the buffer can take a save now: it is buffering,
+ * capturing and holds enough frames. Otherwise why it cannot. */
+ReplaySaveStatus ReplayBuffer_SaveReadiness(ReplayBufferState* state);
+
 /* Returns immediately. Posts notifyMessage when a started save finishes.
  * maxSeconds is the clip length; 0 saves the whole buffer. */
 ReplaySaveStatus ReplayBuffer_SaveAsync(ReplayBufferState* state, const char* outputPath, int maxSeconds,

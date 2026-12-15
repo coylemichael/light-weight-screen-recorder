@@ -385,13 +385,11 @@ void Logger_Log(const char* fmt, ...);
  * Windows reserves WM_USER and above for application-defined messages.
  * We use these for inter-thread/inter-process communication.
  *
- * WM_AUTOCLIP_SAVE / _COMPLETE / _DELAYED: Auto-clip pipeline messages
- *   posted between kill_feed_sampler.c and overlay.c. The +7 gap on
- *   _DELAYED is preserved to avoid disturbing any historical IDs.
+ * WM_AUTOCLIP_SAVE / _COMPLETE: Auto-clip pipeline messages posted
+ *   between kill_feed_sampler.c and overlay.c.
  */
-#define WM_AUTOCLIP_SAVE            (WM_USER + 2)  /* lParam = heap-alloc'd game name or NULL (receiver frees) */
+#define WM_AUTOCLIP_SAVE            (WM_USER + 2)  /* lParam = heap AutoClipTrigger* or NULL (receiver frees) */
 #define WM_AUTOCLIP_SAVE_COMPLETE   (WM_USER + 3)
-#define WM_AUTOCLIP_SAVE_DELAYED    (WM_USER + 7)  /* Internal: timer-triggered deferred save */
 
 /* Deferred startup: posted by WinMain to the control window right before the
  * message loop. Handler runs ReplayBuffer_Start + F5 hotkey registration.

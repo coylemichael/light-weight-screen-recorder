@@ -14,6 +14,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <math.h>
 #include <mmsystem.h>  /* For PlaySound */
 #include <shellapi.h>
 #include <stdio.h>
@@ -46,6 +47,7 @@
 #include "kill_feed_sampler.h"
 #include "game_profile.h"
 #include "notice.h"
+#include "clip_request.h"
 
 
 #pragma comment(lib, "comctl32.lib")
@@ -80,7 +82,8 @@ extern HWND g_controlWnd;
 #define ID_TIMER_DISPLAY   2003
 #define ID_TIMER_HOVER     2004  // Timer to update hover state on icon buttons
 #define ID_TIMER_REPLAY_CHECK 2005  // Timer to check replay buffer health
-#define ID_TIMER_AUTOCLIP_DELAY 2006  // Delay before auto-clip save
+#define ID_TIMER_CLIP_DUE  2006  // The pending clip's after time ended, or its retry
+#define CLIP_RETRY_MS      500   // Retry while another clip is being written
 
 // System tray menu IDs (WM_TRAYICON is defined in tray_icon.h)
 #define ID_TRAY_SHOW       6001
@@ -550,9 +553,8 @@ static char g_timerText[64] = "00:00";
 // Replay save context for sidecar writing
 static ULONGLONG g_replaySaveRequestMs = 0;
 
-// Auto-clip save context
-static ULONGLONG g_autoClipSaveRequestMs = 0;
-static char g_autoClipGameName[64] = {0};  // Foreground process at kill time
+// The clip a save-key press or an auto-clip is waiting to write. UI thread only.
+static ClipRequest g_clip;
 
 // Debounce flag: gates both save keys and auto-clip save paths
 // against concurrent ReplayBuffer_SaveAsync calls that deadlock the BUFFER thread.
@@ -649,7 +651,10 @@ static BOOL CALLBACK CollectClipWindows(HWND hwnd, LPARAM lp)
     return TRUE;
 }
 
-static void ResolveClipGameName(char* outBuf, int outSize)
+/* The profile for a save-key press: the game in the capture area, Default
+ * when none matches. outBuf gets the clip's file name tag and process the
+ * picked process name, both empty when nothing was picked. */
+static GameProfile* ResolveClipGameName(char* outBuf, int outSize, char* process, int processSize)
 {
     RECT capture;
     ClipWindowList list = {0};
@@ -662,12 +667,13 @@ static void ResolveClipGameName(char* outBuf, int outSize)
     int chosen;
     int i;
 
-    if (!outBuf || outSize <= 0) return;
+    LWSR_ASSERT(outBuf != NULL && outSize > 0 && process != NULL && processSize > 0);
     outBuf[0] = '\0';
+    process[0] = '\0';
 
     if (!ReplayBuffer_CopyRecordedRect(&g_replayBuffer, &capture)) {
         Logger_Log("Manual clip resolve: buffer_monitor=%d capture=none chosen='<none>'\n", bufMonIdx);
-        return;
+        return GameProfile_Default();
     }
 
     list.foreground = GetForegroundWindow();
@@ -698,16 +704,18 @@ static void ResolveClipGameName(char* outBuf, int outSize)
                chosenBase[0] ? chosenBase : "<none>",
                chosen < 0 ? "none" : (chosen == fgIndex ? "foreground" : "visible-window"));
 
+    GameProfile* profile = chosenBase[0] ? GameProfile_FindByExe(chosenBase) : NULL;
     if (chosenBase[0]) {
-        /* A detection profile names the folder, as in 1.5.0; a clip-only one
-         * keeps the process name, so existing folders keep filling. */
-        GameProfile* profile = GameProfile_FindByExe(chosenBase);
-        if (profile && !profile->hasDetection) profile = NULL;
-        const char* tag = profile ? profile->displayName : chosenBase;
-        strncpy(outBuf, tag, outSize - 1);
+        /* A detection profile names the folder, as in 1.5.0; any other keeps
+         * the process name, so existing folders keep filling. */
+        BOOL named = profile && profile->hasDetection;
+        strncpy(outBuf, named ? profile->displayName : chosenBase, outSize - 1);
         outBuf[outSize - 1] = '\0';
-        Logger_Log("Manual clip tag: '%s'%s\n", outBuf, profile ? " (profile match)" : "");
+        strncpy(process, chosenBase, processSize - 1);
+        process[processSize - 1] = '\0';
+        Logger_Log("Manual clip tag: '%s'%s\n", outBuf, named ? " (profile match)" : "");
     }
+    return profile ? profile : GameProfile_Default();
 }
 
 /*
@@ -776,10 +784,11 @@ static BOOL SaveFolderExists(void) {
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-/* A manual save of maxSeconds (0 = the whole buffer). */
+/* The short-clip key: maxSeconds now, independent of any pending clip. */
 static void StartManualSave(HWND hwnd, const char* source, int maxSeconds) {
     ReplaySaveStatus result;
     char gameName[64];
+    char process[64];
     char filename[MAX_PATH];
 
     Logger_Log("%s matched, isBuffering=%d, bufferReady=%d\n",
@@ -790,7 +799,7 @@ static void StartManualSave(HWND hwnd, const char* source, int maxSeconds) {
         return;
     }
 
-    ResolveClipGameName(gameName, sizeof(gameName));
+    ResolveClipGameName(gameName, sizeof(gameName), process, sizeof(process));
     BuildGameSavePath(filename, sizeof(filename), "Replay", gameName);
     if (!SaveFolderExists()) {
         Logger_Log("Save folder is missing: %s\n", g_config.savePath);
@@ -811,6 +820,159 @@ static void StartManualSave(HWND hwnd, const char* source, int maxSeconds) {
     }
     Logger_Log("Async save started (source=%s)\n", source);
     Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_SAVING);
+}
+
+/* A rising chirp that is none of the Windows sounds the app plays, so a
+ * press that waits is heard at the press. Built once; PlaySound reads the
+ * static buffer asynchronously. */
+static void PlayWaitTone(void) {
+    enum { RATE = 22050, SAMPLES = RATE * 70 / 1000, DATA = SAMPLES * 2 };
+    static BYTE wav[44 + DATA];
+    static BOOL built = FALSE;
+    if (!built) {
+        const DWORD header[] = {
+            0x46464952, 36 + DATA, 0x45564157, 0x20746D66, 16,
+            0x00010001, RATE, RATE * 2, 0x00100002, 0x61746164, DATA
+        };
+        double phase = 0.0;
+        memcpy(wav, header, sizeof(header));
+        for (int i = 0; i < SAMPLES; i++) {
+            double t = (double)i / SAMPLES;
+            short v = (short)(9000.0 * sin(3.14159265358979 * t) * sin(phase));
+            phase += 2.0 * 3.14159265358979 * (880.0 + 660.0 * t) / RATE;
+            memcpy(&wav[44 + 2 * i], &v, sizeof(v));
+        }
+        built = TRUE;
+    }
+    PlaySoundA((LPCSTR)wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+/* "<game>: <what> in N s", or "<What> in N s" when game is NULL. */
+static void ShowWaitNotice(const char* game, const char* what, ULONGLONG msLeft) {
+    char line[160];
+    int secs = (int)((msLeft + 999) / 1000);
+    if (game) {
+        snprintf(line, sizeof(line), "%s: %s in %d s", game, what, secs);
+    } else {
+        snprintf(line, sizeof(line), "%c%s in %d s", (char)toupper((unsigned char)what[0]), what + 1, secs);
+    }
+    Notice_Show(NOTICE_SUCCESS, line);
+}
+
+/* Write the pending clip now. bufferStopping: the buffer is about to stop,
+ * so there is no later chance. Otherwise a save refused because another clip
+ * is being written retries until the first trigger leaves the buffer. */
+static void WriteDueClip(HWND hwnd, BOOL bufferStopping) {
+    ReplaySaveStatus result = REPLAY_SAVE_ALREADY_WRITING;
+    char filename[MAX_PATH];
+    ULONGLONG now;
+    int seconds;
+    BOOL manual;
+
+    KillTimer(hwnd, ID_TIMER_CLIP_DUE);
+    if (g_clip.state != CLIP_PENDING) return;
+    now = GetTickCount64();
+    manual = g_clip.manual;
+    seconds = ClipRequest_Seconds(&g_clip, g_replayBuffer.durationSeconds, now);
+
+    if (!SaveFolderExists()) {
+        Logger_Log("Clip: save folder is missing: %s\n", g_config.savePath);
+        ClipRequest_Clear(&g_clip);
+        if (manual) RefuseSaveKey(NOTICE_TEXT_FOLDER);
+        else NoticeAutoClipDropped(NOTICE_TEXT_FOLDER);
+        return;
+    }
+    if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) == 0) {
+        BuildGameSavePath(filename, sizeof(filename), manual ? "Replay" : "AutoClip", g_clip.name);
+        g_replaySaveRequestMs = now;
+        result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename, seconds, hwnd,
+                                        manual ? WM_REPLAY_SAVE_COMPLETE : WM_AUTOCLIP_SAVE_COMPLETE);
+        if (result != REPLAY_SAVE_STARTED) InterlockedExchange(&g_replaySaveInFlight, 0);
+    }
+
+    if (result == REPLAY_SAVE_STARTED) {
+        Logger_Log("Clip save started (%s, %d s%s): %s\n", manual ? "save key" : "auto-clip",
+                   seconds, bufferStopping ? ", buffer stopping" : "", filename);
+        ClipRequest_Clear(&g_clip);
+        if (!manual) {
+            DebugConsole_Print("SAVING: %s\n", filename);
+            Border_FlashColor(0, 255, 100);
+        }
+        Notice_Show(NOTICE_SUCCESS, manual ? NOTICE_TEXT_SAVING : NOTICE_TEXT_AUTOCLIP_SAVING);
+        return;
+    }
+    if (result == REPLAY_SAVE_ALREADY_WRITING && !bufferStopping &&
+        !ClipRequest_Expired(&g_clip, g_replayBuffer.durationSeconds, now)) {
+        Logger_Log("Clip: another clip is being written, retry in %d ms\n", CLIP_RETRY_MS);
+        SetTimer(hwnd, ID_TIMER_CLIP_DUE, CLIP_RETRY_MS, NULL);
+        return;
+    }
+
+    Logger_Log("Clip not saved: result=%d%s\n", (int)result, bufferStopping ? " (buffer stopping)" : "");
+    ClipRequest_Clear(&g_clip);
+    if (bufferStopping || result == REPLAY_SAVE_ALREADY_WRITING) {
+        PlaySound(TEXT("SystemHand"), NULL, SND_ALIAS | SND_ASYNC);
+        Notice_Show(NOTICE_FAILURE, bufferStopping ? NOTICE_TEXT_CLIP_STOPPED : NOTICE_TEXT_CLIP_TOO_LONG);
+    } else {
+        ShowSaveRefusal(result, !manual);
+    }
+}
+
+void Overlay_FlushPendingClip(void) {
+    if (g_clip.state != CLIP_PENDING) return;
+    Logger_Log("Clip: the replay buffer is stopping, writing the pending clip now\n");
+    WriteDueClip(g_controlWnd, TRUE);
+}
+
+/* One trigger of the profile clip: a save-key press or an auto-clip. game
+ * names the profile in the notice; NULL for Default. */
+static void TriggerClip(HWND hwnd, ClipTrigger kind, const char* profileId, const char* game,
+                        int beforeSec, int afterSec, const char* fileTag, const char* process) {
+    ULONGLONG now = GetTickCount64();
+    BOOL wasManual = g_clip.state == CLIP_PENDING && g_clip.manual;
+    ClipJoin join = ClipRequest_OnTrigger(&g_clip, kind, beforeSec, afterSec, fileTag, now);
+    ULONGLONG msLeft = ClipRequest_MsLeft(&g_clip, now);
+
+    Logger_Log("Clip trigger: kind=%s profile=%s before=%d after=%d process='%s' %s, due in %llu ms\n",
+               kind == CLIP_TRIGGER_SAVE_KEY ? "save-key" : "auto-clip", profileId,
+               beforeSec, afterSec, process, join == CLIP_STARTED ? "started" : "joined", msLeft);
+    if (msLeft == 0) {
+        WriteDueClip(hwnd, FALSE);
+        return;
+    }
+    SetTimer(hwnd, ID_TIMER_CLIP_DUE, (UINT)msLeft, NULL);
+
+    if (kind == CLIP_TRIGGER_AUTO_CLIP) {
+        DebugConsole_Print("  Saving in %llu ms\n", msLeft);
+        if (join == CLIP_STARTED) ShowWaitNotice(NOTICE_WAIT_AUTOCLIP_GAME, NOTICE_WAIT_SAVING, msLeft);
+        return;
+    }
+    PlayWaitTone();
+    ShowWaitNotice(game, join == CLIP_STARTED ? NOTICE_WAIT_SAVING
+                         : (wasManual ? NOTICE_WAIT_EXTENDED : NOTICE_WAIT_JOINED), msLeft);
+}
+
+static void OnSaveKey(HWND hwnd) {
+    ReplaySaveStatus ready = ReplayBuffer_SaveReadiness(&g_replayBuffer);
+    char fileTag[64];
+    char process[64];
+    GameProfile* profile;
+
+    Logger_Log("HOTKEY_REPLAY_SAVE matched, isBuffering=%d, bufferReady=%d\n",
+               g_replayBuffer.isBuffering, g_replayBuffer.bufferReady);
+    if (ready != REPLAY_SAVE_STARTED) {
+        ShowSaveRefusal(ready, FALSE);
+        return;
+    }
+    if (!SaveFolderExists()) {
+        Logger_Log("Save folder is missing: %s\n", g_config.savePath);
+        RefuseSaveKey(NOTICE_TEXT_FOLDER);
+        return;
+    }
+    profile = ResolveClipGameName(fileTag, sizeof(fileTag), process, sizeof(process));
+    TriggerClip(hwnd, CLIP_TRIGGER_SAVE_KEY, profile->id,
+                profile == GameProfile_Default() ? NULL : profile->displayName,
+                profile->clipBeforeSec, profile->clipAfterSec, fileTag, process);
 }
 
 // Update timer display text
@@ -982,6 +1144,7 @@ BOOL Overlay_Create(HINSTANCE hInstance) {
 }
 
 void Overlay_Destroy(void) {
+    Overlay_FlushPendingClip();
     // Remove tray icon
     TrayIcon_Remove();
     // Thread-safe check
@@ -1954,6 +2117,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (InterlockedCompareExchange(&g_replayBuffer.state, 0, 0) != REPLAY_STATE_ERROR) {
                 return 0;
             }
+            Overlay_FlushPendingClip();
             ShowReplayBufferError(hwnd, (ReplayFailure)wParam);
             return 0;
         }
@@ -2065,6 +2229,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     
                     // Stop replay buffer
                     extern ReplayBufferState g_replayBuffer;
+                    Overlay_FlushPendingClip();
                     if (g_replayBuffer.isBuffering) {
                         ReplayBuffer_Stop(&g_replayBuffer);
                     }
@@ -2101,10 +2266,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             } else if (wParam == ID_TIMER_REPLAY_CHECK) {
                 // Modal loops (MessageBox, menus, window drags) bypass WinMain's loop but still dispatch WM_TIMER
                 CrashHandler_Heartbeat();
-            } else if (wParam == ID_TIMER_AUTOCLIP_DELAY) {
-                KillTimer(hwnd, ID_TIMER_AUTOCLIP_DELAY);
-                Logger_Log("Auto-clip: delay timer fired, saving now\n");
-                PostMessage(hwnd, WM_AUTOCLIP_SAVE_DELAYED, 0, 0);
+            } else if (wParam == ID_TIMER_CLIP_DUE) {
+                WriteDueClip(hwnd, FALSE);
             } else if (wParam == ID_TIMER_HOVER) {
                 // Check which icon button is currently hovered (if any)
                 POINT pt;
@@ -2359,7 +2522,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return 0;
             }
             if (wParam == HOTKEY_REPLAY_SAVE) {
-                StartManualSave(hwnd, "HOTKEY_REPLAY_SAVE", 0);
+                OnSaveKey(hwnd);
             } else if (wParam == HOTKEY_REPLAY_SHORT_SAVE) {
                 StartManualSave(hwnd, "HOTKEY_REPLAY_SHORT_SAVE", g_config.replayShortClipSeconds);
             }
@@ -2400,66 +2563,30 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
         
         case WM_AUTOCLIP_SAVE: {
-            Logger_Log("WM_AUTOCLIP_SAVE received\n");
+            AutoClipTrigger trigger;
+            AutoClipTrigger* posted = (AutoClipTrigger*)lParam;
+            ReplaySaveStatus ready;
+            if (posted) {
+                trigger = *posted;
+                free(posted);
+            } else {
+                const GameProfile* def = GameProfile_Default();
+                ZeroMemory(&trigger, sizeof(trigger));
+                strncpy(trigger.profileId, def->id, sizeof(trigger.profileId) - 1);
+                trigger.beforeSec = def->clipBeforeSec;
+                trigger.afterSec = def->clipAfterSec;
+            }
+            Logger_Log("WM_AUTOCLIP_SAVE received (profile=%s)\n", trigger.profileId);
             DebugConsole_Print("KILL DETECTED -> save triggered\n");
-            
-            /* Store game name from kill detector (lParam = heap-alloc'd or NULL) */
-            char* gameName = (char*)lParam;
-            if (gameName) {
-                strncpy(g_autoClipGameName, gameName, sizeof(g_autoClipGameName) - 1);
-                g_autoClipGameName[sizeof(g_autoClipGameName) - 1] = '\0';
-                free(gameName);
-            } else {
-                g_autoClipGameName[0] = '\0';
-            }
 
-            int delaySec = GameProfile_Default()->clipAfterSec;
-            if (delaySec > 0 && g_replayBuffer.isBuffering && g_replayBuffer.bufferReady) {
-                Markers_Add(&g_replayBuffer.markers, GetTickCount64());
-                Logger_Log("Auto-clip: delaying save by %d seconds\n", delaySec);
-                DebugConsole_Print("  Delaying save by %d seconds...\n", delaySec);
-                SetTimer(hwnd, ID_TIMER_AUTOCLIP_DELAY, (UINT)(delaySec * 1000), NULL);
-            } else {
-                if (g_replayBuffer.isBuffering && g_replayBuffer.bufferReady) {
-                    Markers_Add(&g_replayBuffer.markers, GetTickCount64());
-                }
-                PostMessage(hwnd, WM_AUTOCLIP_SAVE_DELAYED, 0, 0);
-            }
-            return 0;
-        }
-        
-        case WM_AUTOCLIP_SAVE_DELAYED: {
-            ReplaySaveStatus result;
-            // Debounce: skip auto-clip if a save (manual or auto-clip) is already in flight.
-            if (InterlockedCompareExchange(&g_replaySaveInFlight, 1, 0) != 0) {
-                Logger_Log("Auto-clip skipped: replay save already in flight (source=auto-clip)\n");
-                DebugConsole_Print("AUTO-CLIP SKIPPED: save already in flight\n");
-                ShowSaveRefusal(REPLAY_SAVE_ALREADY_WRITING, TRUE);
+            ready = ReplayBuffer_SaveReadiness(&g_replayBuffer);
+            if (ready != REPLAY_SAVE_STARTED) {
+                ShowSaveRefusal(ready, TRUE);
                 return 0;
             }
-            
-            char filename[MAX_PATH];
-            BuildGameSavePath(filename, sizeof(filename), "AutoClip", g_autoClipGameName);
-            if (!SaveFolderExists()) {
-                Logger_Log("Auto-clip: save folder is missing\n");
-                InterlockedExchange(&g_replaySaveInFlight, 0);
-                NoticeAutoClipDropped(NOTICE_TEXT_FOLDER);
-                return 0;
-            }
-            
-            g_autoClipSaveRequestMs = GetTickCount64();
-            
-            result = ReplayBuffer_SaveAsync(&g_replayBuffer, filename, 0, hwnd, WM_AUTOCLIP_SAVE_COMPLETE);
-            if (result == REPLAY_SAVE_STARTED) {
-                Logger_Log("Auto-clip save started (source=auto-clip): %s\n", filename);
-                DebugConsole_Print("SAVING: %s\n", filename);
-                Border_FlashColor(0, 255, 100);
-                Notice_Show(NOTICE_SUCCESS, NOTICE_TEXT_AUTOCLIP_SAVING);
-            } else {
-                Logger_Log("Auto-clip save failed to start (source=auto-clip) result=%d\n", (int)result);
-                InterlockedExchange(&g_replaySaveInFlight, 0);
-                ShowSaveRefusal(result, TRUE);
-            }
+            Markers_Add(&g_replayBuffer.markers, GetTickCount64());
+            TriggerClip(hwnd, CLIP_TRIGGER_AUTO_CLIP, trigger.profileId, NULL,
+                        trigger.beforeSec, trigger.afterSec, trigger.saveLabel, "");
             return 0;
         }
         
